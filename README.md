@@ -1,286 +1,77 @@
-![Spider](media/banner.png)
-
 # Spider Agent
 
-[![crates.io](https://img.shields.io/crates/v/spider-agent-cli.svg)](https://crates.io/crates/spider-agent-cli)
-[![docs.rs](https://img.shields.io/docsrs/spider-cloud-agent)](https://docs.rs/spider-cloud-agent)
-[![license](https://img.shields.io/crates/l/spider-agent-cli.svg)](LICENSE)
+Spider Agent is a **web scraping CLI and MCP server** for Claude Code, Codex, Cursor,
+and other coding agents. Use [Spider Cloud](https://spider.cloud) to read a page as
+Markdown, search the web, or crawl a site and return selected fields as JSON.
 
-Web data for coding agents. One Rust binary scrapes, crawls, searches and
-extracts through the [Spider Cloud](https://spider.cloud) API and answers in
-JSON a program can parse. Run it as a command, or as an MCP server inside Claude
-Code, Codex, Cursor, Windsurf, Claude Desktop and VS Code.
+[![CLI on crates.io](https://img.shields.io/crates/v/spider-agent-cli.svg?label=CLI)](https://crates.io/crates/spider-agent-cli)
+[![Rust API documentation](https://img.shields.io/docsrs/spider-cloud-agent)](https://docs.rs/spider-cloud-agent)
+[![MIT license](https://img.shields.io/crates/l/spider-agent-cli.svg)](LICENSE)
 
-```bash
-curl -fsSL https://spider.cloud/install/spider-agent.sh | sh
-spider-agent scrape https://example.com
-```
+[Quickstart](#quickstart) · [MCP setup](#mcp-setup) · [Extract data](#extract-data-with-css-selectors) · [CLI reference](spider-agent-cli/README.md) · [Rust](#rust-client)
 
-The first page needs no account. With no key on the machine, `scrape` still
-runs. That is scrape only, and it is rate limited.
+## Quickstart
 
-![The install line, then spider-agent scrape reading a page on a machine with no key](media/out/first-run.gif)
-
-## Sign in and take a whole site
-
-```bash
-spider-agent login
-spider-agent crawl https://books.toscrape.com --selectors fields.json --ndjson > books.ndjson
-```
-
-`fields.json` names the fields to pull off every page. The crawl follows the
-site's links and writes one line per page, holding those fields and no page
-body. In the recording a demo store of 1,000 products comes back as 1,000 rows
-of title and price, and the report at the end says how many pages it read and
-how long that took.
-
-![A signed-in crawl of a demo store with two selectors, then the first rows, a count of 1,000 products, and the run report](media/out/store-to-rows.gif)
-
-## Add it to your agents
-
-```bash
-spider-agent setup
-```
-
-`setup` finds the agent clients on the machine and registers `spider-agent mcp`
-with each one. It leaves every other server a client has alone, and
-`--dry-run` prints what it would change first.
-
-![spider-agent setup, first as a dry run, then adding the server to five clients](media/out/setup.gif)
-
-From then on the model has the web as tools. Here Claude Code searches for a
-page, reads it and answers from it:
-
-![Claude Code, run headless, searching the web and reading a page through the spider tools, then answering with the address it read](media/out/mcp-in-claude.gif)
-
-## Watch it run
-
-[![The walkthrough, opening on the install and the first page](media/out/walkthrough.png)](media/out/walkthrough.mp4)
-
-[The walkthrough](media/out/walkthrough.mp4) joins five of the recordings into
-one video. Every scene is a real run against a public page, and the numbers on
-screen are the ones that run printed.
-
-Each recording alone:
-
-- [Install and first page](media/out/first-run.gif)
-- [A whole store into rows](media/out/store-to-rows.gif)
-- [Setup](media/out/setup.gif)
-- [Claude Code searching the web and reading a page](media/out/mcp-in-claude.gif)
-- [Signing in with a code, for a machine with no browser](media/out/device-login.gif)
-- [A program reading the NDJSON as it arrives](media/out/agent-calls-agent.gif)
-- [A streaming crawl](media/out/streaming-crawl.gif)
-- [Route and cost](media/out/route-and-cost.gif)
-- [Claude Code](media/out/claude-calls-agent.gif) and
-  [Codex](media/out/codex-calls-agent.gif) driving it from a shell
-- [What a caller reads with fields against the whole page](media/out/payload-savings.gif)
-
-How they are recorded, and how to record them again, is in
-[media/README.md](media/README.md).
-
-## What it is
-
-The repository and the library crate are named `spider-cloud-agent`. The command
-is `spider-agent`.
-
-An agent that other agents call. It fetches the web through the
-[Spider Cloud](https://spider.cloud) API and answers in JSON, in NDJSON, or with
-the page content itself. It writes nothing dressed up for a person: no color, no
-spinner, no escape codes, no summary paragraph. Results go to stdout,
-diagnostics to stderr, and the exit code says which of auth, budget, a refusing
-site, transport or output stopped the run.
-
-It picks plain HTTP or a browser locally before spending a call, escalates when a
-site refuses, stops on a budget you set, and returns only the fields you asked
-for.
-
-No language model runs in this loop. `spider-route` picks the transport from
-rules, and the optional parameter scorer in `spider-optimize` is a numeric model
-that loads a local artifact of floats and does no I/O while it scores. The
-caller is the side holding a language model, so the plumbing costs it no tokens,
-and what comes back is bytes a program parses rather than a page someone has to
-skim.
-
-![A program runs spider-agent, reads its NDJSON line by line, indexes each page and stops on the run report](media/out/agent-calls-agent.gif)
-
-A program running `spider-agent`, reading the NDJSON as it arrives, and stopping
-on the run report.
-
-Three crates ship from this workspace:
-
-- `spider-cloud-agent`, the client
-- `spider-route`, the local rules that pick request settings
-- `spider-agent-cli`, the `spider-agent` command line tool
-
-## Install
+Install `spider-agent` on macOS or Linux and read your first page.
 
 ```bash
 curl -fsSL https://spider.cloud/install/spider-agent.sh | sh
-spider-agent --version
-```
-
-The script downloads the release build for macOS or Linux on arm64 or x86_64,
-checks it against the release's SHA256SUMS.txt, and installs it to the
-XDG user bin directory in your home folder. Set `SPIDER_AGENT_INSTALL_DIR`
-to install somewhere else, or `SPIDER_AGENT_VERSION` to pin a release. Its source is
-[scripts/install.sh](scripts/install.sh).
-
-When [minisign](https://jedisct1.github.io/minisign/) is installed, the script
-also checks that a release key signed SHA256SUMS.txt for that version, and
-installs nothing if it did not. Without minisign it checks the checksum only
-and prints a line saying so. Set `SPIDER_AGENT_REQUIRE_SIGNATURE=1` to make
-the install stop when the signature cannot be checked.
-
-Or, with a stable Rust toolchain, build it from crates.io:
-
-```bash
-cargo install spider-agent-cli
-```
-
-See [Cargo.toml](Cargo.toml) for the workspace's toolchain requirement.
-
-## First run
-
-The first page needs no account:
-
-```bash
+export PATH="$HOME/.local/bin:$PATH"
 spider-agent scrape https://example.com
 ```
 
-With no key on the machine, `scrape` still runs. That is scrape only, and it is
-rate limited. On a 429, honor `Retry-After`. Sign in for anything sustained, and
-for every other command:
+`scrape` can run without an API key, subject to rate limits. If the service asks for a key,
+or you want to crawl, search, or extract fields, run **`spider-agent login`**.
+For CI, set `SPIDER_API_KEY` in your environment.
+
+<a href="media/out/walkthrough.mp4">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="media/out/walkthrough.png">
+    <img src="media/out/walkthrough.gif" width="100%" alt="Spider Agent walkthrough showing a first scrape, a bookstore crawl, MCP setup, and Claude Code using both MCP and the CLI">
+  </picture>
+</a>
+
+[Watch the 45-second walkthrough (MP4)](media/out/walkthrough.mp4) · [Browse all 11 demos](media/README.md#scenes)
+
+<details>
+<summary>Install with Cargo, verify a release, or sign in over SSH</summary>
+
+With [Rust 1.88 or later](Cargo.toml), run `cargo install spider-agent-cli`.
+The [installer](scripts/install.sh) supports arm64 and x86_64. Set `SPIDER_AGENT_VERSION`
+to pin a release or `SPIDER_AGENT_INSTALL_DIR` to change the destination.
+
+The installer checks the archive against `SHA256SUMS.txt`. If `minisign` is installed,
+it also verifies the signature. Set `SPIDER_AGENT_REQUIRE_SIGNATURE=1` to require that check.
+
+On a machine without a browser, run `spider-agent login --device` and enter the code
+on another device. To split sign-in across two commands, start with
+`spider-agent login --device --no-wait` and finish with `spider-agent login --device --resume`
+after approval. Set `SPIDER_AGENT_NO_KEYLESS=1` to require credentials for every scrape.
+
+</details>
+
+## MCP setup
+
+Connect Spider Agent to **Claude Code, Codex, Cursor, Windsurf, Claude Desktop, or VS Code**
+through the Model Context Protocol (MCP). Preview which clients will change, then register
+the server with the clients found on your machine.
 
 ```bash
-spider-agent login            # opens a browser on this machine
-spider-agent login --device   # prints a code to type on any device
-```
-
-`--device` is for a machine with no browser: one reached over SSH, a container,
-an agent's sandbox. An agent that runs one command at a time splits it in two.
-`login --device --no-wait` prints the code and the address and leaves, and
-`login --device --resume` collects the key once a person has typed the code.
-
-Then tell the agent clients on the machine about it:
-
-```bash
-spider-agent setup --dry-run   # what it would change
+spider-agent setup --dry-run
 spider-agent setup
 ```
 
-`setup` adds the server in `spider-agent mcp` to Claude Code, Codex, Cursor,
-Windsurf, Claude Desktop and VS Code, whichever of them it finds. It leaves
-every other server a client has alone, and a second run changes nothing.
-`SPIDER_AGENT_NO_KEYLESS` set to any value makes `scrape` refuse without a key,
-as every other command does.
+For Codex alone, run `spider-agent setup --client codex` instead. Setup preserves
+other MCP servers. Once connected, try asking your agent to find a source.
 
-## What a calling agent gets
+> Use Spider to find the Tokio 1.0 release announcement. Read the original post,
+> summarize its stability guarantees in three lines, and include the source URL.
 
-The tool is built to be called, not typed. The contract a caller codes against:
+<details>
+<summary>Manual MCP configuration and available tools</summary>
 
-- `--json` writes one document, `{"items": [...], "report": {...}}`. `--ndjson`
-  writes one object per line and flushes each, so a caller reads the first page
-  of a crawl while the last is still being fetched. The last line is always the
-  `report`, which says what the run served, refused and cost.
-- The shape does not change with how many results came back, so a caller parses
-  one page and a thousand the same way.
-- `spider-agent schema` prints the command tree and the record contract as JSON,
-  so a caller can discover the commands instead of carrying them hardcoded.
-- Exit codes keep a refused key apart from a refused site apart from a budget
-  that ran out, so a caller knows whether retrying buys anything.
-- No flag carries the API key, because an argument is readable in the process
-  list. The key comes from the environment or stdin.
-
-```bash
-# one page as JSON
-spider-agent scrape https://example.com --json
-
-# a site to NDJSON on disk, one object per line, flushed as each arrives
-spider-agent crawl https://example.com --limit 50 --ndjson -o pages.ndjson
-
-# named fields from addresses piped in, no page body over the wire
-cat urls.txt | spider-agent extract --selectors fields.json --ndjson
-
-# the command tree and record contract, for a caller to read first
-spider-agent schema
-```
-
-![A crawl writing NDJSON, one page per line, with each line consumed as it arrives](media/out/streaming-crawl.gif)
-
-`spider-agent route <url>` prints the transport it would choose without making a
-call, spending nothing and needing no key.
-
-![spider-agent route choosing http for a text source and smart for an app URL, then a scrape reporting its credits](media/out/route-and-cost.gif)
-
-## Driving it from a coding agent
-
-A coding agent already has a shell, and the shell is enough: there is no plugin
-to install and nothing to register. An agent client that speaks the Model
-Context Protocol can start `spider-agent mcp` instead, covered in the next
-section. The two recordings below are
-Claude Code and Codex, run headless with the same task, each working out the
-invocation itself and reading the report back.
-
-```bash
-claude -p 'Run spider-agent schema, then pull the title, price and stock of each book on the
-books.toscrape.com front page, without the page body crossing the wire' --allowed-tools Bash --model sonnet
-
-codex exec -p spider --json '<same task>' | tee turn.jsonl | jq -rs 'map(.item.text? // empty)[-1]'
-```
-
-The task names no flag, no subcommand and not even the scheme on the address.
-`spider-agent schema` prints the command tree and every record shape as one JSON
-document, and both agents read it before they choose anything. Both land on
-`extract`, a selectors file they write themselves, and `--json`. That is what the
-subcommand is there for, and the last clause of the task is what rules out
-downloading the page and grepping it locally.
-
-Two files carry what would otherwise be retyped on every run. `-p spider` is a
-Codex profile at `$CODEX_HOME/spider.config.toml`, and without it the fetch dies
-inside the default sandbox, which is read only and has no network:
-
-```toml
-notify = []
-sandbox_mode = "workspace-write"
-
-[sandbox_workspace_write]
-network_access = true
-```
-
-The shape of the answer lives where each CLI already looks for directions about
-the working directory, `CLAUDE.md` for Claude Code and `AGENTS.md` for Codex:
-
-```text
-Answer in plain lines and nothing else. No markdown, no fenced blocks, no prose.
-
-1. the command you ran to find out what spider-agent can do
-2. the spider-agent command that worked
-3. served, refused, cost_credits and elapsed_ms out of its report, as one JSON
-   object, credits rounded to six decimals
-
-Selectors go in a file. Nobody can read a command with a JSON document inside it.
-```
-
-Codex prints a whole transcript on `--json`, which is what the jq is for. The
-`tee` keeps that stream, because the usage block Codex closes it with is where
-the token count below comes from.
-
-![Claude Code, run headless, reading spider-agent's schema, choosing an extract invocation from it, and reading served, refused and credits out of the run report](media/out/claude-calls-agent.gif)
-
-![Codex, run headless, reading spider-agent's schema, choosing an extract invocation from it, and reading served, refused and credits out of the run report](media/out/codex-calls-agent.gif)
-
-The `[recorder]` line at the bottom of each recording is the recorder talking, not
-the model. Choosing that one command cost Claude Code 26 seconds and 259,248
-tokens, and Codex 76 seconds and 348,009. The fetch underneath took 906 ms and
-2,045 ms and spent no model tokens at all, because no model runs on this side of
-the call. What comes back is the record any other caller gets.
-
-## As a Model Context Protocol server
-
-`spider-agent mcp` serves the same commands as tools on stdin and stdout. A
-client starts it once and calls it many times, so a call pays for no process
-start and every call after the first reuses the connection the first one
-opened. Calls that arrive together run together.
+For clients that use `mcpServers`, add this entry. The client starts `spider-agent mcp`
+and communicates over standard input and output.
 
 ```json
 {
@@ -290,136 +81,118 @@ opened. Calls that arrive together run together.
 }
 ```
 
-In Claude Code that is `claude mcp add spider -- spider-agent mcp`, and
-`spider-agent setup` writes the entry for every client it finds.
+| Tool | What it does |
+| --- | --- |
+| `spider_scrape` | Read a page or extract selected fields |
+| `spider_crawl` | Follow links from a starting URL, up to 10 pages by default |
+| `spider_search` | Search the web for a query |
+| `spider_links` | List the links on a page |
+| `spider_transform` | Convert supplied markup |
+| `spider_get_credits` | Check the account balance |
+| `spider_login` | Start and complete device sign-in |
 
-| Tool | Runs |
-|---|---|
-| `spider_scrape` | `scrape` |
-| `spider_crawl` | `crawl`, reading 10 pages unless the call names a limit |
-| `spider_search` | `search` |
-| `spider_links` | `links` |
-| `spider_transform` | `transform` |
-| `spider_get_credits` | `credits` |
-| `spider_login` | `login --device`, in two calls: one for the code, one to collect the key |
+Fetch tools accept a `budget` in credits per call and return the same JSON as the CLI.
+If your agent already has shell access, it can call `spider-agent` directly.
+See [Claude Code](media/out/claude-calls-agent.gif) and [Codex](media/out/codex-calls-agent.gif)
+using `spider-agent schema` to choose a command.
 
-Each tool answers with the JSON document its command writes under `--json`,
-closing report included, so what a tool returns and what the command prints
-cannot drift apart. Every tool that fetches takes `budget`, in credits, and it
-caps that one call. A call that fails answers with `isError` set and the reason
-in words. The key is found the way every command finds it. With no key,
-`spider_scrape` still answers, and a tool that needs an account says to call
-`spider_login`.
+</details>
 
-Screenshots are not served this way yet, because the answer is text.
+## Extract data with CSS selectors
 
-## Provider fallback
+In the [bookstore demo](media/out/store-to-rows.gif), Spider visits 1,195 pages and finds
+1,000 books. To try a smaller crawl, run `spider-agent login` and save these selectors
+as `fields.json`.
 
-Store an outside provider once. Every command that fetches pages then sends it as
-the `router` parameter. With `--mode fallback`, the provider is tried only when
-Spider's own fetch fails. The key is read from stdin, never from an argument.
-
-```bash
-printf '%s' "$ZYTE_KEY" | spider-agent router set --provider zyte --mode fallback --funding own --token-stdin
-spider-agent router show
+```json
+{
+  "title": ".product_main h1",
+  "price": ".product_main .price_color"
+}
 ```
 
-The caller's own `router` always wins over the stored one. `--no-router`, or
-`SPIDER_AGENT_NO_ROUTER` set to any non-empty value, skips the stored router for one
-run. `spider-agent router clear` deletes it.
+Crawl up to 50 pages and save the results as newline-delimited JSON (NDJSON).
+Spider returns the matching fields without the full page body. On a
+[recorded product page](media/README.md#payload-savings), asking for just the fields
+reduced the response from 9,021 bytes to 187 bytes.
 
-## From Rust
+```bash
+spider-agent crawl https://books.toscrape.com \
+  --selectors fields.json --limit 50 --ndjson -o books.ndjson
+```
+
+Use `jq` to print one row per book. The filter skips category pages and the final run report.
+
+```bash
+jq -r 'select(.fields.title[0]) | .fields | "\(.price[0])  \(.title[0])"' books.ndjson
+```
+
+The demo produced these first three rows.
+
+```text
+£50.10  Soumission
+£20.66  Shakespeare's Sonnets
+£22.65  The Requiem Red
+```
+
+Already have the product URLs? Put one per line in `urls.txt` and skip link discovery.
+
+```bash
+spider-agent extract --selectors fields.json --ndjson < urls.txt
+```
+
+## CLI output and limits
+
+| Goal | Command |
+| --- | --- |
+| Read a page as JSON | `spider-agent scrape https://example.com --json` |
+| Search the web | `spider-agent search "Tokio 1.0 release" --json` |
+| Preview the request mode locally | `spider-agent route https://example.com` |
+| Inspect commands and output schemas | `spider-agent schema` |
+
+Results go to stdout and diagnostics go to stderr. `--json` returns one document
+with `items` and `report`. `--ndjson` streams one object per line, ending with a
+report that includes `served`, `refused`, `cost_credits`, and `elapsed_ms`.
+[Exit codes](spider-agent-cli/README.md#it-is-built-to-be-called-by-another-program)
+distinguish authentication, budget, site refusal, transport, and output errors.
+
+A CLI crawl follows the whole site unless you set `--limit`. Use `--wall` to limit
+elapsed seconds and `--budget` to stop further requests once the reported cost
+reaches your credit budget. A request already in progress can take the total over budget.
+
+[`spider-route`](spider-route/) chooses a request mode locally without an LLM call.
+You can also configure a [fallback provider](spider-agent-cli/README.md#provider-fallback)
+or enable the [parameter optimizer](docs/optimizer/architecture.md).
+
+## Rust client
+
+Add the [`spider-cloud-agent` crate](https://docs.rs/spider-cloud-agent) to your project.
+The client reads `SPIDER_API_KEY` or the credentials saved by `spider-agent login`.
 
 ```toml
 [dependencies]
-spider-cloud-agent = "0.5"
+spider-cloud-agent = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
-use spider_cloud_agent::{Spider, Need};
+use spider_cloud_agent::{Need, Spider};
 
-let spider = Spider::new()?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let spider = Spider::new()?;
+    let page = spider.scrape("https://example.com")
+        .need(Need::Markdown)
+        .max_tokens(4000)
+        .send()
+        .await?;
 
-// Markdown, trimmed to fit a context window.
-let page = spider.scrape("https://example.com")
-    .need(Need::Markdown)
-    .max_tokens(4000)
-    .send()
-    .await?;
-
-// Or just the fields, and the page body never crosses the wire.
-let fields = spider.scrape("https://example.com/product/1")
-    .need(Need::fields([("price", ".price"), ("title", "h1")]))
-    .send()
-    .await?;
-
-// The page and the links on it, in one call. `spider-agent --with-links` on
-// the command line.
-let page = spider.scrape("https://example.com")
-    .need(Need::Markdown)
-    .page_links(true)
-    .send()
-    .await?;
-let found = page.links.as_deref().unwrap_or_default();
+    println!("{}", page.text().unwrap_or_default());
+    Ok(())
+}
 ```
 
-## What it does that a plain binding does not
+See [field extraction](spider-cloud-agent/examples/fields_only.rs) and
+[request routing](spider-cloud-agent/examples/routing.rs) for more examples.
 
-**It chooses the settings.** Plain HTTP is many times cheaper and faster than a
-browser, and enough for a lot of pages. Guessing wrong costs you money in one
-direction and a failed fetch in the other. `spider-route` decides locally, in
-microseconds, from the shape of the request.
-
-**It keeps the two statuses apart.** The API reports how your call went and how
-the target site answered, and they share a number. A 403 in the first means your
-key is wrong. A 403 in the second means the site blocked you, and there is a
-sequence of settings worth trying next.
-
-**It returns less.** The API sends everything unless told otherwise. This crate
-sends nothing you did not ask for.
-
-Measured against a recorded 7.8KB product page, against the 9021 bytes you get
-by asking for nothing in particular:
-
-| asked for | bytes back | saved |
-|---|---|---|
-| `Need::fields(...)` | 187 | 97.9% |
-| `Need::Metadata` | 350 | 96.1% |
-| `Need::Links` | 505 | 94.4% |
-| `Need::Text` | 2156 | 76.1% |
-| `Need::Markdown` | 2249 | 75.1% |
-| `Need::Html` | 4342 | 51.9% |
-
-Regenerate these numbers with the ignored `measured_numbers` test:
-`cargo test -p spider-cloud-agent --test thrift_budget measured_numbers -- --ignored --nocapture`,
-which reads `spider-cloud-agent/tests/fixtures/thrift/product_page.json` for the
-table and `crawl_widgets.json` in the same directory for the crawl below.
-
-Across a six page crawl, dropping the navigation and footer that repeat on every
-page takes 5261 bytes to 2269, and 1333 approximate tokens to 509.
-
-Those are byte counts from running the request planner over recorded responses,
-so they measure what this crate asks for and returns, not the service.
-
-## How it routes
-
-Deciding whether a page needs a browser takes no language model. `spider-route`
-reads the shape of the URL and what happened the last time a similar request
-went out, and answers from rules in microseconds. It reads the host once, for its
-shape, and keeps no name.
-
-To route another way, implement the `Router` trait.
-
-## Learning cheaper settings
-
-The parameter optimizer is compiled in by default and does nothing until you pass
-one to `SpiderBuilder::optimizer`. Start in shadow mode, which scores edits and
-sends the baseline request unchanged. `default-features = false` leaves it out.
-The caller's settings always win. On the command line, `spider-agent optimize
-set --mode shadow` and `--optimize shadow` do the same thing for one machine or
-one run, and `--no-optimize` takes it back out. See the [optimizer architecture](docs/optimizer/architecture.md)
-for the gates and the evidence needed before applying edits.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

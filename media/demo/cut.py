@@ -1,134 +1,127 @@
 #!/usr/bin/env python3
-"""Joins the standing scenes into one walkthrough, media/out/walkthrough.mp4.
-
-Each scene is the take already in `out/`, played as recorded. It is scaled down
-only when it is wider or taller than the frame, never up, and set on the scene
-background. The last frame of a scene holds for a moment so its closing line
-can be read. A title card of one plain line goes in front of each scene. The
-cards carry no figures: every number in the walkthrough is one a scene printed
-when it ran.
-
-A scene with no standing take is left out and named, so a walkthrough can be
-cut on a machine that could not record all of them.
-
-Prints one JSON line: the scenes used, the ones left out, and the seconds the
-walkthrough runs.
-"""
+"""Build the inline GIF, seekable MP4 and still from the recorded CLI scenes."""
 import json
-import shutil
 import subprocess
-import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from xml.sax.saxutils import escape
 
-ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "media/out"
-WIDTH, HEIGHT, FPS = 1280, 720, 24
+OUT = Path(__file__).resolve().parents[1] / "out"
+WIDTH, HEIGHT, FPS = 1536, 536, 24
+MARGIN, HEADER = 32, 96
 BACKGROUND = "0x10151e"
-# A scene's frames carry no padding of their own, so the frame keeps some.
-MARGIN = 40
-CARD_SECONDS = 2.0
-HOLD_SECONDS = 2.0
-
-# The order a newcomer meets things in: install and a first page, the agent
-# clients on the machine, a model calling it, then what a run looks like.
+SPEED, HOLD_SECONDS = 2, 2
 SCENES = [
-    ("first-run", "Install it. The first page needs no account."),
-    ("store-to-rows", "Signed in, one command turns a whole store into rows."),
-    ("setup", "One command adds it to the agent clients you have."),
-    ("mcp-in-claude", "Claude Code searches the web and reads what it finds."),
-    ("claude-calls-agent", "Or from a shell: the agent reads the schema and picks the call."),
+    ("first-run", "Install the CLI and scrape a page"),
+    ("store-to-rows", "Extract book titles and prices"),
+    ("setup", "Connect your coding agents"),
+    ("mcp-in-claude", "Search and read a page with MCP"),
+    ("claude-calls-agent", "Run the CLI from Claude Code"),
 ]
 
-TAPE = """Output {frames}/
 
-Set Shell "bash"
-Set FontSize 30
-Set FontFamily "Menlo"
-Set Width {width}
-Set Height {height}
-Set Padding 32
-Set Framerate 24
-Set Theme {{ "background": "#10151e", "foreground": "#e0e6ef", "cursorColor": "#10151e", "black": "#10151e", "white": "#e0e6ef" }}
-
-Hide
-Type@1ms "bash media/demo/card.sh {text}"
-Enter
-Sleep 2s
-Show
-Sleep 500ms
-"""
+def ffmpeg(*args):
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args],
+                   check=True)
 
 
-def run(command, **kwargs):
-    subprocess.run(command, check=True, **kwargs)
+def duration(path):
+    return float(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "csv=p=0", path,
+    ]))
 
 
-def card(text, directory, index):
-    """One title card as a PNG, drawn by vhs in the scene font."""
-    # vhs takes an Output path relative to where it runs, and no other kind.
-    frames = Path(directory).relative_to(ROOT) / f"card-{index}"
-    tape = Path(directory) / f"card-{index}.tape"
-    # A tape string cannot hold a double quote, and the shell must see one word.
-    quoted = "'" + text.replace("'", "'\\''") + "'"
-    tape.write_text(TAPE.format(frames=frames, width=WIDTH, height=HEIGHT, text=quoted))
-    run(["vhs", str(tape)], cwd=ROOT, stdout=subprocess.DEVNULL)
-    stills = sorted((ROOT / frames).glob("frame-text-*.png"))
-    if not stills:
-        raise SystemExit(f"vhs drew no frame for the card: {text}")
-    return stills[-1]
+def header(path, title, index, count):
+    """Keep the chapter visible while the recording plays, even without audio."""
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEADER}">
+      <rect width="100%" height="100%" fill="#10151e"/>
+      <path fill="#22c55e" d="M33 36 C29 30 36 25 41 30 Q50 42 59 30
+        C64 25 71 30 67 36 L57 48 Q54 52 54 57 V62 A4 4 0 0 1 46 62
+        V57 Q46 52 43 48 Z"/>
+      <g font-family="Menlo, monospace" font-size="30">
+        <text x="86" y="58" fill="#fff" font-weight="bold">Spider Agent</text>
+        <text x="362" y="57" fill="#e0e6ef">{escape(title)}</text>
+        <text x="{WIDTH - MARGIN}" y="56" text-anchor="end" font-size="26"
+          fill="#a5b3c5"><tspan fill="#4ade80">{index:02}</tspan> / {count:02}</text>
+      </g>
+      <path stroke="#435064" stroke-width="2" d="M332 30 V65"/>
+      <rect y="{HEADER - 4}" width="100%" height="4" fill="#2c3747"/>
+    </svg>"""
+    subprocess.run(["rsvg-convert", "-o", path], input=svg, text=True, check=True)
 
 
-def fit(label):
-    """Onto the frame at its own size, or smaller when it does not fit."""
-    return (f"scale=w='min({WIDTH - 2 * MARGIN},iw)':h='min({HEIGHT - 2 * MARGIN},ih)'"
-            f":force_original_aspect_ratio=decrease,"
-            f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color={BACKGROUND},"
-            f"setsar=1,fps={FPS},format=yuv420p[{label}]")
+def assemble(scratch, scenes):
+    # Read each 12 fps recording once. At double speed these give us 24 fps
+    # without a second lossy encode of the original terminal text.
+    inputs, filters, labels = [], [], []
+    seconds = 0
+    for i, (name, title) in enumerate(scenes):
+        clip = OUT / f"{name}.gif"
+        banner = scratch / f"{name}.png"
+        header(banner, title, i + 1, len(scenes))
+        inputs += ["-ignore_loop", "1", "-i", clip, "-i", banner]
+        seconds += duration(clip) / SPEED + HOLD_SECONDS
+        filters.append(
+            f"[{2*i}:v]format=rgb24,setpts=(PTS-STARTPTS)/{SPEED},fps={FPS},"
+            f"tpad=stop_mode=clone:stop_duration={HOLD_SECONDS},"
+            f"scale=w='min({WIDTH - 2*MARGIN},iw)':h='min({HEIGHT - HEADER - 2*MARGIN},ih)'"
+            ":force_original_aspect_ratio=decrease,"
+            f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:{HEADER + MARGIN}:color={BACKGROUND},"
+            f"setsar=1[body{i}];[body{i}][{2*i+1}:v]overlay=0:0:format=rgb[chapter{i}]")
+        labels.append(f"[chapter{i}]")
+
+    # Normalize the time base after concat. Progress keeps moving while the
+    # last lines of each recording stay on screen long enough to read.
+    filters += [
+        "".join(labels) + f"concat=n={len(scenes)}:v=1:a=0,fps={FPS}[chapters]",
+        f"color=c=0x22c55e:s={WIDTH}x4:r={FPS}[bar]",
+        f"[chapters][bar]overlay=x='W*(t/{seconds}-1)':y={HEADER-4}:shortest=1:format=rgb[out]",
+    ]
+    # A lossless intermediate keeps compression noise out of the GIF palette.
+    master = scratch / "edit.mov"
+    ffmpeg(*inputs, "-filter_complex", ";".join(filters), "-map", "[out]",
+           "-c:v", "qtrle", master)
+
+    video = scratch / "walkthrough.mp4"
+    ffmpeg("-i", master, "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p",
+           "-g", str(5 * FPS), "-movflags", "+faststart", video)
+
+    # Use two passes so palette generation never buffers the whole movie.
+    palette = scratch / "palette.png"
+    ffmpeg("-i", master, "-vf", "fps=12,palettegen=max_colors=48:stats_mode=diff",
+           "-frames:v", "1", palette)
+    ffmpeg("-i", master, "-i", palette, "-filter_complex",
+           "[0:v]fps=12[v];[v][1:v]paletteuse=dither=none:diff_mode=rectangle",
+           "-loop", "0", scratch / "walkthrough.gif")
+    poster_time = duration(OUT / f"{scenes[0][0]}.gif") / SPEED
+    ffmpeg("-ss", str(poster_time), "-i", master, "-frames:v", "1",
+           scratch / "walkthrough.png")
+    # A still or a cut that stops at the first scene must not replace the demo.
+    for path in (scratch / "walkthrough.gif", video):
+        runtime = duration(path)
+        if abs(runtime - seconds) > 0.25:
+            raise SystemExit(f"{path.name} runs {runtime:.2f}s, expected {seconds:.2f}s")
+    return runtime
 
 
 def cut():
-    used = [(name, text) for name, text in SCENES if (OUT / f"{name}.mp4").exists()]
-    missing = [name for name, _ in SCENES if not (OUT / f"{name}.mp4").exists()]
-    if not used:
+    scenes = [scene for scene in SCENES if (OUT / f"{scene[0]}.gif").is_file()]
+    if not scenes:
         raise SystemExit("no standing scene to cut a walkthrough from")
 
-    # The cards are drawn under the ignored frames directory and go with it.
-    scratch = OUT / "frames/cards"
-    shutil.rmtree(scratch, ignore_errors=True)
-    scratch.mkdir(parents=True)
-    try:
-        inputs, filters, labels = [], [], []
-        for index, (name, text) in enumerate(used):
-            still = card(text, scratch, index)
-            inputs += ["-loop", "1", "-t", str(CARD_SECONDS), "-i", str(still)]
-            inputs += ["-i", str(OUT / f"{name}.mp4")]
-            filters.append(f"[{2 * index}:v]" + fit(f"c{index}"))
-            filters.append(f"[{2 * index + 1}:v]tpad=stop_mode=clone:"
-                           f"stop_duration={HOLD_SECONDS}," + fit(f"s{index}"))
-            labels += [f"[c{index}]", f"[s{index}]"]
-        filters.append("".join(labels) + f"concat=n={len(labels)}:v=1:a=0[out]")
+    with TemporaryDirectory(dir=OUT) as directory:
+        scratch = Path(directory)
+        seconds = assemble(scratch, scenes)
+        if (scratch / "walkthrough.gif").stat().st_size >= 2_000_000:
+            raise SystemExit("walkthrough.gif exceeds 2 MB")
+        for path in scratch.glob("walkthrough.*"):
+            path.replace(OUT / path.name)
 
-        target = OUT / "walkthrough.mp4"
-        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *inputs,
-             "-filter_complex", ";".join(filters), "-map", "[out]",
-             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-             str(target)])
-
-        # The poster is the first scene's closing frame, on the same frame.
-        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-             "-i", str(OUT / f"{used[0][0]}.png"),
-             "-vf", fit("p").rsplit(",fps=", 1)[0], "-frames:v", "1",
-             str(OUT / "walkthrough.png")])
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-
-    seconds = float(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "csv=p=0", str(target)],
-        check=True, capture_output=True, text=True).stdout.strip())
-    print(json.dumps({"scenes": [name for name, _ in used], "missing": missing,
+    print(json.dumps({"scenes": [name for name, _ in scenes],
+                      "missing": [scene[0] for scene in SCENES if scene not in scenes],
                       "seconds": round(seconds, 2)}))
 
 
 if __name__ == "__main__":
-    sys.exit(cut())
+    cut()

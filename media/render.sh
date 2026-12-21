@@ -28,6 +28,12 @@ export HISTFILE=/dev/null
 export BASH_SILENCE_DEPRECATION_WARNING=1
 export BASH_ENV="$PWD/media/demo/shell-env.sh"
 
+# Check the walkthrough dependency before spending credits on any recordings.
+if ! command -v rsvg-convert >/dev/null; then
+  echo 'Install librsvg for rsvg-convert to render the walkthrough headers.' >&2
+  exit 1
+fi
+
 takes="${TAKES:-3}"
 agent_takes="${TAKES:-${AGENT_TAKES:-1}}"
 scenes="${SCENES:-}"

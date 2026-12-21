@@ -1,20 +1,51 @@
-# spider-agent media
+# Spider Agent demos
 
-Eleven recorded scenes of spider-agent, and one walkthrough cut from five of
-them. Five scenes show the way in: the install and a first page with no account,
-a signed-in crawl of a whole store into rows, `setup`, a model searching and
-reading through the tools, and signing in with a code. The other six show a
-calling program driving the command. Most of what is on screen is
-machine-readable output: NDJSON records, a run report, an exit code. The
-measured payload table is the one scene written for a human eye.
+[Watch the five-part walkthrough](out/walkthrough.mp4) or open a single recording below.
+For setup instructions and runnable examples, see the [quickstart](../README.md#quickstart).
+
+## Scenes
+
+| Recording | What to look for |
+| --- | --- |
+| [Install and scrape](out/first-run.gif) | Read a page without an API key |
+| [Crawl a bookstore](out/store-to-rows.gif) | Extract 1,000 titles and prices using CSS selectors |
+| [Set up MCP](out/setup.gif) | Preview the changes and register the server |
+| [Search with Claude Code](out/mcp-in-claude.gif) | Find a release announcement and cite the source |
+| [Sign in remotely](out/device-login.gif) | Start a device login from a terminal |
+| [Read NDJSON in Python](out/agent-calls-agent.gif) | Process page records and stop at the run report |
+| [Preview routing and cost](out/route-and-cost.gif) | Compare a local routing decision with the credits spent on a scrape |
+| [Stream a crawl](out/streaming-crawl.gif) | Watch a consumer index pages as they arrive |
+| [Claude Code in the shell](out/claude-calls-agent.gif) | Discover the CLI schema and extract book data |
+| [Codex in the shell](out/codex-calls-agent.gif) | Run the same extraction task with Codex |
+| [Compare response sizes](out/payload-savings.gif) | Measure the difference between fields, Markdown, and HTML |
+
+## Rebuild the walkthrough
+
+Run this from the repository root to rebuild the [inline GIF](out/walkthrough.gif),
+[MP4](out/walkthrough.mp4), and [still image](out/walkthrough.png) from the five
+committed recordings. This step runs offline and needs Python 3, ffmpeg with
+libx264, ffprobe, and `rsvg-convert` from librsvg. The header uses Menlo with
+a monospace fallback.
+
+```sh
+python3 media/demo/cut.py
+```
+
+[The editor](demo/cut.py) plays the first four scenes in the table, then
+Claude Code in the shell. It reads each GIF once at double speed and holds the
+result for two seconds. The chapter number and progress bar stay visible.
+The timings printed in the terminal are the original measurements.
+
+The script reports any missing scenes. Check for `"missing": []` before publishing.
+The README uses the still for readers who prefer reduced motion.
 
 ## Re-record
 
 ```sh
-bash media/render.sh                              three takes per scene
-TAKES=5 bash media/render.sh                      five
-SCENES="agent-calls-agent" bash media/render.sh   one scene
-AGENT_TAKES=2 bash media/render.sh                two takes of the CLI scenes
+bash media/render.sh                              # three takes per standard scene
+TAKES=5 bash media/render.sh                      # five takes per scene
+SCENES="agent-calls-agent" bash media/render.sh   # one scene
+AGENT_TAKES=2 bash media/render.sh                # two takes of each coding agent scene
 ```
 
 The three scenes that drive a coding agent CLI run once per pass instead of three
@@ -23,7 +54,7 @@ times, because every take of those spends model tokens as well as credits.
 `claude` or `codex` is missing from PATH or signed out, render.sh prints why it
 passed the scene over and leaves the standing recording alone.
 
-It needs vhs, ffmpeg, jq, python3, Cargo, the Menlo font, and a release binary
+Recording also needs vhs, jq, Cargo, the Menlo font, and a release binary
 at `target/release/spider-agent` reporting the version in `Cargo.toml`. It puts that directory
 first on PATH, so the older binary in `~/.local/bin` is never used. The five
 live scenes use whatever key the CLI already has stored. No tape, argument or
@@ -89,7 +120,7 @@ Code and 144 for Codex, because nothing here knows in advance how long the fetch
 the agent settles on will be, and a line that wraps mid word is worse than a wide
 frame. GIFs must stay under 2,000,000 bytes.
 
-## Scenes
+## Recording notes
 
 ### First run
 
@@ -295,11 +326,16 @@ hidden plumbing, with the same notes written to the name Codex reads,
 codex exec -p spider --json '<same task>' | tee turn.jsonl | jq -rs 'map(.item.text? // empty)[-1]'
 ```
 
-The default sandbox is read only and blocks the network, which kills the fetch
-with a budget error and zero wire bytes. That used to be two flags and a config
-override on screen. They are now a profile at `$CODEX_HOME/spider.config.toml`,
-which the README at the root of the repository prints in full, and
-`--skip-git-repo-check` is gone because the scratch directory is a repository.
+The recorded run used a Codex profile at `$CODEX_HOME/spider.config.toml`
+to allow network requests from the scratch repository.
+
+```toml
+notify = []
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+network_access = true
+```
 
 This is the one scene with a filter on screen. Codex has no quiet mode. It
 narrates every step, prints a session id in its header, and ends on a usage
@@ -334,24 +370,8 @@ requests and not a credit comparison. Needs no key.
 | Markdown | 2,249 | 75.1% |
 | HTML | 4,342 | 51.9% |
 
-Every value matches the root README, and so does the crawl fixture: 5,261 bytes
-to 2,269, and 1,333 approximate tokens to 509.
-
-## The walkthrough
-
-`demo/cut.py` runs at the end of render.sh and joins the standing takes of five
-scenes into `out/walkthrough.mp4`, 1280 by 720: first run, store to rows, setup,
-MCP in Claude Code, Claude Code calls agent. Each scene plays as recorded and
-then holds its last frame for two seconds. A scene wider than the frame is
-scaled down to fit, and none is scaled up.
-
-A title card of one line sits in front of each scene. The ffmpeg used here has
-no text filter, so `demo/card.sh` prints the line in the middle of an empty vhs
-terminal and cut.py lifts one frame. The cards carry no figures. Every number in
-the walkthrough is one a scene printed when it ran.
-
-`out/walkthrough.png` is the poster, the closing frame of the first scene. A
-scene with no standing take is left out and named in the line cut.py prints.
+The six-page crawl fixture goes from 5,261 to 2,269 bytes and from
+1,333 to 509 approximate tokens after removing repeated navigation and footers.
 
 ## What is committed
 
@@ -375,5 +395,5 @@ The other four scenes kept their takes of 17 September 2026, recorded with
 were slower: 1,163 ms for the flagship, 266 ms for route and cost, 2,632 ms for
 the crawl, and a 4.6 second video for the local table.
 
-The eleven GIFs run 4.5 to 26.2 seconds and weigh 13 KB to 62 KB. The
-walkthrough runs 89 seconds and weighs 508 KB.
+The individual recordings run 4.5 to 26.2 seconds. The five-scene walkthrough
+runs about 45 seconds.
