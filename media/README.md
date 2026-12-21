@@ -1,6 +1,7 @@
 # Spider Agent demos
 
-[Watch the five-part walkthrough](out/walkthrough.mp4) or open a single recording below.
+[Watch the five-part walkthrough](https://github.com/spider-rs/spider-cloud-agent/raw/refs/heads/main/media/out/walkthrough.gif) · [Download MP4 (45 seconds)](https://github.com/spider-rs/spider-cloud-agent/raw/refs/heads/main/media/out/walkthrough.mp4)
+
 For setup instructions and runnable examples, see the [quickstart](../README.md#quickstart).
 
 ## Scenes
@@ -22,7 +23,7 @@ For setup instructions and runnable examples, see the [quickstart](../README.md#
 ## Rebuild the walkthrough
 
 Run this from the repository root to rebuild the [inline GIF](out/walkthrough.gif),
-[MP4](out/walkthrough.mp4), and [still image](out/walkthrough.png) from the five
+[MP4](https://github.com/spider-rs/spider-cloud-agent/raw/refs/heads/main/media/out/walkthrough.mp4), and [still image](out/walkthrough.png) from the five
 committed recordings. This step runs offline and needs Python 3, ffmpeg with
 libx264, ffprobe, and `rsvg-convert` from librsvg. The header uses Menlo with
 a monospace fallback.

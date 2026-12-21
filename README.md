@@ -24,14 +24,14 @@ spider-agent scrape https://example.com
 or you want to crawl, search, or extract fields, run **`spider-agent login`**.
 For CI, set `SPIDER_API_KEY` in your environment.
 
-<a href="media/out/walkthrough.mp4">
+<a href="https://github.com/spider-rs/spider-cloud-agent/raw/refs/heads/main/media/out/walkthrough.gif">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="media/out/walkthrough.png">
     <img src="media/out/walkthrough.gif" width="100%" alt="Spider Agent walkthrough showing a first scrape, a bookstore crawl, MCP setup, and Claude Code using both MCP and the CLI">
   </picture>
 </a>
 
-[Watch the 45-second walkthrough (MP4)](media/out/walkthrough.mp4) · [Browse all 11 demos](media/README.md#scenes)
+[Full-size animation](https://github.com/spider-rs/spider-cloud-agent/raw/refs/heads/main/media/out/walkthrough.gif) · [Download MP4 (45 seconds)](https://github.com/spider-rs/spider-cloud-agent/raw/refs/heads/main/media/out/walkthrough.mp4) · [Browse all 11 demos](media/README.md#scenes)
 
 <details>
 <summary>Install with Cargo, verify a release, or sign in over SSH</summary>
