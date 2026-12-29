@@ -85,7 +85,7 @@ fn a_session_answers_each_request_and_leaves_cleanly_when_stdin_closes() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
     assert!(with_id(&messages, 3)["result"].is_object());
 }

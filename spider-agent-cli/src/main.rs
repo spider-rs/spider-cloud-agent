@@ -12,15 +12,20 @@
 
 #![forbid(unsafe_code)]
 
+mod channels;
 mod cli;
 mod commands;
 mod emit;
 mod exit;
+mod input;
 mod optimize;
 mod progress;
 mod records;
+mod remote;
 mod session;
 mod setup;
+mod share;
+mod tunnel;
 mod update;
 
 use std::io::Write;
@@ -54,7 +59,11 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(dispatch(&parsed, log)) {
+    let outcome = runtime.block_on(dispatch(&parsed, log));
+    // A name lookup cannot be cancelled, and waiting for one that stalls would
+    // hold the terminal after the work is done.
+    runtime.shutdown_background();
+    match outcome {
         Ok(code) => code.into(),
         Err(failure) => {
             if !failure.is_silent() {
@@ -76,6 +85,8 @@ pub(crate) async fn dispatch(parsed: &Cli, log: Log) -> Result<Code, Failure> {
         Some(Command::Extract(args)) => commands::pages::extract(global, args, log).await,
         Some(Command::Links(args)) => commands::pages::links(global, args, log).await,
         Some(Command::Search(args)) => commands::query::search(global, args, log).await,
+        Some(Command::Reach(args)) => commands::reach::command(global, args, log).await,
+        Some(Command::Watch(args)) => commands::watch::command(global, args, log).await,
         Some(Command::Screenshot(args)) => commands::pages::screenshot(global, args, log).await,
         Some(Command::Transform(args)) => commands::pages::transform(global, args, log).await,
         Some(Command::Run(args)) => commands::run::run(global, args, log).await,

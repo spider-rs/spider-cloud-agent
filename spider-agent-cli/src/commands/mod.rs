@@ -7,8 +7,10 @@ pub mod mcp;
 pub mod optimize;
 pub mod pages;
 pub mod query;
+pub mod reach;
 pub mod router;
 pub mod run;
+pub mod watch;
 
 use std::time::{Duration, Instant};
 

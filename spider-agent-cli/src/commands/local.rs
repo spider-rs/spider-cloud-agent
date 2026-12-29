@@ -76,6 +76,8 @@ fn document() -> serde_json::Value {
             "extract": "named fields, no page bytes on the wire. Default format ndjson.",
             "links": "the links on a page. Default format text.",
             "search": "a query. Default format ndjson.",
+            "reach": "a known site, by link or by channel and action. reach channels lists them. --signed-in reads in a session a person shares.",
+            "watch": "a remote browser drawn in a terminal, or its text when piped. --share lets reach --signed-in read in it.",
             "screenshot": "a picture. Needs --output or --output-dir.",
             "transform": "convert markup you already hold. Nothing is fetched.",
             "run": "work a goal over addresses until it is met or the budget stops it.",
@@ -423,6 +425,8 @@ mod tests {
             "extract",
             "links",
             "search",
+            "reach",
+            "watch",
             "screenshot",
             "transform",
             "run",
@@ -444,7 +448,7 @@ mod tests {
         }
         assert_eq!(
             commands.len(),
-            22,
+            24,
             "a command was added or removed without a line here"
         );
     }

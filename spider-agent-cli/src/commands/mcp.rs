@@ -485,6 +485,28 @@ fn plan(name: &str, arguments: &Map<String, Value>) -> Result<Plan, String> {
             tail.push(required(arguments, "query")?);
             &["query", "limit", "fetch_pages"]
         }
+        "spider_reach" => {
+            words.push("reach".to_string());
+            if let Some(limit) = whole(arguments, "limit")? {
+                words.extend(["--limit".to_string(), limit.to_string()]);
+            }
+            if flag(arguments, "signed_in")? {
+                words.push("--signed-in".to_string());
+            }
+            match (text(arguments, "url")?, text(arguments, "channel")?) {
+                (Some(url), None) => tail.extend(["read".to_string(), url]),
+                (None, Some(channel)) => {
+                    tail.push(channel);
+                    tail.push(required(arguments, "action")?);
+                    tail.extend(text(arguments, "input")?);
+                }
+                (None, None) => tail.push("channels".to_string()),
+                (Some(_), Some(_)) => {
+                    return Err("give url, or channel and action, not both".to_string());
+                }
+            }
+            &["url", "channel", "action", "input", "limit", "signed_in"]
+        }
         "spider_links" => {
             words.push("links".to_string());
             tail.push(required(arguments, "url")?);
@@ -741,6 +763,20 @@ fn tools() -> Value {
             Some(&caps),
         ),
         tool(
+            "spider_reach",
+            "Read a known site: GitHub, YouTube, LinkedIn, Hacker News, Instagram and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work.",
+            json!({
+                "url": { "type": "string", "description": "A link. The channel is picked from it." },
+                "channel": { "type": "string", "description": "A channel name, such as github." },
+                "action": { "type": "string", "description": "What to do there, such as issues." },
+                "input": { "type": "string", "description": "The name, link or query the action takes." },
+                "signed_in": { "type": "boolean", "description": "Read as the person, in the browser they signed in to and share. Only when they asked for it." },
+                "limit": { "type": "integer", "minimum": 1, "description": "How many results a search returns." }
+            }),
+            &[],
+            Some(&caps),
+        ),
+        tool(
             "spider_links",
             "Collect the links on a page without reading its content.",
             json!({ "url": url }),
@@ -954,6 +990,7 @@ mod tests {
                 "spider_scrape",
                 "spider_crawl",
                 "spider_search",
+                "spider_reach",
                 "spider_links",
                 "spider_transform",
                 "spider_get_credits",
@@ -977,6 +1014,11 @@ mod tests {
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             let mut call = Map::new();
             for (key, schema) in properties {
+                // A link and a channel say the same thing two ways, and the
+                // tool takes one of them. The link has its own test.
+                if name == "spider_reach" && key == "url" {
+                    continue;
+                }
                 let value = match (schema["type"].as_str().unwrap(), schema.get("enum")) {
                     ("string", Some(names)) => names[0].clone(),
                     ("string", None) => json!("https://example.com"),
@@ -991,6 +1033,18 @@ mod tests {
             let plan = plan(name, &call).unwrap_or_else(|e| panic!("{name}: {e}"));
             Cli::try_parse_from(&plan.words).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+
+    #[test]
+    fn reach_takes_a_link_or_a_channel_and_never_both() {
+        let link = json!({"url": "https://example.com", "signed_in": true});
+        let words = plan("spider_reach", &arguments(link)).unwrap().words;
+        assert!(words.contains(&"--signed-in".to_string()));
+        Cli::try_parse_from(&words).unwrap();
+        let both = json!({"url": "https://example.com", "channel": "web", "action": "read"});
+        assert!(plan("spider_reach", &arguments(both)).is_err());
+        let words = plan("spider_reach", &Map::new()).unwrap().words;
+        assert_eq!(words.last().map(String::as_str), Some("channels"));
     }
 
     #[test]
