@@ -462,7 +462,8 @@ fn check_text(
 /// line in a document telling someone what to run locally.
 pub fn host_findings(line: &str, shipped_source: bool) -> Vec<String> {
     let mut out = Vec::new();
-    let lower = line.to_ascii_lowercase();
+    // `$HOME/.local/bin` is where the installer puts the binary, not a host.
+    let lower = line.to_ascii_lowercase().replace("/.local/", "/");
     for suffix in [".internal", ".local"] {
         if !leak_words::find_term(&lower, suffix).is_empty() {
             out.push(format!(
@@ -847,6 +848,8 @@ mod tests {
             1
         );
         assert!(host_findings("url = \"https://example.com/health\"", true).is_empty());
+        assert!(host_findings("export PATH=\"$HOME/.local/bin:$PATH\"", true).is_empty());
+        assert_eq!(host_findings("https://box.local/.local/bin", true).len(), 1);
     }
 
     #[test]

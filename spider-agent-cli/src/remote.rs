@@ -520,6 +520,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     const KEY: &str = "sk-not-a-real-key";
+    /// This computer, as it names itself.
+    const HERE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 1);
 
     fn options(ip: Ip) -> Options {
         Options {
@@ -560,7 +562,7 @@ mod tests {
     #[test]
     fn the_key_is_in_the_header_and_not_in_the_address() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
             let (head, session) = tokio::join!(accept(&listener), async {
                 let session = Session::open_at(&endpoint, KEY, &options(Ip::Remote)).await;
@@ -581,7 +583,7 @@ mod tests {
     #[test]
     fn a_page_is_returned_once_it_stops_changing() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
             let service = tokio::spawn(async move {
                 let (_, mut socket) = accept(&listener).await;
@@ -619,7 +621,7 @@ mod tests {
     #[test]
     fn my_ip_waits_for_the_service_to_agree() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
             let service = tokio::spawn(async move {
                 let (head, mut socket) = accept(&listener).await;
@@ -633,7 +635,7 @@ mod tests {
                 // An address on this computer, asked for by a page.
                 let mut open = b"SXT1\x01\0\0\0\x01".to_vec();
                 open.extend_from_slice(&8080u16.to_be_bytes());
-                open.extend_from_slice(b"127.0.0.1");
+                open.extend_from_slice(HERE.to_string().as_bytes());
                 socket.send(Message::Binary(open.into())).await.unwrap();
                 let answer = socket.next().await.unwrap().unwrap().into_data();
                 (answer, socket)
@@ -653,7 +655,7 @@ mod tests {
     #[test]
     fn a_session_is_private_only_once_the_service_says_so() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
             let service = tokio::spawn(async move {
                 let (head, mut socket) = accept(&listener).await;
@@ -683,7 +685,7 @@ mod tests {
     #[test]
     fn a_session_that_did_not_offer_this_connection_does_not_lend_it() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
             let service = tokio::spawn(async move {
                 let (_, mut socket) = accept(&listener).await;

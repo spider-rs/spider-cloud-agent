@@ -106,7 +106,8 @@ page and leaves.
 
 The browser runs at Spider, so what you type passes through it. Typing stays \
 off, and the line says view only, until the service confirms that the session \
-is private: nothing from it is kept or shared, and it ends with this command.
+is private: what you type and the pages you see are not saved or shared, and \
+the session ends with this command.
 
 --share lets an agent on this computer read in the session you are signed in to, \
 with spider-agent reach read URL --signed-in. Sign in, then press Ctrl-G to let \

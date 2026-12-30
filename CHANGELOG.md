@@ -7,6 +7,24 @@ error.
 
 ## Unreleased
 
+- `spider-agent reach` reads a known site from a link. `reach channels` lists the
+  sites and says which ones do not work yet. A login wall or a human check comes
+  back as an error with the reason. The MCP server gains one tool for the same
+  thing, `spider_reach`.
+- `spider-agent watch URL` draws a remote browser in the terminal. You can click,
+  scroll, type and paste. Piped, or with `--output`, it writes the page's text.
+  Typing stays off until the service confirms that the session is private.
+- `--ip mine`, on both commands, sends that one session's traffic out through
+  this computer's connection. The browser stays remote. Addresses on your own
+  network are refused, and the session ends if the path fails.
+- `watch --share` lets an agent on this computer read pages of the site you opened,
+  in the session you signed in to, once you press Ctrl-G. The agent asks with
+  `reach read URL --signed-in`.
+- The daily update check no longer gives up without a word when it starts faster
+  than the command that launched it. Before, that skipped the check for a day.
+- Dependencies: `tokio-tungstenite` and `futures-util` are new. serde, serde_json,
+  url and pin-project-lite are updated, which clears four advisories.
+
 ## 0.8.1 (2026-11-19)
 
 - `--max-tokens`, and `max_tokens` on an MCP tool call, no longer cut a page that

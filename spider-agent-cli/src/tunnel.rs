@@ -645,6 +645,8 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    /// This computer, as it names itself.
+    const HERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
     const HOME: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 
     fn anywhere(_: SocketAddr) -> bool {
@@ -676,7 +678,7 @@ mod tests {
     #[test]
     fn a_site_that_answers_an_upload_early_is_still_heard() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (sender, mut out) = mpsc::channel(64);
             let mut tunnel = lent(sender, anywhere);
@@ -716,7 +718,7 @@ mod tests {
     fn open(port: u16) -> Vec<u8> {
         Frame::Open {
             port,
-            host: "127.0.0.1".into(),
+            host: HERE.to_string(),
         }
         .encode(1)
     }
@@ -762,35 +764,38 @@ mod tests {
     #[test]
     fn a_page_cannot_reach_the_network_this_computer_is_on() {
         for ip in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "100.64.0.1",
-            "0.0.0.0",
-            "224.0.0.1",
-            "255.255.255.255",
-            "198.18.0.1",
+            [127, 0, 0, 1],
+            [10, 0, 0, 1],
+            [172, 16, 0, 1],
+            [192, 168, 1, 1],
+            [169, 254, 169, 254],
+            [100, 64, 0, 1],
+            [0, 0, 0, 0],
+            [224, 0, 0, 1],
+            [255, 255, 255, 255],
+            [198, 18, 0, 1],
+        ] {
+            let ip = Ipv4Addr::from(ip);
+            assert!(!public(ip.into()), "{ip}");
+            assert!(!public(ip.to_ipv6_mapped().into()), "{ip} inside IPv6");
+        }
+        for ip in [
             "::1",
             "::",
             "fe80::1",
             "fd00::1",
             "ff02::1",
-            "::ffff:192.168.1.1",
             "64:ff9b::c0a8:101",
             "2002:c0a8:101::1",
             "2001:db8::1",
         ] {
             assert!(!public(ip.parse().unwrap()), "{ip}");
         }
-        for ip in [
-            "1.1.1.1",
-            "172.32.0.1",
-            "100.128.0.1",
-            "2606:4700::1111",
-            "64:ff9b::101:101",
-        ] {
+        for ip in [[1, 1, 1, 1], [172, 32, 0, 1], [100, 128, 0, 1]] {
+            let ip = Ipv4Addr::from(ip);
+            assert!(public(ip.into()), "{ip}");
+        }
+        for ip in ["2606:4700::1111", "64:ff9b::101:101"] {
             assert!(public(ip.parse().unwrap()), "{ip}");
         }
         let device: Ipv6Addr = "2600:1700:aaaa:10::5".parse().unwrap();
@@ -800,23 +805,26 @@ mod tests {
 
     #[test]
     fn mail_and_login_ports_are_closed() {
+        let at = |port| SocketAddr::from(([1, 1, 1, 1], port));
         for port in [22, 25, 139, 445, 465, 587, 2525] {
-            assert!(!may_dial(SocketAddr::new("1.1.1.1".parse().unwrap(), port)));
+            assert!(!may_dial(at(port)));
         }
-        assert!(may_dial("1.1.1.1:443".parse().unwrap()));
-        assert!(may_dial("1.1.1.1:8443".parse().unwrap()));
+        assert!(may_dial(at(443)));
+        assert!(may_dial(at(8443)));
     }
 
     #[test]
     fn a_name_that_resolves_to_this_computer_is_refused() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (sender, mut out) = mpsc::channel(8);
             let mut tunnel = lent(sender, may_dial);
             let frame = Frame::Open {
                 port,
-                host: "localhost".into(),
+                // The loopback address as one number. It is not an address
+                // to a parser, and it is to the system's resolver.
+                host: u32::from(HERE).to_string(),
             };
             tunnel.receive(&frame.encode(1)).unwrap();
             assert_eq!(
@@ -830,7 +838,7 @@ mod tests {
     #[test]
     fn bytes_pass_both_ways_past_a_full_window() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let size = WINDOW * 3 + 17;
             let site = tokio::spawn(async move {
@@ -885,7 +893,7 @@ mod tests {
     #[test]
     fn a_service_that_overruns_a_window_loses_the_stream() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (sender, mut out) = mpsc::channel(4);
             let mut tunnel = lent(sender, anywhere);
@@ -931,7 +939,7 @@ mod tests {
     #[test]
     fn closing_the_session_closes_its_connections() {
         block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (sender, mut out) = mpsc::channel(4);
             let mut tunnel = lent(sender, anywhere);
