@@ -12,7 +12,7 @@
     "about": "List the open issues of a repository", "example": "tokio-rs/tokio" },
   { "channel": "github", "action": "repo", "hosts": ["github.com"], "paths": ["/*/*"], "url": "https://github.com/{}", "spider_ip": true,
     "about": "Read a repository's README", "example": "tokio-rs/tokio" },
-  { "channel": "github", "action": "search", "url": "https://github.com/search?type=repositories&q={q}", "spider_ip": true,
+  { "channel": "github", "action": "search", "lean": "images", "url": "https://github.com/search?type=repositories&q={q}", "spider_ip": true,
     "about": "Search repositories", "example": "web crawler rust" },
 
   { "channel": "youtube", "action": "transcript", "url": "{}", "goal": "metadata", "needs": "yt_transcript", "spider_ip": true,
@@ -20,7 +20,7 @@
   { "channel": "youtube", "action": "channel", "hosts": ["youtube.com"], "paths": ["/@*", "/@*/videos", "/channel/*"], "url": "https://www.youtube.com/@{}/videos", "mode": "browser", "proof": "/watch?v=",
     "spider_ip": true,
     "about": "List a channel's recent videos", "example": "3blue1brown" },
-  { "channel": "youtube", "action": "search", "hosts": ["youtube.com"], "paths": ["/results"], "url": "https://www.youtube.com/results?search_query={q}", "mode": "browser", "proof": "/watch?v=",
+  { "channel": "youtube", "action": "search", "lean": "images", "hosts": ["youtube.com"], "paths": ["/results"], "url": "https://www.youtube.com/results?search_query={q}", "mode": "browser", "proof": "/watch?v=",
     "spider_ip": true,
     "about": "Search videos", "example": "rust web crawler" },
   { "channel": "youtube", "action": "video", "hosts": ["youtube.com", "youtu.be"], "paths": ["/watch", "/shorts/*", "/*"], "url": "{}", "goal": "metadata", "spider_ip": true,
@@ -62,7 +62,7 @@
 
   { "channel": "bilibili", "action": "video", "hosts": ["bilibili.com"], "paths": ["/video/*"], "url": "https://www.bilibili.com/video/{}/", "goal": "metadata", "needs": "title", "spider_ip": true,
     "about": "Read a video's title, description and counts", "example": "BV1NSUCzzEVg" },
-  { "channel": "bilibili", "action": "search", "hosts": ["search.bilibili.com"], "paths": ["/*"], "url": "https://search.bilibili.com/all?keyword={q}", "proof": "/video/BV", "spider_ip": true,
+  { "channel": "bilibili", "action": "search", "lean": "images", "hosts": ["search.bilibili.com"], "paths": ["/*"], "url": "https://search.bilibili.com/all?keyword={q}", "proof": "/video/BV", "spider_ip": true,
     "about": "Search videos", "example": "rust" },
 
   { "channel": "v2ex", "action": "hot", "url": "https://www.v2ex.com/api/topics/hot.json", "rows": ["title", "url", "node.title", "content"], "argument": false, "spider_ip": true,
@@ -75,7 +75,7 @@
   { "channel": "xueqiu", "action": "quote", "hosts": ["xueqiu.com"], "paths": ["/S/*"], "url": "https://xueqiu.com/S/{}", "spider_ip": true,
     "about": "Read a stock's price and figures", "example": "SH600519" },
 
-  { "channel": "xiaoyuzhou", "action": "podcast", "hosts": ["xiaoyuzhoufm.com"], "paths": ["/podcast/*"], "url": "https://www.xiaoyuzhoufm.com/podcast/{}", "proof": "/episode/", "spider_ip": true,
+  { "channel": "xiaoyuzhou", "action": "podcast", "lean": "titles", "hosts": ["xiaoyuzhoufm.com"], "paths": ["/podcast/*"], "url": "https://www.xiaoyuzhoufm.com/podcast/{}", "proof": "/episode/", "spider_ip": true,
     "about": "List a podcast's recent episodes", "example": "5e280fab418a84a0461faa3c" },
   { "channel": "xiaoyuzhou", "action": "episode", "hosts": ["xiaoyuzhoufm.com"], "paths": ["/episode/*"], "url": "https://www.xiaoyuzhoufm.com/episode/{}", "spider_ip": true,
     "about": "Read an episode's notes", "example": "6b29f616f59d3cbe2273c331" },

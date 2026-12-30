@@ -54,6 +54,16 @@ to the list in the private checkout. That mode runs both checks with `--require-
 zero-term lists fail. Ordinary checks keep the private list optional. Do not
 move the private terms into this repo, since that is the leak the tool exists to prevent.
 
+## reach-table
+
+```
+cargo run -p xtask -- reach-table ../spider-reach/README.md
+cargo run -p xtask -- reach-table ../spider-reach/README.md --check
+```
+
+Writes the table of sites in the Spider Reach README from
+`spider-agent-cli/src/channels.json`. Run it after a release that changes that file.
+
 ## redact
 
 ```

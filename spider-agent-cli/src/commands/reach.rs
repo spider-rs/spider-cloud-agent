@@ -423,15 +423,20 @@ fn answer(action: &Action, page: &Page) -> Result<Item, String> {
     if let Some(reason) = action.wall(&text).or_else(|| action.unproven(&text)) {
         return Err(reason.to_string());
     }
+    let lean = action.leaned(&text);
     if let Value::Object(value) = &mut item.value {
         value.insert("channel".into(), json!(action.channel));
         value.insert("action".into(), json!(action.action));
         if rows || action.wants_metadata() {
             value.insert("body".into(), json!(text));
+        } else if let Some(lean) = &lean {
+            value.insert("body".into(), json!(lean));
         }
     }
     if rows || action.wants_metadata() {
         item = item.with_text(text, "txt");
+    } else if let Some(lean) = lean {
+        item = item.with_text(lean, "md");
     }
     Ok(item)
 }

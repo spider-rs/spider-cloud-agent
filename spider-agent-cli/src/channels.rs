@@ -70,6 +70,10 @@ pub struct Action {
     /// list. A dot reaches into a nested object.
     #[serde(default)]
     pub rows: Vec<String>,
+    /// What a list page leaves out: `images` for the address of each picture,
+    /// `titles` for all of an entry but its title and its link.
+    #[serde(default)]
+    pub lean: Option<String>,
     /// Where a person signs in, for a site that shows its pages to members.
     #[serde(default)]
     pub sign_in: Option<String>,
@@ -86,6 +90,64 @@ pub struct Action {
 
 fn yes() -> bool {
     true
+}
+
+/// One markdown link or picture.
+struct Link<'a> {
+    label: &'a str,
+    target: &'a str,
+    /// The first byte after it.
+    end: usize,
+}
+
+impl<'a> Link<'a> {
+    /// The link whose opening bracket is at `open`.
+    fn at(text: &'a str, open: usize) -> Option<Link<'a>> {
+        let close = pair(text, open, b'[', b']')?;
+        let end = pair(text, close + 1, b'(', b')')?;
+        Some(Link {
+            label: text.get(open + 1..close)?,
+            target: text.get(close + 2..end)?,
+            end: end + 1,
+        })
+    }
+}
+
+/// A piece of the text, or nothing when the ends do not fall on characters.
+fn cut(text: &str, range: std::ops::Range<usize>) -> &str {
+    text.get(range).unwrap_or_default()
+}
+
+/// The furthest a link is followed for its closing mark, so markup that never
+/// closes costs a bounded read.
+const LINK_REACH: usize = 64 * 1024;
+
+/// Where the mark opened at `from` closes. A backslash escapes the next byte.
+fn pair(text: &str, from: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(from) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut at = from;
+    while let Some(&byte) = bytes.get(at) {
+        if at - from > LINK_REACH {
+            break;
+        }
+        match byte {
+            b'\\' => at += 1,
+            _ if byte == open => depth += 1,
+            _ if byte == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Every action, in the order the table lists them.
@@ -229,6 +291,39 @@ impl Action {
             .find(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             .ok_or_else(|| format!("{link} has no number to look up"))?;
         self.address(id)
+    }
+
+    /// A list page without what an agent would pay to read and not use.
+    ///
+    /// A picture keeps its caption. Markup that does not close is left as it
+    /// came.
+    pub fn leaned(&self, text: &str) -> Option<String> {
+        let titles = self.lean.as_deref()? == "titles";
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        while let Some(found) = cut(text, at..text.len()).find("![") {
+            let bang = at + found;
+            let Some(picture) = Link::at(text, bang + 1) else {
+                out.push_str(cut(text, at..bang + 2));
+                at = bang + 2;
+                continue;
+            };
+            let entry =
+                (titles && !picture.label.trim().is_empty() && cut(text, at..bang).ends_with('['))
+                    .then(|| Link::at(text, bang - 1))
+                    .flatten();
+            out.push_str(cut(text, at..bang));
+            out.push_str(picture.label);
+            at = picture.end;
+            if let Some(entry) = entry {
+                out.push_str("](");
+                out.push_str(entry.target);
+                out.push(')');
+                at = entry.end;
+            }
+        }
+        out.push_str(cut(text, at..text.len()));
+        Some(out)
     }
 
     /// The records of a JSON list as text, one block each.
@@ -449,6 +544,31 @@ mod tests {
         }
         assert!(topic.address("https://www.v2ex.com/t/abc").is_err());
         assert!(topic.address("https://example.org/t/1").is_err());
+    }
+
+    #[test]
+    fn a_list_page_keeps_captions_and_drops_picture_addresses() {
+        let search = named("bilibili", "search").unwrap();
+        let page = "![](https://i.example/load.gif)\n[![\u{7f8e}\u{98df} \\] a](https://i.example/a_(1).jpg) 04:09](https://v.example/video/BV1)\nend";
+        assert_eq!(
+            search.leaned(page).unwrap(),
+            "\n[\u{7f8e}\u{98df} \\] a 04:09](https://v.example/video/BV1)\nend"
+        );
+        // Nothing closes, so nothing is dropped.
+        for broken in ["![", "![a", "![a](", "![a] (b)", "x ![a](b", "![\u{7f8e}"] {
+            assert_eq!(search.leaned(broken).unwrap(), broken);
+        }
+        assert!(named("web", "read").unwrap().leaned(page).is_none());
+    }
+
+    #[test]
+    fn a_podcast_lists_titles_without_the_notes() {
+        let podcast = named("xiaoyuzhou", "podcast").unwrap();
+        let page = "# Show\n* [![One](i.png)One long\nnotes [1]](https://p.example/episode/1)\n12 min\n* [![](i.png)Two](https://p.example/episode/2)";
+        assert_eq!(
+            podcast.leaned(page).unwrap(),
+            "# Show\n* [One](https://p.example/episode/1)\n12 min\n* [Two](https://p.example/episode/2)"
+        );
     }
 
     #[test]

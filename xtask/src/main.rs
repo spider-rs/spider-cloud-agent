@@ -6,6 +6,7 @@
 mod fixtures;
 mod leak_words;
 mod leakcheck;
+mod reach_table;
 mod redact;
 
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
     };
     let result = match command {
         "leakcheck" => leakcheck::run(rest),
+        "reach-table" => reach_table::run(rest),
         "redact" => redact::run(rest),
         "help" | "--help" | "-h" => {
             usage();
@@ -52,6 +54,11 @@ xtask, repo tasks for spider-agent.
       the list cargo package would ship. --tree checks the working tree instead,
       which is faster and does not need the workspace to compile. --explain prints
       the denylist categories. Exits non-zero on any finding.
+
+  cargo run -p xtask -- reach-table <README> [--check]
+      Write the table of sites that `spider-agent reach` reads between the
+      channels marks in a README. --check changes nothing and exits non-zero
+      when the table is out of date.
 
   cargo run -p xtask -- redact <file> [-o <out>] [--in-place]
       Rewrite a recorded api response into a publishable fixture: hosts become

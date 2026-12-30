@@ -5,6 +5,11 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.9.3 (2026-12-30)
+
+- `reach` lists are shorter. Video and repository searches leave out picture
+  addresses, and a Xiaoyuzhou podcast lists its episodes by title and link.
+
 ## 0.9.2 (2026-12-30)
 
 - `reach` reads V2EX topics and replies, Bilibili videos and search, Xueqiu quotes,
