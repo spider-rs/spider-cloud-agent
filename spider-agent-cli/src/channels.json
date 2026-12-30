@@ -17,9 +17,11 @@
 
   { "channel": "youtube", "action": "transcript", "url": "{}", "goal": "metadata", "needs": "yt_transcript", "spider_ip": true,
     "about": "Read a video's captions. Many videos return none today", "example": "https://www.youtube.com/watch?v=dQw4w9WgXcQ" },
-  { "channel": "youtube", "action": "channel", "hosts": ["youtube.com"], "paths": ["/@*", "/@*/videos", "/channel/*"], "url": "https://www.youtube.com/@{}/videos", "mode": "browser", "spider_ip": true,
+  { "channel": "youtube", "action": "channel", "hosts": ["youtube.com"], "paths": ["/@*", "/@*/videos", "/channel/*"], "url": "https://www.youtube.com/@{}/videos", "mode": "browser", "proof": "/watch?v=",
+    "spider_ip": true,
     "about": "List a channel's recent videos", "example": "3blue1brown" },
-  { "channel": "youtube", "action": "search", "hosts": ["youtube.com"], "paths": ["/results"], "url": "https://www.youtube.com/results?search_query={q}", "mode": "browser", "spider_ip": true,
+  { "channel": "youtube", "action": "search", "hosts": ["youtube.com"], "paths": ["/results"], "url": "https://www.youtube.com/results?search_query={q}", "mode": "browser", "proof": "/watch?v=",
+    "spider_ip": true,
     "about": "Search videos", "example": "rust web crawler" },
   { "channel": "youtube", "action": "video", "hosts": ["youtube.com", "youtu.be"], "paths": ["/watch", "/shorts/*", "/*"], "url": "{}", "goal": "metadata", "spider_ip": true,
     "walls": ["Enjoy the videos and music you love, upload original content"],
@@ -35,7 +37,8 @@
   { "channel": "hackernews", "action": "item", "hosts": ["news.ycombinator.com"], "paths": ["/item"], "url": "https://news.ycombinator.com/item?id={}", "spider_ip": true,
     "about": "Read a story with its comments", "example": "1" },
 
-  { "channel": "instagram", "action": "profile", "hosts": ["instagram.com"], "paths": ["/*"], "url": "https://www.instagram.com/{}/", "goal": "metadata", "needs": "description", "spider_ip": true,
+  { "channel": "instagram", "action": "profile", "hosts": ["instagram.com"], "paths": ["/*"], "url": "https://www.instagram.com/{}/", "goal": "metadata", "needs": "description", "walls": ["Login • Instagram", "Welcome back to Instagram. Sign in"],
+    "spider_ip": true,
     "about": "Read a public profile's bio line and counts", "example": "nasa" },
 
   { "channel": "reddit", "action": "search", "search": "site:reddit.com {}", "spider_ip": true,

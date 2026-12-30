@@ -5,6 +5,12 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.9.1 (unreleased)
+
+- `reach` no longer returns Instagram's sign-in page, YouTube's cookie page or a
+  YouTube list with no videos in it as an answer. Each is now an error with the
+  reason.
+
 ## 0.9.0 (2026-12-30)
 
 - `spider-agent reach` reads a known site from a link. `reach channels` lists the

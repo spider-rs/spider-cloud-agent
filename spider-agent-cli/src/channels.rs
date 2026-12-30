@@ -14,11 +14,12 @@ const TABLE: &str = include_str!("channels.json");
 ///
 /// Checked on short bodies only. An article that quotes one of these lines is
 /// longer than any of the walls that carry it.
-const WALLS: [&str; 9] = [
+const WALLS: [&str; 10] = [
     "Prove your humanity",
     "blocked by network security",
     "JavaScript is not available",
     "Before you continue to Google",
+    "Before you continue to YouTube",
     "Verify you are human",
     "Checking your browser before accessing",
     "Enable JavaScript and cookies to continue",
@@ -61,6 +62,10 @@ pub struct Action {
     /// Lines that mean this site did not answer, beside the shared ones.
     #[serde(default)]
     pub walls: Vec<String>,
+    /// A piece of every real answer, such as the link to a video in a list of
+    /// videos. It holds in any language, which a line of text does not.
+    #[serde(default)]
+    pub proof: Option<String>,
     /// Whether it takes something to look up.
     #[serde(default = "yes")]
     pub argument: bool,
@@ -222,6 +227,17 @@ impl Action {
             || self.walls.iter().any(|line| text.contains(line.as_str()));
         walled.then_some("the site answered with a check instead of the page")
     }
+
+    /// Why a page with its links kept is not an answer, when it is not one.
+    ///
+    /// A page read as plain text has no links, so it goes through
+    /// [`Action::wall`] alone.
+    pub fn unproven(&self, linked: &str) -> Option<&'static str> {
+        self.proof
+            .as_deref()
+            .is_some_and(|proof| !linked.contains(proof))
+            .then_some("the page came back without its results")
+    }
 }
 
 /// Every host a channel reads.
@@ -342,5 +358,33 @@ mod tests {
         assert!(thread.wall("A post about tokio").is_none());
         let article = format!("Prove your humanity {}", "word ".repeat(1_000));
         assert!(thread.wall(&article).is_none());
+    }
+
+    #[test]
+    fn a_sign_in_or_cookie_page_is_a_wall() {
+        let login = "Login • Instagram\n\nWelcome back to Instagram. Sign in to check out what your friends";
+        let profile = named("instagram", "profile").unwrap();
+        assert!(profile.wall(login).is_some());
+        assert!(profile
+            .wall("NASA (@nasa) • Instagram photos and videos\n\n104M Followers")
+            .is_none());
+        let consent = "Before you continue to YouTube\nWe use cookies and data";
+        for action in ["channel", "search", "video"] {
+            assert!(named("youtube", action).unwrap().wall(consent).is_some());
+        }
+    }
+
+    #[test]
+    fn a_list_of_videos_needs_a_video() {
+        for action in ["channel", "search"] {
+            let list = named("youtube", action).unwrap();
+            assert!(list
+                .unproven("[Terms](https://www.youtube.com/t/terms)")
+                .is_some());
+            assert!(list
+                .unproven("[A video](https://www.youtube.com/watch?v=abc)")
+                .is_none());
+        }
+        assert!(named("web", "read").unwrap().unproven("text").is_none());
     }
 }
