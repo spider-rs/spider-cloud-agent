@@ -343,7 +343,7 @@ fn apply_staged(target: &Target, log: Log) {
 /// the lock, so runs that start together start one child between them, and a
 /// child that fails still waits out the interval before the next one.
 fn start_background_check(target: &Target) {
-    let Some(_lock) = Lock::try_take() else {
+    let Some(lock) = Lock::try_take() else {
         return;
     };
     let mut state = state::read();
@@ -358,6 +358,9 @@ fn start_background_check(target: &Target) {
     if state::write(&state).is_err() {
         return;
     }
+    // The child takes this lock itself and leaves at once when it is held. The
+    // stamp above already keeps a second run from starting another child.
+    drop(lock);
     let _ = install::spawn_background_check(target);
 }
 

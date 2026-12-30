@@ -86,6 +86,7 @@ and communicates over standard input and output.
 | `spider_scrape` | Read a page or extract selected fields |
 | `spider_crawl` | Follow links from a starting URL, up to 10 pages by default |
 | `spider_search` | Search the web for a query |
+| `spider_reach` | Read a known site by link, or by channel and action |
 | `spider_links` | List the links on a page |
 | `spider_transform` | Convert supplied markup |
 | `spider_get_credits` | Check the account balance |

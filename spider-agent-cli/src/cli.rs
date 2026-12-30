@@ -75,6 +75,53 @@ without it. Reach for scrape unless you want the stored config.")]
     Links(LinksArgs),
     /// Run a query.
     Search(SearchArgs),
+    /// Read a known site by name or by link: GitHub, YouTube, LinkedIn and more.
+    #[command(long_about = "Read a known site by name or by link.
+
+  spider-agent reach channels
+  spider-agent reach read https://github.com/tokio-rs/tokio
+  spider-agent reach youtube search rust web crawler
+  spider-agent reach read --urls-from links.txt --ndjson
+
+channels lists what each one can do and whether it works today. read takes any \
+link and picks the channel from it. The channel decides what to ask for and \
+whether the page needs a browser, from a table in this binary.
+
+A site that answers with a sign-in page or a human check is reported as \
+refused, with code 5, and never as a page. A site known not to load is refused \
+before the call, so it costs nothing.")]
+    Reach(ReachArgs),
+    /// Watch a remote browser load a page, drawn live in this terminal.
+    #[command(
+        long_about = "Watch a remote browser load a page, drawn live in this terminal.
+
+  spider-agent watch https://example.org
+  spider-agent watch https://example.org > page.txt
+  spider-agent watch https://example.org --ip mine
+
+In a terminal it draws the page until Ctrl-C. Click, scroll, type and paste as \
+you would in a browser, so you can sign in to a site. The line under the page \
+names the site you are on. Piped or with --output it writes the text of the \
+page and leaves.
+
+The browser runs at Spider, so what you type passes through it. Typing stays \
+off, and the line says view only, until the service confirms that the session \
+is private: what you type and the pages you see are not saved or shared, and \
+the session ends with this command.
+
+--share lets an agent on this computer read in the session you are signed in to, \
+with spider-agent reach read URL --signed-in. Sign in, then press Ctrl-G to let \
+agents in, and again to keep them out. An agent can open links on the exact host \
+you named and read the text. It cannot click or type, but it can read whatever \
+your account can see there, and a link that acts when opened, such as sign out, \
+still acts. You see each page it opens, and any key takes the page back.
+
+--ip mine keeps the browser remote and sends its traffic out through this \
+computer's connection, so the site sees your address. It serves this one \
+session, never anyone else's, and it refuses addresses on your own network. If \
+that path fails the session ends. It does not fall back to another address."
+    )]
+    Watch(WatchArgs),
     /// Take a picture of a page. Needs --output or --output-dir.
     Screenshot(ScreenshotArgs),
     /// Convert markup you already hold, without fetching anything.
@@ -615,6 +662,59 @@ pub struct SearchArgs {
     /// returning fifty of them is fifty fetches.
     #[arg(long)]
     pub fetch_pages: bool,
+}
+
+/// Where a remote browser's traffic leaves from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum Ip {
+    /// Spider's addresses.
+    #[default]
+    Remote,
+    /// This computer's connection.
+    Mine,
+}
+
+/// Watch a remote browser load a page.
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// The page to open.
+    #[arg(value_name = "URL")]
+    pub url: String,
+
+    /// Whose address the site sees.
+    #[arg(long, value_enum, default_value_t, value_name = "WHOSE")]
+    pub ip: Ip,
+
+    /// Let agents on this computer read pages of this site in this session,
+    /// signed in as you. It ends when you leave.
+    #[arg(long)]
+    pub share: bool,
+}
+
+/// Read a known site by name or by link.
+#[derive(Debug, Args)]
+pub struct ReachArgs {
+    /// channels, or read and one or more links, or a channel, an action and
+    /// what to look up.
+    #[arg(value_name = "WORDS")]
+    pub words: Vec<String>,
+
+    /// Read links from a file, one per line. Use - for stdin. Goes with read.
+    #[arg(long, value_name = "FILE")]
+    pub urls_from: Option<String>,
+
+    /// How many results a search returns.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+
+    /// Read in the session a person signed in to and shares with
+    /// spider-agent watch URL --share.
+    #[arg(long, conflicts_with = "ip")]
+    pub signed_in: bool,
+
+    /// Whose address the site sees. The browser is remote either way.
+    #[arg(long, value_enum, default_value_t, value_name = "WHOSE")]
+    pub ip: Ip,
 }
 
 /// Take a picture of a page.
