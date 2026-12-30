@@ -362,6 +362,9 @@ names exactly:
   for the targets `aarch64-apple-darwin`, `x86_64-apple-darwin`,
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`. Other platforms
   do not update themselves.
+- The `x86_64-unknown-linux-gnu` build links against glibc 2.35 or older. `readelf
+  -V spider-agent` shows what it needs, and nothing above `GLIBC_2.35` may be
+  listed, or it will not start on Ubuntu 22.04.
 - Each archive holds a regular file named `spider-agent` at its root, which
   prints `spider-agent <version>` for `--version`. The updater ignores other
   entries. On macOS, build the archive with `COPYFILE_DISABLE=1` to keep the

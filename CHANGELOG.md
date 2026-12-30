@@ -5,11 +5,13 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
-## 0.9.1 (unreleased)
+## 0.9.1 (2026-12-30)
 
 - `reach` no longer returns Instagram's sign-in page, YouTube's cookie page or a
   YouTube list with no videos in it as an answer. Each is now an error with the
   reason.
+- The `x86_64-unknown-linux-gnu` download starts on systems with glibc 2.34 or
+  later, such as Ubuntu 22.04 and Debian 12. Before, it needed 2.39.
 
 ## 0.9.0 (2026-12-30)
 
