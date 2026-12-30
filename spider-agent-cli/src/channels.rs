@@ -66,6 +66,13 @@ pub struct Action {
     /// videos. It holds in any language, which a line of text does not.
     #[serde(default)]
     pub proof: Option<String>,
+    /// The fields to print for each record, when the site answers with a JSON
+    /// list. A dot reaches into a nested object.
+    #[serde(default)]
+    pub rows: Vec<String>,
+    /// Where a person signs in, for a site that shows its pages to members.
+    #[serde(default)]
+    pub sign_in: Option<String>,
     /// Whether it takes something to look up.
     #[serde(default = "yes")]
     pub argument: bool,
@@ -170,7 +177,9 @@ impl Action {
                     || hosts(&self.channel)
                         .iter()
                         .any(|known| on_host(url.host_str().unwrap_or_default(), known));
-                return if ours {
+                return if ours && !self.rows.is_empty() {
+                    self.record(&url)
+                } else if ours {
                     Ok(url)
                 } else {
                     Err(format!("{url} is not on {}", self.channel))
@@ -207,6 +216,45 @@ impl Action {
         }
         let address = template.replace("{q}", &query).replace("{}", &path);
         Url::parse(&address).map_err(|error| format!("{address} is not an address: {error}"))
+    }
+
+    /// The data address behind a page's link, for a site that publishes one.
+    ///
+    /// Only a number crosses over, so a link cannot shape the request.
+    fn record(&self, link: &Url) -> Result<Url, String> {
+        let id = link
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .find(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| format!("{link} has no number to look up"))?;
+        self.address(id)
+    }
+
+    /// The records of a JSON list as text, one block each.
+    pub fn listed(&self, body: &str) -> Result<String, &'static str> {
+        let records: Vec<serde_json::Value> =
+            serde_json::from_str(body).map_err(|_| "the site did not answer with its list")?;
+        let blocks: Vec<String> = records
+            .iter()
+            .map(|one| {
+                self.rows
+                    .iter()
+                    .filter_map(|name| {
+                        let found = name.split('.').try_fold(one, |at, key| at.get(key))?;
+                        let text = match found {
+                            serde_json::Value::String(text) => text.trim().replace('\r', ""),
+                            serde_json::Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        (!text.is_empty()).then_some(text)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|block| !block.is_empty())
+            .collect();
+        Ok(blocks.join("\n\n"))
     }
 
     /// Whether the answer comes back in the metadata.
@@ -386,5 +434,55 @@ mod tests {
                 .is_none());
         }
         assert!(named("web", "read").unwrap().unproven("text").is_none());
+    }
+
+    #[test]
+    fn a_topic_link_becomes_its_record() {
+        assert_eq!(
+            pick("https://www.v2ex.com/t/1000000?p=2#reply3"),
+            "v2ex topic"
+        );
+        let topic = named("v2ex", "topic").unwrap();
+        let want = "https://www.v2ex.com/api/topics/show.json?id=1000000";
+        for typed in ["1000000", "https://www.v2ex.com/t/1000000?p=2#reply3"] {
+            assert_eq!(topic.address(typed).unwrap().as_str(), want);
+        }
+        assert!(topic.address("https://www.v2ex.com/t/abc").is_err());
+        assert!(topic.address("https://example.org/t/1").is_err());
+    }
+
+    #[test]
+    fn a_list_of_records_is_written_as_text() {
+        let replies = named("v2ex", "replies").unwrap();
+        let body = r#"[{"id":1,"content":"first\r\nline","member":{"username":"ann"}},{"content":"second","member":null}]"#;
+        assert_eq!(replies.listed(body).unwrap(), "ann\nfirst\nline\n\nsecond");
+        assert!(replies.listed("<html>").is_err());
+        let empty = replies.listed("[]").unwrap();
+        assert!(replies.wall(&empty).is_some());
+    }
+
+    #[test]
+    fn a_link_to_the_newer_sites_picks_its_channel() {
+        for (address, want) in [
+            (
+                "https://www.bilibili.com/video/BV1NSUCzzEVg/",
+                "bilibili video",
+            ),
+            (
+                "https://search.bilibili.com/all?keyword=rust",
+                "bilibili search",
+            ),
+            ("https://xueqiu.com/S/SH600519", "xueqiu quote"),
+            (
+                "https://www.xiaoyuzhoufm.com/podcast/a1",
+                "xiaoyuzhou podcast",
+            ),
+            (
+                "https://www.xiaoyuzhoufm.com/episode/a1",
+                "xiaoyuzhou episode",
+            ),
+        ] {
+            assert_eq!(pick(address), want, "{address}");
+        }
     }
 }

@@ -5,6 +5,13 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.9.2 (2026-12-30)
+
+- `reach` reads V2EX topics and replies, Bilibili videos and search, Xueqiu quotes,
+  and Xiaoyuzhou podcasts and episode notes.
+- When a site shows its pages to members only, the error says how a person can
+  sign in and share that session.
+
 ## 0.9.1 (2026-12-30)
 
 - `reach` no longer returns Instagram's sign-in page, YouTube's cookie page or a

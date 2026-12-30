@@ -43,9 +43,9 @@
 
   { "channel": "reddit", "action": "search", "search": "site:reddit.com {}", "spider_ip": true,
     "about": "Find threads through web search", "example": "notion vs obsidian" },
-  { "channel": "reddit", "action": "thread", "hosts": ["reddit.com", "redd.it"], "paths": ["/r/*/comments/*"], "url": "{}", "spider_ip": false,
+  { "channel": "reddit", "action": "thread", "hosts": ["reddit.com", "redd.it"], "paths": ["/r/*/comments/*"], "url": "{}", "sign_in": "https://www.reddit.com/login/", "spider_ip": false,
     "about": "Read a thread with its comments", "example": "https://www.reddit.com/r/rust/comments/ID/TITLE/" },
-  { "channel": "reddit", "action": "subreddit", "hosts": ["reddit.com"], "paths": ["/r/*"], "url": "https://www.reddit.com/r/{}/", "spider_ip": false,
+  { "channel": "reddit", "action": "subreddit", "hosts": ["reddit.com"], "paths": ["/r/*"], "url": "https://www.reddit.com/r/{}/", "sign_in": "https://www.reddit.com/login/", "spider_ip": false,
     "about": "Read a subreddit's posts", "example": "rust" },
 
   { "channel": "x", "action": "post", "hosts": ["x.com", "twitter.com"], "paths": ["/*/status/*"], "url": "{}", "spider_ip": false,
@@ -55,14 +55,33 @@
   { "channel": "x", "action": "search", "url": "https://x.com/search?f=live&q={q}", "spider_ip": false,
     "about": "Search recent posts. Needs a sign-in", "example": "rust release" },
 
-  { "channel": "facebook", "action": "page", "hosts": ["facebook.com"], "paths": ["/*"], "url": "https://www.facebook.com/{}", "spider_ip": false,
+  { "channel": "facebook", "action": "page", "hosts": ["facebook.com"], "paths": ["/*"], "url": "https://www.facebook.com/{}", "sign_in": "https://www.facebook.com/login/", "spider_ip": false,
     "about": "Read a page", "example": "NASA" },
   { "channel": "tiktok", "action": "profile", "hosts": ["tiktok.com"], "paths": ["/@*"], "url": "https://www.tiktok.com/@{}", "spider_ip": false,
     "about": "Read a profile and its counts", "example": "nasa" },
-  { "channel": "bilibili", "action": "video", "hosts": ["bilibili.com"], "paths": ["/video/*"], "url": "{}", "spider_ip": false,
-    "about": "Read a video page", "example": "https://www.bilibili.com/video/ID/" },
-  { "channel": "xiaohongshu", "action": "note", "hosts": ["xiaohongshu.com"], "paths": ["/explore", "/explore/*"], "url": "{}", "spider_ip": false,
+
+  { "channel": "bilibili", "action": "video", "hosts": ["bilibili.com"], "paths": ["/video/*"], "url": "https://www.bilibili.com/video/{}/", "goal": "metadata", "needs": "title", "spider_ip": true,
+    "about": "Read a video's title, description and counts", "example": "BV1NSUCzzEVg" },
+  { "channel": "bilibili", "action": "search", "hosts": ["search.bilibili.com"], "paths": ["/*"], "url": "https://search.bilibili.com/all?keyword={q}", "proof": "/video/BV", "spider_ip": true,
+    "about": "Search videos", "example": "rust" },
+
+  { "channel": "v2ex", "action": "hot", "url": "https://www.v2ex.com/api/topics/hot.json", "rows": ["title", "url", "node.title", "content"], "argument": false, "spider_ip": true,
+    "about": "List today's most discussed topics", "example": "" },
+  { "channel": "v2ex", "action": "topic", "hosts": ["v2ex.com"], "paths": ["/t/*"], "url": "https://www.v2ex.com/api/topics/show.json?id={}", "rows": ["title", "url", "member.username", "content"], "spider_ip": true,
+    "about": "Read a topic", "example": "1000000" },
+  { "channel": "v2ex", "action": "replies", "url": "https://www.v2ex.com/api/replies/show.json?topic_id={}", "rows": ["member.username", "content"], "spider_ip": true,
+    "about": "Read the replies to a topic", "example": "1000000" },
+
+  { "channel": "xueqiu", "action": "quote", "hosts": ["xueqiu.com"], "paths": ["/S/*"], "url": "https://xueqiu.com/S/{}", "spider_ip": true,
+    "about": "Read a stock's price and figures", "example": "SH600519" },
+
+  { "channel": "xiaoyuzhou", "action": "podcast", "hosts": ["xiaoyuzhoufm.com"], "paths": ["/podcast/*"], "url": "https://www.xiaoyuzhoufm.com/podcast/{}", "proof": "/episode/", "spider_ip": true,
+    "about": "List a podcast's recent episodes", "example": "5e280fab418a84a0461faa3c" },
+  { "channel": "xiaoyuzhou", "action": "episode", "hosts": ["xiaoyuzhoufm.com"], "paths": ["/episode/*"], "url": "https://www.xiaoyuzhoufm.com/episode/{}", "spider_ip": true,
+    "about": "Read an episode's notes", "example": "6b29f616f59d3cbe2273c331" },
+
+  { "channel": "xiaohongshu", "action": "note", "hosts": ["xiaohongshu.com"], "paths": ["/explore", "/explore/*"], "url": "{}", "sign_in": "https://www.xiaohongshu.com/explore", "spider_ip": false,
     "about": "Read a note", "example": "https://www.xiaohongshu.com/explore/ID" },
-  { "channel": "boss", "action": "search", "hosts": ["zhipin.com"], "paths": ["/web/geek/job"], "url": "https://www.zhipin.com/web/geek/job?query={q}", "spider_ip": false,
+  { "channel": "boss", "action": "search", "hosts": ["zhipin.com"], "paths": ["/web/geek/job"], "url": "https://www.zhipin.com/web/geek/job?query={q}", "sign_in": "https://www.zhipin.com/web/user/", "spider_ip": false,
     "about": "Search jobs. Needs a sign-in", "example": "rust" }
 ]

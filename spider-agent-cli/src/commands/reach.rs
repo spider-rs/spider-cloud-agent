@@ -40,6 +40,12 @@ pub async fn command(global: &Global, args: &ReachArgs, log: Log) -> Run<Code> {
             for url in setup::addresses(&targets)? {
                 let action = channels::for_url(&url)
                     .ok_or_else(|| Failure::new(Code::Failed, "the channel table is empty"))?;
+                // In a session the page itself is what a person would see.
+                let url = if action.rows.is_empty() || Way::of(args) != Way::Service {
+                    url
+                } else {
+                    action.address(url.as_str()).map_err(Failure::usage)?
+                };
                 jobs.push((action, url));
             }
             open(global, Way::of(args), jobs, log).await
@@ -311,6 +317,8 @@ async fn read(global: &Global, jobs: Vec<(Action, Url)>, log: Log) -> Run<Code> 
         ));
         let need = if action.wants_metadata() {
             Need::Metadata
+        } else if !action.rows.is_empty() {
+            Need::Raw
         } else {
             Need::Markdown
         };
@@ -379,8 +387,17 @@ fn closed(action: &Action) -> String {
             )
         })
         .unwrap_or_default();
+    let sign_in = action
+        .sign_in
+        .as_deref()
+        .map(|page| {
+            format!(
+                " A person with an account can try it signed in: run spider-agent watch {page} --share --ip mine in a terminal, sign in, press Ctrl-G, then read the link again with --signed-in."
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "{} {} does not load through Spider yet, so nothing was sent and nothing was spent.{search}",
+        "{} {} does not load through Spider yet, so nothing was sent and nothing was spent.{search}{sign_in}",
         action.channel, action.action
     )
 }
@@ -401,17 +418,19 @@ fn answer(action: &Action, page: &Page) -> Result<Item, String> {
             _ => page.text().unwrap_or_default().to_string(),
         }
     };
+    let rows = !action.rows.is_empty();
+    let text = if rows { action.listed(&text)? } else { text };
     if let Some(reason) = action.wall(&text).or_else(|| action.unproven(&text)) {
         return Err(reason.to_string());
     }
     if let Value::Object(value) = &mut item.value {
         value.insert("channel".into(), json!(action.channel));
         value.insert("action".into(), json!(action.action));
-        if action.wants_metadata() {
+        if rows || action.wants_metadata() {
             value.insert("body".into(), json!(text));
         }
     }
-    if action.wants_metadata() {
+    if rows || action.wants_metadata() {
         item = item.with_text(text, "txt");
     }
     Ok(item)
@@ -470,8 +489,11 @@ mod tests {
     fn a_site_that_does_not_load_says_so_and_names_what_does() {
         let thread = channels::named("reddit", "thread").unwrap();
         assert!(closed(&thread).contains("reach reddit search"));
+        assert!(closed(&thread).contains("--signed-in"));
         let post = channels::named("x", "post").unwrap();
         assert!(!closed(&post).contains("search still"));
+        // X shows a blank page even to a person, so there is nowhere to sign in.
+        assert!(!closed(&post).contains("--signed-in"));
     }
 
     #[test]
