@@ -61,18 +61,25 @@ pub async fn command(global: &Global, args: &WatchArgs, log: Log) -> Run<Code> {
                 "--share needs a person at a terminal, so it cannot be piped or run by an agent.",
             )),
         };
-    let mut session = Session::open(&Options {
+    let options = Options {
         url: url.clone(),
         ip: args.ip,
         private: draw && std::io::stdin().is_terminal(),
         grid,
-    })
-    .await?;
-
-    let outcome = if draw {
-        watch(&mut session, &url, door.as_mut()).await
-    } else {
-        text(global, &mut session, &url).await
+    };
+    let mut tried = false;
+    let (session, outcome) = loop {
+        let mut session = Session::open(&options).await?;
+        let outcome = if draw {
+            watch(&mut session, &url, door.as_mut()).await
+        } else {
+            text(global, &mut session, &url).await
+        };
+        if outcome.is_ok() || tried || !session.never_started() {
+            break (session, outcome);
+        }
+        tried = true;
+        log.note("no browser started, trying once more");
     };
     if let Some(totals) = session.totals() {
         log.note(format!(
@@ -653,12 +660,11 @@ fn draw(bytes: &[u8]) -> Option<(String, Grid)> {
         }
         let (top, bottom) = pair.split_at(line);
         let mut before = None;
-        for (upper, lower) in top.chunks_exact(3).zip(bottom.chunks_exact(3)) {
+        for (upper, lower) in top.as_chunks::<3>().0.iter().zip(bottom.as_chunks::<3>().0) {
             // A run of one color is set once.
             if before != Some((upper, lower)) {
-                if let ([r, g, b], [x, y, z]) = (upper, lower) {
-                    let _ = write!(out, "\x1b[38;2;{r};{g};{b};48;2;{x};{y};{z}m");
-                }
+                let ([r, g, b], [x, y, z]) = (upper, lower);
+                let _ = write!(out, "\x1b[38;2;{r};{g};{b};48;2;{x};{y};{z}m");
                 before = Some((upper, lower));
             }
             out.push('▀');

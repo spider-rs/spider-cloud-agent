@@ -312,7 +312,7 @@ fn blake2b_512(data: &[u8]) -> [u8; 64] {
         }
     }
     let mut out = [0u8; 64];
-    for (chunk, word) in out.chunks_exact_mut(8).zip(h) {
+    for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(h) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     out

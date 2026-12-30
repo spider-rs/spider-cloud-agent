@@ -962,7 +962,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "optimize-collect"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "clap",
  "serde",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "spider-agent-cli"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64",
  "clap",
@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "spider-cloud-agent"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "spider-optimize"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "criterion",
  "serde",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "spider-route"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "criterion",
  "serde",

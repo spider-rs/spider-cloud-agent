@@ -160,14 +160,18 @@ async fn in_session(way: Way, url: &Url, within: Duration) -> Run<Seen> {
     if way == Way::SignedIn {
         return crate::share::ask(url, within).await;
     }
-    let mut session = Session::open(&Options {
+    let options = Options {
         url: url.clone(),
         ip: Ip::Mine,
         private: true,
         grid: None,
-    })
-    .await?;
-    let page = session.read(within).await;
+    };
+    let mut session = Session::open(&options).await?;
+    let mut page = session.read(within).await;
+    if page.is_err() && session.never_started() {
+        session = Session::open(&options).await?;
+        page = session.read(within).await;
+    }
     session.close().await;
     page
 }
