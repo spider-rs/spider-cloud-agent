@@ -764,7 +764,7 @@ fn tools() -> Value {
         ),
         tool(
             "spider_reach",
-            "Read a known site: GitHub, YouTube, LinkedIn, Hacker News, Instagram and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work.",
+            "Read a known site: GitHub, YouTube, LinkedIn, Hacker News, Instagram, Bilibili, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work.",
             json!({
                 "url": { "type": "string", "description": "A link. The channel is picked from it." },
                 "channel": { "type": "string", "description": "A channel name, such as github." },
