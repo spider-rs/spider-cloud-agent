@@ -401,7 +401,7 @@ fn answer(action: &Action, page: &Page) -> Result<Item, String> {
             _ => page.text().unwrap_or_default().to_string(),
         }
     };
-    if let Some(reason) = action.wall(&text) {
+    if let Some(reason) = action.wall(&text).or_else(|| action.unproven(&text)) {
         return Err(reason.to_string());
     }
     if let Value::Object(value) = &mut item.value {
