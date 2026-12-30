@@ -43,6 +43,9 @@ const TUNNEL_QUEUE: usize = 16;
 /// The close code that ends a session at once in place of keeping it warm.
 const GOODBYE: u16 = 4000;
 
+/// What the service closes with when it could not start a browser.
+const NO_BROWSER: u16 = 4003;
+
 /// The page's address and text, read in the page.
 pub const READ: &str = "JSON.stringify([location.href,document.title,document.readyState,(document.body?document.body.innerText:'').slice(0,200000)])";
 
@@ -115,6 +118,8 @@ pub struct Session {
     writer: JoinHandle<()>,
     tunnel: Option<Tunnel>,
     private: bool,
+    answered: bool,
+    stillborn: bool,
     last_id: u64,
 }
 
@@ -134,21 +139,10 @@ impl Session {
                 "A browser session needs a Spider account. Run spider-agent login --device, then try again.",
             )
         })?;
-        let mut session = Session::open_at(ENDPOINT, key.expose(), options).await?;
-        if options.ip == Ip::Mine {
-            // A clock from another place than the address is a thing sites
-            // notice.
-            if let Some(zone) = zone() {
-                session.send(
-                    "Emulation.setTimezoneOverride",
-                    json!({ "timezoneId": zone }),
-                );
-            }
-        }
-        Ok(session)
+        Session::open_at(ENDPOINT, key.expose(), options).await
     }
 
-    async fn open_at(endpoint: &str, key: &str, options: &Options) -> Run<Session> {
+    async fn connect(endpoint: &str, key: &str, options: &Options) -> Run<Session> {
         let mut bearer = HeaderValue::from_str(&format!("Bearer {key}"))
             .map_err(|_| Failure::new(Code::Auth, "the stored key is not a valid key"))?;
         bearer.set_sensitive(true);
@@ -198,15 +192,38 @@ impl Session {
                 }
             }
         });
-        let mut session = Session {
+        Ok(Session {
             incoming,
             control,
             writer,
             tunnel: (options.ip == Ip::Mine).then(|| Tunnel::new(frames)),
             private: false,
+            answered: false,
+            stillborn: false,
             last_id: 0,
-        };
-        session.ready().await?;
+        })
+    }
+
+    async fn open_at(endpoint: &str, key: &str, options: &Options) -> Run<Session> {
+        let mut session = Session::connect(endpoint, key, options).await?;
+        let mut ready = session.ready().await;
+        if ready.is_err() && session.never_started() {
+            session = Session::connect(endpoint, key, options).await?;
+            ready = session.ready().await;
+        }
+        ready?;
+        if options.ip == Ip::Mine {
+            // A clock from another place than the address is a thing sites
+            // notice, so it is set before the page is asked for.
+            if let Some(zone) = zone() {
+                session.send(
+                    "Emulation.setTimezoneOverride",
+                    json!({ "timezoneId": zone }),
+                );
+            }
+            // The service leaves this session on a blank tab.
+            session.send("Page.navigate", json!({ "url": options.url.as_str() }));
+        }
         Ok(session)
     }
 
@@ -265,7 +282,13 @@ impl Session {
             None => return Err(ended(None)),
         };
         match message {
-            Message::Text(text) => Ok(serde_json::from_str(&text).ok().map(Event::Reply)),
+            Message::Text(text) => {
+                let reply: Option<Value> = serde_json::from_str(&text).ok();
+                self.answered |= reply
+                    .as_ref()
+                    .is_some_and(|reply| reply.get("id").is_some());
+                Ok(reply.map(Event::Reply))
+            }
             Message::Binary(bytes) if tunnel::is_private_notice(&bytes) => {
                 self.private = true;
                 Ok(None)
@@ -285,12 +308,21 @@ impl Session {
                 })?;
                 Ok(None)
             }
-            Message::Binary(bytes) => Ok(Some(Event::Picture(bytes))),
+            Message::Binary(bytes) => {
+                self.answered = true;
+                Ok(Some(Event::Picture(bytes)))
+            }
             Message::Ping(bytes) => {
                 let _ = self.control.send(Message::Pong(bytes));
                 Ok(None)
             }
-            Message::Close(frame) => Err(ended(frame)),
+            Message::Close(frame) => {
+                self.stillborn = !self.answered
+                    && frame
+                        .as_ref()
+                        .is_some_and(|frame| u16::from(frame.code) == NO_BROWSER);
+                Err(ended(frame))
+            }
             Message::Pong(_) | Message::Frame(_) => Ok(None),
         }
     }
@@ -335,6 +367,13 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Whether the session ended because no browser could be started for it.
+    ///
+    /// Nothing was loaded and nothing typed, so trying again repeats nothing.
+    pub fn never_started(&self) -> bool {
+        self.stillborn
     }
 
     /// Whether the service confirmed that it keeps nothing from the session.
@@ -425,9 +464,12 @@ fn address(endpoint: &str, options: &Options) -> Run<Url> {
             query.append_pair("private", "true");
         }
         if options.ip == Ip::Mine {
+            // The page is asked for once the session is confirmed. Named here
+            // too, it could load twice.
             query.append_pair("exit", "client");
+        } else {
+            query.append_pair("url", options.url.as_str());
         }
-        query.append_pair("url", options.url.as_str());
     }
     Ok(url)
 }
@@ -626,6 +668,7 @@ mod tests {
             let service = tokio::spawn(async move {
                 let (head, mut socket) = accept(&listener).await;
                 assert!(head.contains("exit=client"));
+                assert!(!head.contains("example.org"));
                 socket
                     .send(Message::Binary(
                         b"SXT1\x08\0\0\0\0\x01203.0.113.9".to_vec().into(),
@@ -637,8 +680,21 @@ mod tests {
                 open.extend_from_slice(&8080u16.to_be_bytes());
                 open.extend_from_slice(HERE.to_string().as_bytes());
                 socket.send(Message::Binary(open.into())).await.unwrap();
-                let answer = socket.next().await.unwrap().unwrap().into_data();
-                (answer, socket)
+                let mut commands = Vec::new();
+                let mut answer = None;
+                while commands.last() != Some(&"Page.navigate".to_string()) || answer.is_none() {
+                    match socket.next().await.unwrap().unwrap() {
+                        Message::Text(text) => {
+                            let command: Value = serde_json::from_str(&text).unwrap();
+                            if command["method"] == "Page.navigate" {
+                                assert_eq!(command["params"]["url"], "https://example.org/a?b=c&d");
+                            }
+                            commands.push(command["method"].as_str().unwrap().to_string());
+                        }
+                        other => answer = Some(other.into_data()),
+                    }
+                }
+                (answer.unwrap(), socket)
             });
             let mut session = Session::open_at(&endpoint, KEY, &options(Ip::Mine))
                 .await
@@ -678,6 +734,66 @@ mod tests {
             assert!(!session.private());
             session.next().await.unwrap();
             assert!(session.private());
+            drop(service);
+        });
+    }
+
+    #[test]
+    fn only_a_session_with_no_browser_may_be_tried_again() {
+        async fn closed_with(code: u16, answer_first: bool) -> bool {
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
+            let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
+            let service = tokio::spawn(async move {
+                let (_, mut socket) = accept(&listener).await;
+                if answer_first {
+                    socket.send(Message::text("{\"id\":1}")).await.unwrap();
+                }
+                let frame = CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: "".into(),
+                };
+                socket.send(Message::Close(Some(frame))).await.unwrap();
+                socket
+            });
+            let mut session = Session::open_at(&endpoint, KEY, &options(Ip::Remote))
+                .await
+                .unwrap();
+            while session.next().await.is_ok() {}
+            drop(service);
+            session.never_started()
+        }
+        block_on(async {
+            assert!(closed_with(NO_BROWSER, false).await);
+            assert!(!closed_with(NO_BROWSER, true).await);
+            assert!(!closed_with(1011, false).await);
+        });
+    }
+
+    #[test]
+    fn a_session_from_here_is_opened_again_when_no_browser_started() {
+        block_on(async {
+            let listener = TcpListener::bind((HERE, 0)).await.unwrap();
+            let endpoint = format!("http://{}/v1/browser", listener.local_addr().unwrap());
+            let service = tokio::spawn(async move {
+                let (_, mut first) = accept(&listener).await;
+                let frame = CloseFrame {
+                    code: CloseCode::from(NO_BROWSER),
+                    reason: "".into(),
+                };
+                first.send(Message::Close(Some(frame))).await.unwrap();
+                let (head, mut second) = accept(&listener).await;
+                assert!(head.contains("exit=client"));
+                second
+                    .send(Message::Binary(
+                        b"SXT1\x08\0\0\0\0\x01203.0.113.9".to_vec().into(),
+                    ))
+                    .await
+                    .unwrap();
+                second
+            });
+            assert!(Session::open_at(&endpoint, KEY, &options(Ip::Mine))
+                .await
+                .is_ok());
             drop(service);
         });
     }

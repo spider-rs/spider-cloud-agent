@@ -46,9 +46,10 @@ pub fn parse_hex(text: &str) -> Option<Digest32> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let high = nibble(*pair.first()?)?;
-        let low = nibble(*pair.get(1)?)?;
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let [high, low] = *pair;
+        let high = nibble(high)?;
+        let low = nibble(low)?;
         *slot = (high << 4) | low;
     }
     Some(out)

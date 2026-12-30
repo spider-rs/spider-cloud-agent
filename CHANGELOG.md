@@ -5,7 +5,7 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
-## Unreleased
+## 0.9.0 (2026-12-30)
 
 - `spider-agent reach` reads a known site from a link. `reach channels` lists the
   sites and says which ones do not work yet. A login wall or a human check comes
@@ -17,6 +17,8 @@ error.
 - `--ip mine`, on both commands, sends that one session's traffic out through
   this computer's connection. The browser stays remote. Addresses on your own
   network are refused, and the session ends if the path fails.
+- A browser session that ends because no browser could be started is tried once
+  more. Nothing has loaded or been typed at that point.
 - `watch --share` lets an agent on this computer read pages of the site you opened,
   in the session you signed in to, once you press Ctrl-G. The agent asks with
   `reach read URL --signed-in`.
