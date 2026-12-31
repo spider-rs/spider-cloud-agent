@@ -28,7 +28,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use spider_cloud_agent::Transport;
+use url::Url;
 
+use crate::channels;
 use crate::cli::Cli;
 use crate::exit::{Code, Failure, Run};
 use crate::progress::Log;
@@ -493,18 +495,9 @@ fn plan(name: &str, arguments: &Map<String, Value>) -> Result<Plan, String> {
             if flag(arguments, "signed_in")? {
                 words.push("--signed-in".to_string());
             }
-            match (text(arguments, "url")?, text(arguments, "channel")?) {
-                (Some(url), None) => tail.extend(["read".to_string(), url]),
-                (None, Some(channel)) => {
-                    tail.push(channel);
-                    tail.push(required(arguments, "action")?);
-                    tail.extend(text(arguments, "input")?);
-                }
-                (None, None) => tail.push("channels".to_string()),
-                (Some(_), Some(_)) => {
-                    return Err("give url, or channel and action, not both".to_string());
-                }
-            }
+            let (url, input) = (text(arguments, "url")?, text(arguments, "input")?);
+            let (channel, action) = (text(arguments, "channel")?, text(arguments, "action")?);
+            tail.extend(reach(url, channel, action, input)?);
             &["url", "channel", "action", "input", "limit", "signed_in"]
         }
         "spider_links" => {
@@ -560,10 +553,20 @@ fn plan(name: &str, arguments: &Map<String, Value>) -> Result<Plan, String> {
     if fetches {
         caps(arguments, &mut words)?;
     }
+    if name == "spider_reach" && whole(arguments, "max_tokens")?.is_none() {
+        words.extend(["--max-tokens".to_string(), REACH_TOKENS.to_string()]);
+    }
     for key in arguments.keys() {
         let shared = fetches && CAPS.contains(&key.as_str());
         if !shared && !known.contains(&key.as_str()) {
-            return Err(format!("{name} takes no argument named {key}"));
+            let shared: &[&str] = if fetches { &CAPS } else { &[] };
+            let takes = match [known, shared].concat() {
+                names if names.is_empty() => "none".to_string(),
+                names => names.join(", "),
+            };
+            return Err(format!(
+                "{name} takes no argument named {key}. It takes {takes}."
+            ));
         }
     }
     words.extend(["--json".to_string(), "--quiet".to_string()]);
@@ -574,8 +577,65 @@ fn plan(name: &str, arguments: &Map<String, Value>) -> Result<Plan, String> {
     Ok(Plan { words, input })
 }
 
+/// The words that `reach` takes for what a model gave it.
+///
+/// Whatever was given is used or refused. A call that dropped the action would
+/// read another page than the one asked for, and say it went well.
+fn reach(
+    url: Option<String>,
+    channel: Option<String>,
+    action: Option<String>,
+    input: Option<String>,
+) -> Result<Vec<String>, String> {
+    let channel = channel.map(|typed| channels::channel_name(&typed));
+    Ok(match (url, channel, action, input) {
+        (None, None, None, None) => vec!["channels".to_string()],
+        (Some(url), None, None, None) => vec!["read".to_string(), url],
+        // One link can be read in more than one way, as a video and its
+        // transcript are.
+        (Some(url), channel, Some(action), None) => {
+            let link = Url::parse(&url).map_err(|e| format!("{url} is not a link: {e}"));
+            // Read is what the command does with a link anyway, and it says
+            // what is wrong with one that is none. Only one channel has an
+            // action of that name, so a link that is not on the channel named
+            // is refused.
+            let any = match (&channel, &link) {
+                (Some(channel), Ok(link)) => channels::on_channel(channel, link),
+                _ => true,
+            };
+            match channel {
+                _ if any && action == "read" => vec![action, url],
+                Some(channel) => vec![channel, action, url],
+                None => {
+                    let own = channels::for_url(&channels::all(), &link?);
+                    vec![own.map(|one| one.channel).unwrap_or_default(), action, url]
+                }
+            }
+        }
+        // Without an action the command answers with the ones there are.
+        (None, Some(channel), action, None) => {
+            [Some(channel), action].into_iter().flatten().collect()
+        }
+        (None, Some(channel), Some(action), Some(input)) => vec![channel, action, input],
+        (Some(_), _, _, Some(_)) => {
+            return Err("give the link as url or as input, not both".to_string());
+        }
+        (_, _, None, _) => return Err("name the action as well, such as issues".to_string()),
+        (None, None, Some(_), _) => {
+            return Err("name the channel as well, such as github".to_string())
+        }
+    })
+}
+
 /// The arguments every tool that fetches takes.
 const CAPS: [&str; 4] = ["budget", "max_tokens", "mode", "country"];
+
+/// The most that `spider_reach` hands back when the call names no cap.
+///
+/// It returns all of a page, and an agent client refuses an answer over a size
+/// of its own, 25,000 tokens in one of them. The cap is counted high, so this
+/// is around 20,000 tokens of a page.
+const REACH_TOKENS: usize = 50_000;
 
 /// Write the caps and transport choices a call named.
 fn caps(arguments: &Map<String, Value>, words: &mut Vec<String>) -> Result<(), String> {
@@ -725,7 +785,7 @@ fn run(parsed: Cli, log: Log) -> Pin<Box<dyn Future<Output = Run<Code>>>> {
 fn tools() -> Value {
     let caps = json!({
         "budget": { "type": "number", "minimum": 0, "description": "The most this call may spend, in credits." },
-        "max_tokens": { "type": "integer", "minimum": 0, "description": "The most to hand back, in approximate tokens, shared across the pages." },
+        "max_tokens": { "type": "integer", "minimum": 0, "description": "The most to hand back, in tokens, shared across the pages. It is counted high, so plain English comes to about a third of it." },
         "mode": { "type": "string", "enum": MODES, "description": "How the page is fetched. Leave it out and the tool picks: plain HTTP when that is enough, a browser when the page needs one." },
         "country": { "type": "string", "description": "The country to appear to be in, as a two letter code." }
     });
@@ -764,14 +824,14 @@ fn tools() -> Value {
         ),
         tool(
             "spider_reach",
-            "Read a known site: GitHub, YouTube, LinkedIn, Hacker News, Instagram, Bilibili, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work.",
+            "Read or search a known site: GitHub, YouTube, Reddit, X, LinkedIn, Instagram, TikTok, Facebook, Hacker News, Bilibili, Xiaohongshu, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work. A list gives the start of a long text, and the entry's own url the rest. A page is cut at 50000 tokens, counted high, unless max_tokens says otherwise.",
             json!({
-                "url": { "type": "string", "description": "A link. The channel is picked from it." },
-                "channel": { "type": "string", "description": "A channel name, such as github." },
-                "action": { "type": "string", "description": "What to do there, such as issues." },
+                "url": { "type": "string", "description": "A link. The channel is picked from it, and so is what to read unless action says." },
+                "channel": { "type": "string", "description": "A channel name, such as github. Alone, it answers with its actions." },
+                "action": { "type": "string", "description": "What to do there, such as issues, or transcript for the url of a video." },
                 "input": { "type": "string", "description": "The name, link or query the action takes." },
                 "signed_in": { "type": "boolean", "description": "Read as the person, in the browser they signed in to and share. Only when they asked for it." },
-                "limit": { "type": "integer", "minimum": 1, "description": "How many results a search returns." }
+                "limit": { "type": "integer", "minimum": 1, "description": "How many results a search or a list returns." }
             }),
             &[],
             Some(&caps),
@@ -1035,16 +1095,118 @@ mod tests {
         }
     }
 
+    /// Whatever a model gives is used or refused, and never dropped.
     #[test]
-    fn reach_takes_a_link_or_a_channel_and_never_both() {
+    fn reach_reads_a_link_under_the_name_of_that_action() {
+        // No action describes the second one, and the last is not a link.
+        for link in [
+            "https://github.com/a/b",
+            "https://github.com/a/b/blob/main/README.md",
+            "github.com/a/b",
+        ] {
+            let read = |channel: Option<&str>| {
+                let channel = channel.map(str::to_string);
+                reach(
+                    Some(link.to_string()),
+                    channel,
+                    Some("read".to_string()),
+                    None,
+                )
+                .unwrap()
+            };
+            for channel in [None, Some("github"), Some("GitHub")] {
+                assert_eq!(read(channel), ["read", link], "{channel:?}");
+            }
+        }
+        let read = |channel: &str| {
+            let link = "https://github.com/a/b".to_string();
+            reach(
+                Some(link),
+                Some(channel.to_string()),
+                Some("read".to_string()),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(read("web"), ["web", "read", "https://github.com/a/b"]);
+        // The command refuses that one, because the link is of another channel.
+        assert_eq!(read("x"), ["x", "read", "https://github.com/a/b"]);
+        assert!(channels::named("x", "read").is_none());
+    }
+
+    /// A client that refuses a long answer would leave its agent with nothing.
+    #[test]
+    fn reach_has_a_cap_when_the_call_names_none() {
+        let capped = |tool: &str, call: Value| {
+            let words = plan(tool, &arguments(call)).unwrap().words;
+            let caps = words.iter().zip(words.iter().skip(1));
+            caps.filter(|(flag, _)| *flag == "--max-tokens")
+                .map(|(_, tokens)| tokens.clone())
+                .collect::<Vec<_>>()
+        };
+        let url = "https://example.com";
+        let all = REACH_TOKENS.to_string();
+        assert_eq!(
+            capped("spider_reach", json!({ "url": url })),
+            [all.as_str()]
+        );
+        assert_eq!(
+            capped("spider_reach", json!({ "url": url, "max_tokens": 9 })),
+            ["9"]
+        );
+        assert!(capped("spider_scrape", json!({ "url": url })).is_empty());
+        let listed = tools().to_string();
+        assert!(listed.contains(&format!("cut at {all} tokens")));
+    }
+
+    #[test]
+    fn reach_uses_everything_it_is_given_or_refuses() {
         let link = json!({"url": "https://example.com", "signed_in": true});
         let words = plan("spider_reach", &arguments(link)).unwrap().words;
         assert!(words.contains(&"--signed-in".to_string()));
         Cli::try_parse_from(&words).unwrap();
-        let both = json!({"url": "https://example.com", "channel": "web", "action": "read"});
-        assert!(plan("spider_reach", &arguments(both)).is_err());
-        let words = plan("spider_reach", &Map::new()).unwrap().words;
-        assert_eq!(words.last().map(String::as_str), Some("channels"));
+
+        let video = "https://www.youtube.com/watch?v=a1";
+        for (given, want) in [
+            (json!({}), Some("channels".to_string())),
+            (json!({"url": video}), Some(format!("read {video}"))),
+            (
+                json!({"url": video, "action": "transcript"}),
+                Some(format!("youtube transcript {video}")),
+            ),
+            (
+                json!({"url": video, "channel": "youtube", "action": "transcript"}),
+                Some(format!("youtube transcript {video}")),
+            ),
+            (
+                json!({"channel": "hackernews"}),
+                Some("hackernews".to_string()),
+            ),
+            (
+                json!({"channel": "Hacker News", "action": "front"}),
+                Some("hackernews front".to_string()),
+            ),
+            (
+                json!({"channel": "github", "action": "issues", "input": "a/b"}),
+                Some("github issues a/b".to_string()),
+            ),
+            (json!({"url": video, "channel": "youtube"}), None),
+            (json!({"url": video, "input": "x"}), None),
+            (json!({"url": "a1", "action": "transcript"}), None),
+            (json!({"channel": "github", "input": "a/b"}), None),
+            (json!({"action": "issues", "input": "a/b"}), None),
+            (json!({"input": "a/b"}), None),
+        ] {
+            let made = plan("spider_reach", &arguments(given.clone()));
+            let words = made.map(|plan| {
+                plan.words
+                    .rsplit(|word| word == "--")
+                    .next()
+                    .unwrap()
+                    .join(" ")
+            });
+            assert_eq!(words.ok(), want, "{given}");
+        }
     }
 
     #[test]
@@ -1155,10 +1317,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(refusal.contains("output"), "{refusal}");
+        // The names it does take, so the next call can be right.
+        assert!(refusal.contains("It takes url, "), "{refusal}");
+        assert!(refusal.contains("max_tokens"), "{refusal}");
 
         // A cap belongs to the tools that fetch, and to no other.
         let refusal = plan("spider_get_credits", &arguments(json!({"budget": 1}))).unwrap_err();
-        assert!(refusal.contains("budget"), "{refusal}");
+        assert!(refusal.contains("named budget"), "{refusal}");
+        assert!(refusal.contains("It takes none."), "{refusal}");
     }
 
     #[test]

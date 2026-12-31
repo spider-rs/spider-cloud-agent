@@ -10,7 +10,7 @@ use crate::cli::{
     CrawlArgs, ExtractArgs, FetchArgs, Format, Global, Goal, LinksArgs, ScrapeArgs, ScreenshotArgs,
     TransformArgs,
 };
-use crate::commands::{absorb, close_caps, finish, record, Caps};
+use crate::commands::{absorb, close_caps, failure, finish, Caps};
 use crate::exit::{Code, Failure, Run};
 use crate::progress::Log;
 use crate::records::{self, Report};
@@ -30,12 +30,12 @@ pub async fn scrape(global: &Global, args: &ScrapeArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, &spider);
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
     let mut stopped = None;
 
     for url in &urls {
-        if let Some(reason) = caps.spent(&report) {
+        if let Some(reason) = caps.spent() {
             stopped = Some(reason);
             break;
         }
@@ -44,7 +44,7 @@ pub async fn scrape(global: &Global, args: &ScrapeArgs, log: Log) -> Run<Code> {
             spider
                 .scrape(url.clone())
                 .need(need.clone())
-                .budget(caps.budget(global, &report)),
+                .budget(caps.budget(global)),
             global,
             links
         );
@@ -61,16 +61,8 @@ pub async fn scrape(global: &Global, args: &ScrapeArgs, log: Log) -> Run<Code> {
                 absorb(&mut emitter, &mut report, outcome)?;
             }
             Err(error) => {
-                report.attempts += error.attempts().len();
-                report.cost += error.spent();
-                let error = error.into_cause();
-                if record(
-                    &mut emitter,
-                    &mut report,
-                    &mut worst,
-                    Some(url),
-                    Failure::from(error),
-                )? {
+                let failure = failure(&mut report, error);
+                if caps.record(&mut emitter, &mut report, &mut worst, Some(url), failure)? {
                     break;
                 }
             }
@@ -99,6 +91,7 @@ pub async fn fetch(global: &Global, args: &FetchArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
 
     // The address the service will read, built the way it builds it, so a
@@ -122,16 +115,9 @@ pub async fn fetch(global: &Global, args: &FetchArgs, log: Log) -> Run<Code> {
     match call.send_all().await {
         Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
         Err(error) => {
-            report.attempts += error.attempts().len();
-            report.cost += error.spent();
-            let error = error.into_cause();
-            record(
-                &mut emitter,
-                &mut report,
-                &mut worst,
-                Some(target),
-                Failure::from(error),
-            )?;
+            let failure = failure(&mut report, error);
+            let page = Some(target);
+            caps.record(&mut emitter, &mut report, &mut worst, page, failure)?;
         }
     }
 
@@ -150,12 +136,12 @@ pub async fn crawl(global: &Global, args: &CrawlArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, &spider);
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
     let mut stopped = None;
 
     for url in &urls {
-        if let Some(reason) = caps.spent(&report) {
+        if let Some(reason) = caps.spent() {
             stopped = Some(reason);
             break;
         }
@@ -164,7 +150,7 @@ pub async fn crawl(global: &Global, args: &CrawlArgs, log: Log) -> Run<Code> {
             spider
                 .crawl(url.clone())
                 .need(need.clone())
-                .budget(caps.budget(global, &report)),
+                .budget(caps.budget(global)),
             global,
             links
         );
@@ -177,16 +163,8 @@ pub async fn crawl(global: &Global, args: &CrawlArgs, log: Log) -> Run<Code> {
         match call.send_all().await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
-                report.attempts += error.attempts().len();
-                report.cost += error.spent();
-                let error = error.into_cause();
-                if record(
-                    &mut emitter,
-                    &mut report,
-                    &mut worst,
-                    Some(url),
-                    Failure::from(error),
-                )? {
+                let failure = failure(&mut report, error);
+                if caps.record(&mut emitter, &mut report, &mut worst, Some(url), failure)? {
                     break;
                 }
             }
@@ -209,12 +187,12 @@ pub async fn extract(global: &Global, args: &ExtractArgs, log: Log) -> Run<Code>
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, &spider);
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
     let mut stopped = None;
 
     for url in &urls {
-        if let Some(reason) = caps.spent(&report) {
+        if let Some(reason) = caps.spent() {
             stopped = Some(reason);
             break;
         }
@@ -223,23 +201,15 @@ pub async fn extract(global: &Global, args: &ExtractArgs, log: Log) -> Run<Code>
             spider
                 .scrape(url.clone())
                 .need(need.clone())
-                .budget(caps.budget(global, &report)),
+                .budget(caps.budget(global)),
             global,
             links
         );
         match call.send_all().await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
-                report.attempts += error.attempts().len();
-                report.cost += error.spent();
-                let error = error.into_cause();
-                if record(
-                    &mut emitter,
-                    &mut report,
-                    &mut worst,
-                    Some(url),
-                    Failure::from(error),
-                )? {
+                let failure = failure(&mut report, error);
+                if caps.record(&mut emitter, &mut report, &mut worst, Some(url), failure)? {
                     break;
                 }
             }
@@ -261,20 +231,18 @@ pub async fn links(global: &Global, args: &LinksArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, &spider);
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
     let mut stopped = None;
 
     for url in &urls {
-        if let Some(reason) = caps.spent(&report) {
+        if let Some(reason) = caps.spent() {
             stopped = Some(reason);
             break;
         }
         log.note(format!("reading the links on {url}"));
         let call = pin!(
-            spider
-                .links(url.clone())
-                .budget(caps.budget(global, &report)),
+            spider.links(url.clone()).budget(caps.budget(global)),
             global
         );
         match call.send_all().await {
@@ -298,16 +266,8 @@ pub async fn links(global: &Global, args: &LinksArgs, log: Log) -> Run<Code> {
                 }
             }
             Err(error) => {
-                report.attempts += error.attempts().len();
-                report.cost += error.spent();
-                let error = error.into_cause();
-                if record(
-                    &mut emitter,
-                    &mut report,
-                    &mut worst,
-                    Some(url),
-                    Failure::from(error),
-                )? {
+                let failure = failure(&mut report, error);
+                if caps.record(&mut emitter, &mut report, &mut worst, Some(url), failure)? {
                     break;
                 }
             }
@@ -338,36 +298,26 @@ pub async fn screenshot(global: &Global, args: &ScreenshotArgs, log: Log) -> Run
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, &spider);
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
     let mut stopped = None;
 
     for url in &urls {
-        if let Some(reason) = caps.spent(&report) {
+        if let Some(reason) = caps.spent() {
             stopped = Some(reason);
             break;
         }
         log.note(format!("shooting {url}"));
         let call = pin!(
-            spider
-                .screenshot(url.clone())
-                .budget(caps.budget(global, &report)),
+            spider.screenshot(url.clone()).budget(caps.budget(global)),
             global,
             links
         );
         match call.send_all().await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
-                report.attempts += error.attempts().len();
-                report.cost += error.spent();
-                let error = error.into_cause();
-                if record(
-                    &mut emitter,
-                    &mut report,
-                    &mut worst,
-                    Some(url),
-                    Failure::from(error),
-                )? {
+                let failure = failure(&mut report, error);
+                if caps.record(&mut emitter, &mut report, &mut worst, Some(url), failure)? {
                     break;
                 }
             }
@@ -393,6 +343,7 @@ pub async fn transform(global: &Global, args: &TransformArgs, log: Log) -> Run<C
         ..Report::default()
     };
     let started = Instant::now();
+    let caps = Caps::new(global, started, spider.run_budget());
 
     let mut call = spider.transform(vec![document]).format(format_of(args.to));
     if args.readability {
@@ -402,18 +353,13 @@ pub async fn transform(global: &Global, args: &TransformArgs, log: Log) -> Run<C
     match call.send_all().await {
         Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
         Err(error) => {
-            report.attempts += error.attempts().len();
-            report.cost += error.spent();
-            let error = error.into_cause();
-            // Transform works on supplied markup, so exhaustion is a failed
-            // conversion rather than a refusal by a target site.
-            let failure = match error {
-                spider_cloud_agent::Error::Exhausted { .. } => {
-                    Failure::new(Code::Failed, "transform produced no usable document")
-                }
-                error => Failure::from(error),
-            };
-            record(&mut emitter, &mut report, &mut worst, None, failure)?;
+            let mut failure = failure(&mut report, error);
+            // Transform works on supplied markup, so running out of attempts
+            // is a failed conversion rather than a refusal by a target site.
+            if failure.code == Code::Refused {
+                failure = Failure::new(Code::Failed, "transform produced no usable document");
+            }
+            caps.record(&mut emitter, &mut report, &mut worst, None, failure)?;
         }
     }
 

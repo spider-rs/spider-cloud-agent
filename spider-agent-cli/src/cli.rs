@@ -87,9 +87,23 @@ channels lists what each one can do and whether it works today. read takes any \
 link and picks the channel from it. The channel decides what to ask for and \
 whether the page needs a browser, from a table in this binary.
 
-A site that answers with a sign-in page or a human check is reported as \
-refused, with code 5, and never as a page. A site known not to load is refused \
-before the call, so it costs nothing.")]
+A post, a profile, a video or a list comes back as named facts, such as its \
+author, time, link and text. --json and --ndjson hold them in records. Some \
+sites publish a small page for other sites to show. Where that is what is read, \
+read_from names it and url stays the link you gave. A list printed as text gives \
+the start of a long entry, and the entry's own link the rest. --json gives all \
+of it.
+
+Up to 8 links are read at a time, and the answers come in the order of the \
+links. When a cap or a failure ends the run, the ones already on their way are \
+waited for and counted in the report. When what reads the output goes away, as \
+head does, the run stops at once without one. Under --budget, or without a key, \
+links are read one at a time.
+
+A page that comes back blank, as a sign-in page or a human check, or as a \
+YouTube list with nothing in it, is asked for once more. If that brings no page \
+either it is reported as refused, with code 5, and never as a page. A site \
+known not to load is refused before the call, so it costs nothing.")]
     Reach(ReachArgs),
     /// Watch a remote browser load a page, drawn live in this terminal.
     #[command(
@@ -245,10 +259,11 @@ An agent client starts this once and calls it many times. The process stays \
 up, so every call after the first reuses the connection the first one opened \
 and pays for no process start. Calls that arrive together run together.
 
-Tools: spider_scrape, spider_crawl, spider_search, spider_links, \
-spider_transform and spider_get_credits. Each runs the command of the same \
-name and answers with the JSON document that command writes under --json, \
-closing report included. A call that fails answers with isError set and the \
+Tools: spider_scrape, spider_crawl, spider_search, spider_reach, \
+spider_links, spider_transform, spider_get_credits and spider_login. Each runs \
+the command of the same name and answers with the JSON document that command \
+writes under --json, closing report included. A list from spider_reach gives \
+the start of a long entry. A call that fails answers with isError set and the \
 reason in words.
 
 spider_crawl reads 10 pages unless the call names a limit, because a crawl \
@@ -344,7 +359,9 @@ pub struct Global {
     #[arg(long, global = true, value_name = "SECONDS")]
     pub wall: Option<u64>,
 
-    /// The most to hand back, in approximate tokens, shared across the pages.
+    /// The most to hand back for one address, in tokens. It is a ceiling that no
+    /// model should read above, so plain English comes to about a third of it.
+    /// The pages of a crawl share it.
     #[arg(long, global = true, value_name = "N")]
     pub max_tokens: Option<usize>,
 
@@ -368,6 +385,12 @@ pub struct Global {
     /// How long one page has to come back, in seconds.
     #[arg(long, global = true, value_name = "SECONDS")]
     pub timeout: Option<u64>,
+
+    /// The oldest stored copy of a page to accept, in seconds. 0 always loads
+    /// the page. Left alone, the service may answer with a copy of up to two
+    /// days, and reach asks for one of at most 10 minutes.
+    #[arg(long, global = true, value_name = "SECONDS")]
+    pub max_age: Option<u64>,
 
     /// Keep cookies and headers across the requests made to one site.
     #[arg(long, global = true)]
@@ -703,8 +726,8 @@ pub struct ReachArgs {
     #[arg(long, value_name = "FILE")]
     pub urls_from: Option<String>,
 
-    /// How many results a search returns.
-    #[arg(long, value_name = "N")]
+    /// How many results a search or a list returns.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: Option<u32>,
 
     /// Read in the session a person signed in to and shares with

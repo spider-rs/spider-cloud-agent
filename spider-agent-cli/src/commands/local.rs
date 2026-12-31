@@ -76,7 +76,7 @@ fn document() -> serde_json::Value {
             "extract": "named fields, no page bytes on the wire. Default format ndjson.",
             "links": "the links on a page. Default format text.",
             "search": "a query. Default format ndjson.",
-            "reach": "a known site, by link or by channel and action. reach channels lists them. --signed-in reads in a session a person shares.",
+            "reach": "a known site, by link or by channel and action. reach channels lists them. Several links are read together, up to 8 at a time, and answered in order. A list gives the start of a long text, and the entry's url the rest. --signed-in reads in a session a person shares. Default format text, and ndjson for an action that is a web search.",
             "watch": "a remote browser drawn in a terminal, or its text when piped. --share lets reach --signed-in read in it.",
             "screenshot": "a picture. Needs --output or --output-dir.",
             "transform": "convert markup you already hold. Nothing is fetched.",
@@ -106,8 +106,14 @@ fn document() -> serde_json::Value {
                 "url": "string",
                 "status": "integer, the status the site returned",
                 "error": "string, present when the service attached a note to a page it still served",
-                "content": "text|markdown|html|xml|bytes|screenshot|fields|multi|empty|other",
-                "body": "string or null. Null when the content is bytes or fields. Fields asked for beside a page keep the page here and the fields under fields.",
+                "content": "text|markdown|html|xml|bytes|screenshot|fields|records|multi|empty|other",
+                "body": "string or null. Null when the content is bytes, fields or records. Fields asked for beside a page keep the page here and the fields under fields.",
+                "channel": "string, from reach, as is action",
+                "read_from": "string, from reach, present when the content was read at another address than url",
+                "records": "array of objects, from reach: the facts a post, a profile, a video or a list states, such as title, author, posted, url and text. Times are in UTC. A fact the site did not state is left out.",
+                "left_out": "integer, from reach, present when --max-tokens dropped records from the end",
+                "note": "string, from reach, present when the answer lacks something a caller may expect",
+                "session": "mine|signed_in, from reach in a browser session, where title is the page's own",
                 "fields": "object, present when the request asked for named fields",
                 "metadata": "object, present when the request asked for metadata",
                 "links": "array of strings, present when the request asked for links",
@@ -130,7 +136,7 @@ fn document() -> serde_json::Value {
                 "error": "string or null",
                 "hint": "try_browser|try_residential_proxy|try_different_country|needs_session|permanent|slow_down|unknown",
                 "billed": "boolean",
-                "note": "the site's answer travels with the refusal, so every field below is the page record's, with the same presence rules",
+                "note": "the site's answer travels with the refusal, so every field below is the page record's, with the same presence rules. From reach it also has channel, action and read_from.",
                 "content": "text|markdown|html|xml|bytes|screenshot|fields|multi|empty|other",
                 "body": "string or null",
                 "fields": "object, when asked for",
@@ -153,7 +159,17 @@ fn document() -> serde_json::Value {
                 "type": "result",
                 "url": "string",
                 "title": "string or null",
-                "description": "string or null"
+                "description": "string or null",
+                "channel": "string, from reach, as is action"
+            },
+            "channel": {
+                "type": "channel",
+                "note": "string, present when the action leaves something out. reach channels writes one of these records for each action",
+                "channel": "string",
+                "action": "string",
+                "works": "boolean, whether it loads through Spider today",
+                "about": "string",
+                "example": "string, something to pass it"
             },
             "row": { "type": "row", "data": "object, the columns belong to the service" },
             "route": {
@@ -233,7 +249,7 @@ fn document() -> serde_json::Value {
             "There is no flag for the key, because an argument is readable in the process list.",
             "Environment: SPIDER_API_KEY is the first environment source for the API key; empty values after trimming are skipped. SPIDER_CLOUD_API_KEY is the fallback when SPIDER_API_KEY is empty or unset. SPIDER_API_URL overrides the API base (normally https://api.spider.cloud) for every key-bearing API request; the API base must use https. SPIDER_MCP_SERVER overrides the sign-in discovery server (normally https://mcp.spider.cloud/mcp) when OAuth is enabled. Set either server override only to a server you trust: one receives API requests with your key, and the other directs sign-in.",
             format!(
-                "Without a key: scrape still runs when no key is found, and the service serves it without an account. It is scrape only and rate limited; on a 429 honor Retry-After, and sign in for anything sustained. Every other command needs a key. {} set to any value makes scrape refuse without a key too.",
+                "Without a key: scrape, and the page reads of reach, still run when no key is found, and the service serves them without an account. They are rate limited; on a 429 honor Retry-After, and sign in for anything sustained. Every other command needs a key, and so do reach searches that go through search, and --ip mine. --signed-in uses the session that watch --share opened with one. {} set to any value makes scrape and reach refuse without a key too.",
                 crate::setup::NO_KEYLESS_ENV
             ),
             format!(
@@ -403,8 +419,8 @@ mod tests {
             .as_object()
             .expect("records is an object");
         for name in [
-            "page", "failed", "link", "result", "row", "route", "router", "optimize", "credits",
-            "error", "report",
+            "page", "failed", "link", "result", "channel", "row", "route", "router", "optimize",
+            "credits", "error", "report",
         ] {
             assert!(records.contains_key(name), "{name} is missing");
         }

@@ -38,7 +38,9 @@ impl PageStatus {
             200..=299 => PageClass::Ok,
             400 => PageClass::BadRequest,
             401 => PageClass::NeedsLogin,
-            403 => PageClass::Blocked,
+            // Two sites refuse a fetch with a status of their own: Bilibili with
+            // 412, and LinkedIn with 999, which HTTP does not define.
+            403 | 412 | 999 => PageClass::Blocked,
             404 => PageClass::NotFound,
             429 => PageClass::TargetRateLimited,
             500..=599 => PageClass::ServerError,
@@ -134,8 +136,10 @@ mod tests {
             (504, PageClass::ServerError),
             (526, PageClass::ServerError),
             (599, PageClass::ServerError),
+            (412, PageClass::Blocked),
+            (999, PageClass::Blocked),
             (301, PageClass::Other),
-            (999, PageClass::Other),
+            (418, PageClass::Other),
         ];
         for (code, class) in cases {
             assert_eq!(PageStatus::new(code).class(), class, "code {code}");

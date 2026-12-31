@@ -163,7 +163,7 @@ async fn requested_extras_come_back_and_a_cache_control_goes_out_as_an_object() 
     assert_eq!(request["event_tracker"]["automation"], true);
     assert_eq!(
         request["cache"],
-        serde_json::json!({"max_age": 60000, "allow_stale": true})
+        serde_json::json!({"maxAge": 60000, "allowStale": true})
     );
 }
 
@@ -1705,6 +1705,83 @@ async fn the_report_counts_the_links_it_handed_back() {
         "the report counted {} bytes for {text} of text and {addresses} of links",
         outcome.thrift.returned_bytes
     );
+}
+
+/// The report names every cut, and a token ceiling does not hide the others.
+#[tokio::test]
+async fn the_report_names_what_was_cut() {
+    use spider_cloud_agent::thrift::TrimReason;
+
+    let markdown = format!(
+        "# One\n\n\n\n![](data:image/png;base64,{})\n{}",
+        "x".repeat(300),
+        "Ten words of prose stand here to be cut short. ".repeat(20)
+    );
+    let answer = serde_json::json!([{
+        "url": "https://example.com/",
+        "status": 200,
+        "content": { "markdown": markdown },
+        "costs": { "total_cost": 0.0001 },
+    }])
+    .to_string();
+
+    for ceiling in [None, Some(200)] {
+        let stub = serve(&[&answer]);
+        let spider = client(&stub);
+        let mut call = spider
+            .scrape("https://example.com")
+            .need(spider_cloud_agent::Need::Markdown);
+        if let Some(tokens) = ceiling {
+            call = call.max_tokens(tokens);
+        }
+        let cuts = call.send().await.expect("the page").thrift.trimmed;
+        let named = |cut: fn(&TrimReason) -> bool| cuts.iter().filter(|c| cut(c)).count();
+        assert_eq!(
+            named(|c| matches!(c, TrimReason::DataUri { .. })),
+            1,
+            "{cuts:?}"
+        );
+        assert_eq!(
+            named(|c| matches!(c, TrimReason::Whitespace { .. })),
+            1,
+            "{cuts:?}"
+        );
+        assert_eq!(
+            named(|c| matches!(c, TrimReason::Truncated { .. })),
+            usize::from(ceiling.is_some()),
+            "{cuts:?}"
+        );
+    }
+}
+
+/// A call with a cap and no goal is trimmed too. In markup the spaces a line
+/// starts with say nothing, and in markdown they are the shape of a list. The
+/// service answers in markup when it is asked for no format.
+#[tokio::test]
+async fn a_cap_by_itself_keeps_the_indent_of_text_and_not_of_markup() {
+    let answer = serde_json::json!([{
+        "url": "https://example.com/",
+        "status": 200,
+        "content": "<ul>\n    <li>one</li>\n</ul>",
+        "costs": { "total_cost": 0.0001 },
+    }])
+    .to_string();
+
+    for (format, kept) in [
+        (None, false),
+        (Some(ReturnFormat::Raw), false),
+        (Some(ReturnFormat::Xml), false),
+        (Some(ReturnFormat::Markdown), true),
+        (Some(ReturnFormat::Text), true),
+    ] {
+        let stub = serve(&[&answer]);
+        let spider = client(&stub);
+        let mut call = spider.scrape("https://example.com").max_tokens(1_000);
+        call.params_mut().return_format = format.map(Into::into);
+        let page = call.send().await.expect("the page").value;
+        let text = page.text().expect("a body");
+        assert_eq!(text.contains("\n    <li>"), kept, "{format:?}: {text}");
+    }
 }
 
 /// The links operation still answers in one call, and the whole set is readable

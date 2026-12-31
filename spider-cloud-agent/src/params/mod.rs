@@ -582,8 +582,10 @@ impl From<CacheControl> for Cache {
 ///
 /// The field names and units are the service's. Every field is optional and
 /// an unset one leaves the service's default in place, which for the age is
-/// two days.
+/// two days. A stored page is served only with `skip_browser` on, which a plain
+/// `true` in place of this object stands for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CacheControl {
     /// The most a stored copy may be, in milliseconds. Zero always fetches
     /// fresh.

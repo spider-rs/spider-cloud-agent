@@ -1,0 +1,3013 @@
+//! Taking the facts out of a page that is data with markup around it.
+//!
+//! Some sites publish a small page for other sites to show, with one post or
+//! one profile in it. Others keep a list in a script and draw it later. Read
+//! as markdown, both lose the parts that matter, such as who wrote a post and
+//! when. `channels.json` names the reader for such a page, and the reader
+//! answers with records.
+//!
+//! Nothing here fetches, and nothing here trusts the page. A part that is not
+//! where it was is left out, and a page with none of them has no records. Every
+//! walk is bounded, because the page can be written by anyone.
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use spider_cloud_agent::thrift::{max_tokens, trim::truncate_to_tokens};
+use url::Url;
+
+use crate::emit::harmless;
+
+/// How many places a mark is tried in before a page is taken not to hold it.
+const TRIES: usize = 8;
+
+/// The most of a long text a list keeps for a reader, in characters. The
+/// entry's own link reads the rest.
+const BRIEF: usize = 400;
+
+/// How much of a video goes by before a transcript gives the time again, in
+/// seconds. It waits up to as long again for the end of a sentence.
+const STRETCH: u64 = 30;
+
+/// The facts about one thing, in the order they are printed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Record {
+    facts: Vec<(String, Value)>,
+    /// Whether its own link has all of it, so a list can hold less.
+    linked: bool,
+}
+
+impl Record {
+    /// Add a fact. One the page did not state is left out, and so is a plain
+    /// no, because a line that says something is not so helps nobody.
+    pub fn with(mut self, name: &str, value: Option<impl Into<Value>>) -> Record {
+        let value = match value.map(Into::into) {
+            Some(Value::String(text)) => {
+                Value::String(harmless(text.trim()).replace('\u{a0}', " "))
+            }
+            Some(value) => value,
+            None => Value::Null,
+        };
+        let silent = matches!(value, Value::Null | Value::Bool(false)) || value == "";
+        if !silent {
+            self.facts.push((name.to_string(), value));
+        }
+        self
+    }
+
+    /// Say that the link in it leads to all of it.
+    pub fn linked(mut self) -> Record {
+        self.linked = true;
+        self
+    }
+
+    /// Whether the page stated nothing.
+    pub fn is_empty(&self) -> bool {
+        self.facts.is_empty()
+    }
+
+    /// The record as an object, for a program.
+    pub fn json(&self) -> Value {
+        Value::Object(self.facts.iter().cloned().collect::<Map<String, Value>>())
+    }
+
+    /// Cut it to a ceiling from its end, where the long text is. The first
+    /// fact stays, because it says what this is.
+    fn cut(&mut self, ceiling: usize) {
+        while self.facts.len() > 1 && max_tokens(&self.lines()) > ceiling {
+            let Some((name, value)) = self.facts.pop() else {
+                return;
+            };
+            let Value::String(text) = value else {
+                continue;
+            };
+            let before = max_tokens(&format!("{}\n{name}: ", self.lines()));
+            let (text, _) = truncate_to_tokens(&text, ceiling.saturating_sub(before));
+            if !text.is_empty() {
+                self.facts.push((name, Value::String(text)));
+                return;
+            }
+        }
+    }
+
+    fn lines(&self) -> String {
+        let facts: Vec<String> = self
+            .facts
+            .iter()
+            .map(|(name, value)| match value {
+                Value::String(text) => format!("{name}: {text}"),
+                other => format!("{name}: {other}"),
+            })
+            .collect();
+        facts.join("\n")
+    }
+}
+
+/// Cut the long texts of the entries whose own link has the rest. What was
+/// asked for stays whole, and so does a comment, which has no link. A title or
+/// a link stays whole too, because half of one is of no use.
+pub fn shorten(records: &mut [Record]) {
+    let entries = records.iter_mut().filter(|one| one.linked);
+    let facts = entries.flat_map(|one| one.facts.iter_mut());
+    for (_, value) in facts.filter(|(name, _)| matches!(name.as_str(), "text" | "shared_text")) {
+        if let Value::String(text) = value {
+            if let Some((end, _)) = text.char_indices().nth(BRIEF) {
+                text.truncate(end);
+                text.truncate(text.trim_end().len());
+                text.push_str("...");
+            }
+        }
+    }
+}
+
+/// Keep the records that fit under a ceiling, and say how many went.
+///
+/// They go whole and from the end, because half of a record reads as all of
+/// it. The first one is what the page is about, so its text is cut instead.
+/// The cost is counted the way a page's is.
+pub fn fit(records: &mut Vec<Record>, ceiling: usize) -> usize {
+    let before = records.len();
+    let mut room = ceiling;
+    let kept = records
+        .iter()
+        .take_while(|one| match room.checked_sub(max_tokens(&one.lines())) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        })
+        .count();
+    records.truncate(kept.max(1));
+    if let (0, Some(first)) = (kept, records.first_mut()) {
+        first.cut(ceiling);
+    }
+    before - records.len()
+}
+
+/// The records as text, one block each.
+pub fn written(records: &[Record]) -> String {
+    let blocks: Vec<String> = records.iter().map(Record::lines).collect();
+    blocks.join("\n\n")
+}
+
+/// A fact from a site's own JSON, where a time and a length are numbers.
+pub fn fact(name: &str, value: &Value) -> Option<Value> {
+    match name {
+        "posted" | "joined" => seconds(Some(value)).map(Value::from),
+        "length" => clock(value).map(Value::from),
+        _ => Some(value.clone()),
+    }
+}
+
+/// The pages this module can read, by the name the table uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reader {
+    FacebookPage,
+    FacebookPost,
+    Hackernews,
+    InstagramPost,
+    InstagramProfile,
+    LinkedinCompany,
+    LinkedinJob,
+    LinkedinJobs,
+    LinkedinPost,
+    LinkedinProfile,
+    RedditComment,
+    RedditPost,
+    RedditPosts,
+    Tiktok,
+    XPost,
+    XiaohongshuNote,
+    XiaohongshuProfile,
+    YoutubeTranscript,
+    YoutubeVideo,
+    YoutubeVideos,
+}
+
+impl Reader {
+    /// What the page says. `most` caps the entries of a list, and not the
+    /// record that says whose list it is.
+    pub fn read(self, page: &str, most: usize) -> Vec<Record> {
+        let found = match self {
+            Reader::FacebookPage => facebook_page(page, most),
+            Reader::FacebookPost => facebook_post(page).map(|one| vec![one]),
+            Reader::Hackernews => Some(hackernews(page, most)),
+            Reader::InstagramPost => instagram_post(page).map(|one| vec![one]),
+            Reader::InstagramProfile => instagram_profile(page, most),
+            Reader::LinkedinCompany => linkedin_owner(page, "Organization", most),
+            Reader::LinkedinJob => linkedin_job(page).map(|one| vec![one]),
+            Reader::LinkedinJobs => linkedin_jobs(page, most),
+            Reader::LinkedinPost => linkedin_post(page, most),
+            Reader::LinkedinProfile => linkedin_owner(page, "Person", most),
+            Reader::RedditComment => reddit_comment(page).map(|one| vec![one]),
+            Reader::RedditPost => reddit_post(page).map(|one| vec![one]),
+            Reader::RedditPosts => Some(reddit_posts(page, most)),
+            Reader::Tiktok => tiktok(page, most),
+            Reader::XPost => x_post(page).map(|one| vec![one]),
+            Reader::XiaohongshuNote => xiaohongshu_note(page).map(|one| vec![one]),
+            Reader::XiaohongshuProfile => xiaohongshu_profile(page, most),
+            Reader::YoutubeTranscript => youtube_transcript(page).map(|one| vec![one]),
+            Reader::YoutubeVideo => youtube_video(page).map(|one| vec![one]),
+            Reader::YoutubeVideos => youtube_videos(page, most),
+        };
+        let mut found = found.unwrap_or_default();
+        found.retain(|one| !one.is_empty());
+        found
+    }
+
+    /// Whether the site answered, for a reader whose page says so. One without
+    /// facts is then the answer, or a page to ask for again.
+    pub fn answered(self, page: &str) -> Option<bool> {
+        let status = || transcript(page)?.get("status")?.as_u64();
+        (self == Reader::YoutubeTranscript).then(|| status() == Some(200))
+    }
+}
+
+/// The JSON a site answered with. A browser that opens an address with JSON in
+/// it makes a page to show it, and writes the marks that markup uses by name.
+pub fn answer(page: &str) -> Option<Value> {
+    let bare = value(page).filter(|value| value.is_object() || value.is_array());
+    bare.or_else(|| value(&decoded(inner(page, "<pre")?)))
+}
+
+/// X's answer for a site that shows one of its posts.
+fn x_post(page: &str) -> Option<Record> {
+    let post = answer(page)?;
+    let of = |name: &str| post.get(name).and_then(Value::as_str);
+    let html = of("html")?;
+    let url = of("url")?;
+    let handle = of("author_url").and_then(last_part);
+    // The number of a post holds the time it was made, in milliseconds since
+    // a day in 2010, above 22 bits of other things. Older posts were numbered
+    // one by one, and for those there is the date in the markup.
+    let made = last_part(url)
+        .and_then(|id| id.parse::<i64>().ok())
+        .filter(|id| *id > 1 << 40)
+        .and_then(|id| moment((id >> 22) + 1_288_834_974_657));
+    let stated = html
+        .rsplit_once("<a ")
+        .and_then(|(_, link)| link.split_once('>'))
+        .map(|(_, date)| day(&plain(date, false)));
+    Some(
+        Record::default()
+            .with("author", of("author_name"))
+            .with("handle", handle)
+            .with("posted", made.or(stated))
+            .with("url", Some(url))
+            .with("text", inner(html, "<p").map(|text| plain(text, false))),
+    )
+}
+
+/// One post in Reddit's embed page.
+fn reddit_post(page: &str) -> Option<Record> {
+    let (above, shown) = page.split_once("id=\"embed-title\"")?;
+    let title = inner(page, "id=\"embed-title\"").map(|text| plain(text, false))?;
+    let part = |name: &str| inner(page, &format!("data-testid=\"{name}\""));
+    let words = |name: &str| part(name).map(|text| plain(text, false));
+    let url = attr(shown, "href").map(|link| bare(&link));
+    // Where a post leads is not in what the page shows.
+    let about = reddit_notes(page, "post").unwrap_or_default();
+    let link = about
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|link| url.as_deref() != Some(&bare(link)));
+    let text = reddit_text(page);
+    Some(
+        Record::default()
+            .with("title", Some(title))
+            .with("subreddit", words("subreddit-name"))
+            .with("author", reddit_author(above))
+            .with("posted", attr(page, "ts").map(|at| stamp(&at)))
+            .with("kind", reddit_kind(&about, text.is_some()))
+            .with("upvotes", part("upvote").and_then(reddit_number))
+            .with("comments", words("cta").and_then(|text| digits(&text)))
+            .with("link", link)
+            .with("url", url.as_deref())
+            .with("text", text),
+    )
+}
+
+/// One comment in the embed page Reddit makes for it.
+fn reddit_comment(page: &str) -> Option<Record> {
+    let (_, link) = page.split_once("<embed-event-handler")?;
+    let part = |name: &str| inner(page, &format!("data-testid=\"{name}\""));
+    let post = page
+        .split_once("data-testid=\"post-link\"")
+        .and_then(|(_, link)| attr(link, "href"));
+    let about = reddit_notes(page, "comment").unwrap_or_default();
+    Some(
+        Record::default()
+            .with("author", part("user-name").map(|text| plain(text, false)))
+            .with("posted", seconds(about.get("created_timestamp")))
+            // Unlike a post, a comment can have fewer than none.
+            .with("upvotes", about.get("score").cloned())
+            .with("replies", part("replies").and_then(reddit_number))
+            .with("url", attr(link, "link").map(|link| bare(&link)))
+            .with("post", post.map(|link| bare(&link)))
+            .with("text", reddit_text(page)),
+    )
+}
+
+/// What an embed page notes about its post or its comment, for each thing a
+/// visitor can click.
+fn reddit_notes(page: &str, of: &str) -> Option<Value> {
+    let (_, notes) = page.split_once(&format!("&quot;{of}&quot;:"))?;
+    value(&decoded(notes.split('"').next()?))
+}
+
+/// The posts in the embed page of a subreddit, without the ads.
+fn reddit_posts(page: &str, most: usize) -> Vec<Record> {
+    page.split("data-postdata=\"")
+        .skip(1)
+        .filter_map(|card| {
+            let (about, card) = card.split_once('"')?;
+            let about: Value = serde_json::from_str(&decoded(about)).ok()?;
+            if about.get("promoted").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let part = |name: &str| inner(card, &format!("data-testid=\"{name}\""));
+            let text = reddit_text(card);
+            Some(
+                Record::default()
+                    .with("title", part("post-title").map(|text| plain(text, false)))
+                    .with("author", part("user-name").map(|text| plain(text, false)))
+                    .with(
+                        "posted",
+                        about
+                            .get("created_timestamp")
+                            .and_then(Value::as_i64)
+                            .and_then(moment),
+                    )
+                    .with("kind", reddit_kind(&about, text.is_some()))
+                    .with("upvotes", part("upvote").and_then(reddit_number))
+                    .with("url", about.get("url").cloned())
+                    .with("text", text)
+                    .linked(),
+            )
+        })
+        .take(most)
+        .collect()
+}
+
+fn reddit_text(page: &str) -> Option<String> {
+    inner(page, "-post-rtjson-content\"").map(|text| plain(text, true))
+}
+
+/// What a post is when it is more than words, so that one without any does not
+/// read as a page that failed.
+fn reddit_kind(about: &Value, has_text: bool) -> Option<&str> {
+    match about.get("type")?.as_str()? {
+        "text" => None,
+        // Reddit also calls a text with one picture in it this.
+        "multi_media" => (!has_text).then_some("media"),
+        kind => Some(kind),
+    }
+}
+
+/// The first person a part of the page links to.
+fn reddit_author(page: &str) -> Option<String> {
+    inner(page, " href=\"https://www.reddit.com/user/").map(|text| plain(text, false))
+}
+
+fn reddit_number(part: &str) -> Option<Value> {
+    attr(part, "number").and_then(|number| digits(&number))
+}
+
+/// TikTok's embed page for a profile or a hashtag.
+fn tiktok(page: &str, most: usize) -> Option<Vec<Record>> {
+    let state = data(
+        page,
+        "\"__FRONTITY_CONNECT_STATE__\" type=\"application/json\">",
+    )?;
+    let shown = state
+        .pointer("/source/data")?
+        .as_object()?
+        .values()
+        .find(|one| one.get("videoList").is_some())?;
+    let of = |path: &str| shown.pointer(path).cloned();
+    let count = |path: &str| number(shown.pointer(path));
+    let profile = shown.pointer("/userInfo/uniqueId").and_then(Value::as_str);
+    let head = match profile {
+        Some(handle) => Record::default()
+            .with("name", of("/userInfo/nickname"))
+            .with("handle", Some(handle))
+            .with("verified", of("/userInfo/verified"))
+            .with("followers", count("/userInfo/followerCount"))
+            .with("following", count("/userInfo/followingCount"))
+            .with("likes", count("/userInfo/heartCount"))
+            .with("url", Some(format!("https://www.tiktok.com/@{handle}")))
+            .with("text", of("/userInfo/signature")),
+        None => Record::default()
+            .with("hashtag", of("/playlistEndpoint"))
+            .with("videos", count("/embedInfo/videoCount"))
+            .with("views", count("/embedInfo/viewCount")),
+    };
+    let videos = shown.get("videoList")?.as_array()?;
+    let videos = videos.iter().take(most).map(|video| {
+        let id = video.get("id").and_then(Value::as_str);
+        let by = video.get("authorUniqueId").and_then(Value::as_str);
+        // The top half of a video's number is the second it was made.
+        let made = id
+            .and_then(|id| id.parse::<i64>().ok())
+            .and_then(|id| moment(id >> 32));
+        let link = id
+            .zip(by)
+            .map(|(id, by)| format!("https://www.tiktok.com/@{by}/video/{id}"));
+        Record::default()
+            .with("author", by.filter(|_| profile.is_none()))
+            .with("posted", made)
+            .with("plays", number(video.get("playCount")))
+            .with("url", link)
+            .with("text", video.get("desc").cloned())
+    });
+    Some(std::iter::once(head).chain(videos).collect())
+}
+
+/// Instagram's embed page for a profile.
+fn instagram_profile(page: &str, most: usize) -> Option<Vec<Record>> {
+    let state = data(page, "\"contextJSON\":")?;
+    let of = |path: &str| state.pointer(path).cloned();
+    let handle = state.pointer("/context/username")?.as_str()?;
+    let head = Record::default()
+        .with("name", of("/context/full_name"))
+        .with("handle", Some(handle))
+        .with("verified", of("/context/is_verified"))
+        .with(
+            "followers",
+            number(state.pointer("/context/followers_count")),
+        )
+        .with("posts", number(state.pointer("/context/posts_count")))
+        .with("url", Some(format!("https://www.instagram.com/{handle}/")));
+    let posts = state
+        .pointer("/context/graphql_media")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|post| post.get("shortcode_media"))
+        .take(most)
+        .map(|post| {
+            let code = post.get("shortcode").and_then(Value::as_str);
+            let video = post.get("is_video").and_then(Value::as_bool) == Some(true);
+            Record::default()
+                .with("posted", seconds(post.get("taken_at_timestamp")))
+                .with("kind", video.then_some("video"))
+                .with("likes", number(post.pointer("/edge_liked_by/count")))
+                .with(
+                    "comments",
+                    number(post.pointer("/edge_media_to_comment/count")),
+                )
+                .with(
+                    "url",
+                    code.map(|code| format!("https://www.instagram.com/p/{code}/")),
+                )
+                .with(
+                    "text",
+                    post.pointer("/edge_media_to_caption/edges/0/node/text")
+                        .cloned(),
+                )
+                .linked()
+        });
+    Some(std::iter::once(head).chain(posts).collect())
+}
+
+/// Instagram's embed page for one post, a reel among them.
+fn instagram_post(page: &str) -> Option<Record> {
+    let words = |part: &str| plain(part, false);
+    let proof = inner(page, "class=\"SocialProof\"");
+    let caption = inner(page, "class=\"Caption\"");
+    // Not every post has a caption. Its author is above the picture as well.
+    let author = match caption {
+        Some(caption) => inner(caption, "class=\"CaptionUsername\""),
+        None => proof.and_then(|_| inner(page, "class=\"UsernameText\"")),
+    };
+    // The author's name opens the caption, and the way to the comments ends it.
+    let said = caption.map(|caption| {
+        let said = caption
+            .split_once("<div class=\"CaptionComments\"")
+            .map_or(caption, |(said, _)| said);
+        said.split_once("</a>").map_or(said, |(_, said)| said)
+    });
+    let comments = caption.and_then(|caption| inner(caption, "class=\"CaptionCommentsExpand\""));
+    // Some posts say who liked them there, and not how many did.
+    let likes = proof
+        .map(words)
+        .filter(|likes| likes.starts_with(|letter: char| letter.is_ascii_digit()));
+    (caption.is_some() || proof.is_some()).then(|| {
+        Record::default()
+            .with("author", author.map(words))
+            .with("likes", likes.and_then(|text| digits(&text)))
+            .with("comments", comments.and_then(|text| digits(&words(text))))
+            .with(
+                "url",
+                proof
+                    .and_then(|text| attr(text, "href"))
+                    .map(|link| bare(&link)),
+            )
+            .with("text", said.map(words))
+    })
+}
+
+/// What LinkedIn states about a page for search engines.
+///
+/// LinkedIn can answer a link with another page, such as the company's when a
+/// job has closed. So each reader takes the one kind of thing it was asked
+/// for, and a page without it holds no answer.
+fn linkedin(page: &str) -> Vec<Value> {
+    every(page, "<script type=\"application/ld+json\">")
+        .flat_map(|mut one| match one.get_mut("@graph").map(Value::take) {
+            Some(Value::Array(parts)) => parts,
+            _ => vec![one],
+        })
+        .collect()
+}
+
+fn linkedin_first<'a>(stated: &'a [Value], kind: &str) -> Option<&'a Value> {
+    stated
+        .iter()
+        .find(|one| one.get("@type").and_then(Value::as_str) == Some(kind))
+}
+
+/// A person or a company, and what they posted last.
+fn linkedin_owner(page: &str, kind: &str, most: usize) -> Option<Vec<Record>> {
+    let stated = linkedin(page);
+    let who = linkedin_first(&stated, kind)?;
+    let mut posts: Vec<(String, &Value)> = stated
+        .iter()
+        .filter_map(|one| Some((stamp(one.get("datePublished")?.as_str()?), one)))
+        .collect();
+    // The page states them by kind, articles first, however old those are.
+    posts.sort_by(|(a, _), (b, _)| b.cmp(a));
+    let owner = who.get("name");
+    let posts = posts
+        .into_iter()
+        .take(most)
+        .map(|(_, post)| linkedin_words(post, owner).linked());
+    Some(
+        std::iter::once(linkedin_about(page, who))
+            .chain(posts)
+            .collect(),
+    )
+}
+
+/// A post or an article, and its first comments. The page of a person or a
+/// company states posts as well, and none of those is the one asked for.
+fn linkedin_post(page: &str, most: usize) -> Option<Vec<Record>> {
+    let stated = linkedin(page);
+    let owned = ["Person", "Organization"]
+        .iter()
+        .any(|kind| linkedin_first(&stated, kind).is_some());
+    let mut posts = stated
+        .iter()
+        .filter(|one| !owned && one.get("datePublished").is_some());
+    let post = posts.next()?;
+    let comments = post.get("comment").and_then(Value::as_array);
+    let comments = comments.into_iter().flatten().take(most);
+    Some(
+        std::iter::once(post)
+            .chain(comments)
+            .map(|one| linkedin_words(one, None))
+            .collect(),
+    )
+}
+
+fn linkedin_jobs(page: &str, most: usize) -> Option<Vec<Record>> {
+    let stated = linkedin(page);
+    let jobs = linkedin_first(&stated, "ItemList")?.get("itemListElement")?;
+    let jobs = jobs.as_array()?.iter().take(most);
+    Some(jobs.map(|job| linkedin_listed(page, job)).collect())
+}
+
+fn linkedin_job(page: &str) -> Option<Record> {
+    let stated = linkedin(page);
+    let job = linkedin_first(&stated, "JobPosting")?;
+    // One job can be open in several places.
+    let places: Vec<String> = job
+        .get("jobLocation")
+        .map_or(&[][..], several)
+        .iter()
+        .map(linkedin_place)
+        .filter(|place| !place.is_empty())
+        .collect();
+    let kind = named(job.get("employmentType"));
+    Some(
+        Record::default()
+            .with("title", said(job.get("title")))
+            .with("company", said(job.pointer("/hiringOrganization/name")))
+            .with("place", Some(places.join("; ")))
+            .with(
+                "kind",
+                kind.map(|kind| kind.to_lowercase().replace('_', " ")),
+            )
+            .with("industry", said(job.get("industry")))
+            .with("posted", said(job.get("datePosted")).map(|at| stamp(&at)))
+            .with("closes", said(job.get("validThrough")).map(|at| stamp(&at)))
+            .with(
+                "text",
+                said(job.get("description")).map(|text| plain(&text, false)),
+            ),
+    )
+}
+
+/// Where a job, a person or a company is, from its town to its country.
+fn linkedin_place(at: &Value) -> String {
+    let parts = ["addressLocality", "addressRegion", "addressCountry"];
+    let parts: Vec<String> = parts
+        .iter()
+        .filter_map(|part| said(at.get("address")?.get(*part)))
+        .collect();
+    parts.join(", ")
+}
+
+/// One job of a search. The statement leaves out when it was posted, which is
+/// on its card in the page.
+fn linkedin_listed(page: &str, job: &Value) -> Record {
+    let url = said(job.get("url"));
+    let posted = url
+        .as_deref()
+        .and_then(|url| url.rsplit('-').next())
+        .and_then(|id| page.split_once(&format!("jobPosting:{id}\"")))
+        .and_then(|(_, card)| card.split("jobPosting:").next())
+        .and_then(|card| attr(card, "datetime"));
+    Record::default()
+        .with("title", said(job.get("name")))
+        .with("company", said(job.get("disambiguatingDescription")))
+        .with("place", said(job.get("description")))
+        .with("posted", posted)
+        .with("url", url)
+}
+
+fn linkedin_about(page: &str, who: &Value) -> Record {
+    // A company's followers are only in the line for search results.
+    let followers = || {
+        let (before, _) = page.split_once(" followers on LinkedIn")?;
+        digits(before.rsplit(' ').next()?)
+    };
+    let text = said(who.get("description")).map(|text| text.replace("<br>", "\n"));
+    let place = ["addressLocality", "addressRegion"];
+    let place: Vec<String> = place
+        .iter()
+        .filter_map(|part| said(who.get("address")?.get(*part)))
+        .collect();
+    Record::default()
+        .with("name", said(who.get("name")))
+        .with("titles", named(who.get("jobTitle")))
+        .with("works_at", named(who.get("worksFor")))
+        .with("past", named(who.get("alumniOf")))
+        .with("slogan", said(who.get("slogan")))
+        .with("place", Some(place.join(", ")))
+        .with("staff", number(who.pointer("/numberOfEmployees/value")))
+        .with("followers", counted(who, "FollowAction").or_else(followers))
+        .with(
+            "website",
+            said(who.get("sameAs")).filter(|link| !link.contains("linkedin.com")),
+        )
+        .with("url", said(who.get("url")))
+        .with("text", text)
+}
+
+/// A post, an article or a comment. The owner of the page it was found on is
+/// not repeated on each one.
+fn linkedin_words(post: &Value, owner: Option<&Value>) -> Record {
+    let of = |names: &[&str]| names.iter().find_map(|name| said(post.get(*name)));
+    let author = post.get("author").or_else(|| post.get("creator"));
+    let author = author.and_then(|one| one.get("name"));
+    // One of these is the words of the post, and another can be its first line
+    // or the name of the video in it.
+    let text = ["articleBody", "text", "description"]
+        .iter()
+        .filter_map(|name| said(post.get(*name)))
+        .max_by_key(String::len);
+    let video = post.get("@type").and_then(Value::as_str) == Some("VideoObject");
+    let title = of(&["headline"]).filter(|title| {
+        text.as_deref()
+            .is_none_or(|text| !text.starts_with(title.trim_end_matches('.')))
+    });
+    let comments = number(post.get("commentCount"));
+    Record::default()
+        .with("title", title)
+        .with("author", said(author.filter(|_| author != owner)))
+        .with("posted", of(&["datePublished"]).map(|at| stamp(&at)))
+        .with("kind", video.then_some("video"))
+        .with("likes", counted(post, "LikeAction"))
+        .with("comments", comments)
+        .with("url", of(&["url", "@id"]))
+        .with("text", text)
+}
+
+/// A string a page states, with the marks HTML writes put back.
+fn said(value: Option<&Value>) -> Option<String> {
+    let text = decoded(value?.as_str()?);
+    let text = text.trim();
+    // LinkedIn stars out what it shows to members only.
+    let hidden = text.chars().all(|letter| matches!(letter, '*' | ' '));
+    (!hidden).then(|| text.to_string())
+}
+
+/// The names in a list of things, or the one there is.
+fn named(value: Option<&Value>) -> Option<String> {
+    let names: Vec<String> = several(value?)
+        .iter()
+        .filter_map(|one| said(one.get("name").or(Some(one))))
+        .collect();
+    Some(names.join(", "))
+}
+
+/// What is in a list, or the one thing there is.
+fn several(value: &Value) -> &[Value] {
+    match value {
+        Value::Array(list) => list,
+        single => std::slice::from_ref(single),
+    }
+}
+
+/// How often people did this to a thing, such as `LikeAction`.
+fn counted(of: &Value, action: &str) -> Option<Value> {
+    several(of.get("interactionStatistic")?)
+        .iter()
+        .find(|count| {
+            let kind = count.get("interactionType").and_then(Value::as_str);
+            kind.is_some_and(|kind| kind.ends_with(action))
+        })
+        .and_then(|count| number(count.get("userInteractionCount")))
+}
+
+/// Facebook's plugin for a page.
+fn facebook_page(page: &str, most: usize) -> Option<Vec<Record>> {
+    let shown = data(page, "\"props\":")?;
+    let of = |name: &str| shown.get(name).cloned();
+    shown.get("pageName")?;
+    let url = shown.get("pageURL").and_then(Value::as_str).map(|url| {
+        url.trim_end_matches("ref=embed_page")
+            .trim_end_matches(['?', '&'])
+    });
+    let head = Record::default()
+        .with("name", of("pageName"))
+        .with("category", of("pageCategory"))
+        .with("verified", of("isVerified"))
+        .with("followers", of("followerCountFormatted"))
+        .with("url", url)
+        .with("text", of("pageDescription"));
+    let posts = shown
+        .get("timelinePosts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(most)
+        .map(|post| {
+            let kind = post
+                .get("attachmentType")
+                .and_then(Value::as_str)
+                .filter(|kind| *kind != "none");
+            Record::default()
+                .with("posted", seconds(post.get("createdTime")))
+                .with("kind", kind)
+                .with("reactions", number(post.get("reactionCount")))
+                .with("comments", number(post.get("commentCount")))
+                .with("shares", number(post.get("shareCount")))
+                .with("link_title", post.get("linkTitle").cloned())
+                .with("text", post.get("message").cloned())
+                .with(
+                    "shared_from",
+                    post.pointer("/attachedStory/actorName").cloned(),
+                )
+                .with(
+                    "shared_text",
+                    post.pointer("/attachedStory/message").cloned(),
+                )
+        });
+    Some(std::iter::once(head).chain(posts).collect())
+}
+
+/// Facebook's plugin for one post.
+fn facebook_post(page: &str) -> Option<Record> {
+    let message = inner(page, "data-testid=\"post_message\"");
+    // The picture beside the post is described by its author's name.
+    let author = page
+        .split_once("\" role=\"img\"")
+        .and_then(|(before, _)| before.rsplit_once(" aria-label=\""))
+        .map(|(_, name)| decoded(name));
+    let posted = attr(page, "data-utime")
+        .and_then(|at| at.parse().ok())
+        .and_then(moment);
+    // A picture can be posted without a word, and still has its time.
+    let post = message.is_some() || posted.is_some();
+    let text = message.map(|text| plain(&without(text, "class=\"text_exposed_hide\""), true));
+    post.then(|| {
+        Record::default()
+            .with("author", author)
+            .with("posted", posted)
+            .with("text", text)
+    })
+}
+
+/// Hacker News: a page of stories, or one story or comment with the comments
+/// under it. Both keep the order the site ranks them in.
+fn hackernews(page: &str, most: usize) -> Vec<Record> {
+    let (head, tree) = page
+        .split_once("class=\"comment-tree\"")
+        .unwrap_or((page, ""));
+    let Some((_, asked)) = head.split_once("class=\"fatitem\"") else {
+        return hackernews_stories(head)
+            .filter_map(|part| hackernews_story(part, None))
+            .take(most)
+            .collect();
+    };
+    // A long discussion goes on in another page.
+    let next = tree
+        .split_once("class='morelink'")
+        .and_then(|(before, _)| before.rsplit_once("<a href='"))
+        .and_then(|(_, link)| link.split('\'').next())
+        .map(|link| format!("https://news.ycombinator.com/{}", decoded(link)));
+    let first = match hackernews_stories(asked).next() {
+        Some(part) => hackernews_story(part, next),
+        None => hackernews_comment(asked, None, next),
+    };
+    // The comments the next one can be under, each with how deep it is.
+    let mut above: Vec<(usize, String)> = Vec::new();
+    let comments = tree
+        .split("class=\"athing comtr\"")
+        .skip(1)
+        .filter_map(|part| {
+            let depth = attr(part, "indent")
+                .and_then(|depth| depth.parse().ok())
+                .unwrap_or(0);
+            above.retain(|(at, _)| *at < depth);
+            // The second page of a discussion can begin in the middle of one.
+            let to = match above.last() {
+                Some((at, author)) if at + 1 == depth => Some(author.as_str()),
+                _ => (depth > 0).then_some("a comment that is not on this page"),
+            };
+            let one = hackernews_comment(part, to, None);
+            let author = hackernews_author(part).unwrap_or_else(|| "[deleted]".to_string());
+            above.push((depth, author));
+            one
+        })
+        .take(most);
+    first.into_iter().chain(comments).collect()
+}
+
+fn hackernews_stories(page: &str) -> impl Iterator<Item = &str> {
+    page.split("class=\"athing submission\" id=\"").skip(1)
+}
+
+fn hackernews_story(part: &str, next: Option<String>) -> Option<Record> {
+    let line = inner(part, "class=\"titleline\"")?;
+    let comments = part
+        .split_once("&nbsp;comment")
+        .and_then(|(before, _)| digits(before.rsplit('>').next()?));
+    Some(
+        Record::default()
+            .with("title", inner(line, "<a").map(|text| plain(text, false)))
+            .with("author", hackernews_author(part))
+            .with("posted", hackernews_time(part))
+            .with("points", inner(part, "class=\"score\"").and_then(digits))
+            .with("comments", comments)
+            // A question leads to its own page, and not to another site.
+            .with(
+                "link",
+                attr(line, "href").filter(|link| link.contains("://")),
+            )
+            .with("url", part.split('"').next().map(hackernews_link))
+            .with("next_page", next)
+            .with(
+                "text",
+                inner(part, "class=\"toptext\"").map(|text| plain(text, true)),
+            ),
+    )
+}
+
+/// One comment, and whose comment it answers when it is not the story.
+fn hackernews_comment(part: &str, to: Option<&str>, next: Option<String>) -> Option<Record> {
+    let text = inner(part, "class=\"commtext")?;
+    let story = part
+        .split_once("class=\"onstory\"")
+        .and_then(|(_, on)| {
+            attr(on, "href")?
+                .strip_prefix("item?id=")
+                .map(hackernews_link)
+        })
+        .filter(|_| to.is_none());
+    Some(
+        Record::default()
+            .with("author", hackernews_author(part))
+            .with("reply_to", to)
+            .with("posted", hackernews_time(part))
+            .with("story", story)
+            .with("next_page", next)
+            .with("text", Some(plain(text, true))),
+    )
+}
+
+fn hackernews_link(id: &str) -> String {
+    format!("https://news.ycombinator.com/item?id={id}")
+}
+
+fn hackernews_author(part: &str) -> Option<String> {
+    inner(part, " href=\"user?id=").map(|name| plain(name, false))
+}
+
+/// When something was posted there. The page gives it in UTC and does not say
+/// so.
+fn hackernews_time(part: &str) -> Option<String> {
+    let (_, age) = part.split_once("class=\"age\"")?;
+    let at = attr(age, "title")?;
+    Some(stamp(&format!("{}Z", at.split(' ').next()?)))
+}
+
+/// A note on Xiaohongshu.
+fn xiaohongshu_note(page: &str) -> Option<Record> {
+    let notes = data(page, "\"noteDetailMap\":")?;
+    let note = notes
+        .as_object()?
+        .values()
+        .filter_map(|one| one.get("note"))
+        .find(|note| note.get("noteId").is_some())?;
+    let count = |name: &str| number(note.pointer(&format!("/interactInfo/{name}")));
+    let text = note
+        .get("desc")
+        .and_then(Value::as_str)
+        .map(|text| text.replace("[\u{8bdd}\u{9898}]#", ""));
+    Some(
+        Record::default()
+            .with("title", note.get("title").cloned())
+            .with("author", note.pointer("/user/nickname").cloned())
+            .with("posted", seconds(note.get("time")))
+            .with("place", note.get("ipLocation").cloned())
+            .with("likes", count("likedCount"))
+            .with("saves", count("collectedCount"))
+            .with("shares", count("shareCount"))
+            .with("comments", count("commentCount"))
+            .with("text", text),
+    )
+}
+
+/// A person on Xiaohongshu, with the titles of their notes.
+fn xiaohongshu_profile(page: &str, most: usize) -> Option<Vec<Record>> {
+    let who = data(page, "\"userPageData\":")?;
+    let of = |path: &str| who.pointer(path).cloned();
+    who.pointer("/basicInfo/nickname")?;
+    let count = |kind: &str| {
+        who.get("interactions")?
+            .as_array()?
+            .iter()
+            .find(|one| one.get("type").and_then(Value::as_str) == Some(kind))?
+            .get("count")
+            .cloned()
+    };
+    let head = Record::default()
+        .with("name", of("/basicInfo/nickname"))
+        .with("handle", of("/basicInfo/redId"))
+        .with("place", of("/basicInfo/ipLocation"))
+        .with("followers", count("fans"))
+        .with("likes_and_saves", count("interaction"))
+        .with("text", of("/basicInfo/desc"));
+    let pages = data(page, "\"notes\":").unwrap_or_default();
+    let notes = pages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|one| one.get("noteCard"))
+        .take(most)
+        .map(|note| {
+            Record::default()
+                .with("title", note.get("displayTitle").cloned())
+                .with("posted", seconds(note.get("time")))
+                .with("likes", number(note.pointer("/interactInfo/likedCount")))
+        });
+    Some(std::iter::once(head).chain(notes).collect())
+}
+
+/// What a YouTube video is, from the page that plays it.
+fn youtube_video(page: &str) -> Option<Record> {
+    let player = data(page, "ytInitialPlayerResponse = ").unwrap_or_default();
+    if player.pointer("/videoDetails/title").is_some() {
+        let of = |name: &str| player.pointer(&format!("/videoDetails/{name}"));
+        let about = |name: &str| {
+            let path = format!("/microformat/playerMicroformatRenderer/{name}");
+            player.pointer(&path).cloned()
+        };
+        return Some(
+            Record::default()
+                .with("title", of("title").cloned())
+                .with("channel", of("author").cloned())
+                .with(
+                    "posted",
+                    about("publishDate").and_then(|at| at.as_str().map(stamp)),
+                )
+                .with("live", about("liveBroadcastDetails/isLiveNow"))
+                .with("length", of("lengthSeconds").and_then(clock))
+                .with("views", number(of("viewCount")))
+                .with("url", of("videoId").and_then(watch))
+                .with("text", of("shortDescription").cloned()),
+        );
+    }
+    // YouTube holds the player back from some visitors and still sends the
+    // page around it, which says the same things.
+    let shown = data(page, "ytInitialData = ")?;
+    let mut parts = Vec::new();
+    under(
+        shown.get("contents")?,
+        &["videoPrimaryInfoRenderer", "videoSecondaryInfoRenderer"],
+        &mut parts,
+    );
+    let of = |path: &str| parts.iter().find_map(|(_, part)| part.pointer(path));
+    let title = words(of("/title"))?;
+    let views = of("/viewCount/videoViewCountRenderer/originalViewCount");
+    Some(
+        Record::default()
+            .with("title", Some(title))
+            .with("channel", words(of("/owner/videoOwnerRenderer/title")))
+            .with("posted", words(of("/dateText")).map(|date| day(&date)))
+            .with("views", number(views))
+            .with(
+                "url",
+                shown
+                    .pointer("/currentVideoEndpoint/watchEndpoint/videoId")
+                    .and_then(watch),
+            )
+            .with("text", words(of("/attributedDescription"))),
+    )
+}
+
+/// What `youtube_transcript.js` left on the page it ran in.
+fn transcript(page: &str) -> Option<Value> {
+    value(&decoded(inner(page, "id=\"transcript\"")?))
+}
+
+/// What is said in a video, as text that gives the time now and then.
+///
+/// YouTube keeps a line for each few words. A time on every one of them would
+/// cost an agent more than the words do.
+fn youtube_transcript(page: &str) -> Option<Record> {
+    let said = transcript(page)?;
+    let mut text = String::new();
+    let mut from = 0;
+    for line in said.get("lines")?.as_array()? {
+        let part = |at: usize| line.get(at).and_then(Value::as_str);
+        let (Some(at), Some(words)) = (part(0), part(1)) else {
+            continue;
+        };
+        let now = at.split(':').fold(0, |sum: u64, part| {
+            sum.saturating_mul(60)
+                .saturating_add(part.parse().unwrap_or_default())
+        });
+        let gone = now.saturating_sub(from);
+        let whole = text.ends_with(['.', '?', '!', '"']);
+        if text.is_empty() || gone >= STRETCH * 2 || (gone >= STRETCH && whole) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(at);
+            from = now;
+        }
+        for word in words.split_whitespace() {
+            text.push(' ');
+            text.push_str(word);
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some(
+        Record::default()
+            .with("url", said.get("id").and_then(watch))
+            .with("text", Some(text)),
+    )
+}
+
+/// The videos in a YouTube search, channel or playlist.
+fn youtube_videos(page: &str, most: usize) -> Option<Vec<Record>> {
+    let shown = data(page, "ytInitialData = ")?;
+    let shown = shown.get("contents")?;
+    // The table asks for these pages in UTC. A page loaded any other way has the
+    // zone of its visitor.
+    let utc = page.contains(r#""timeZone":"UTC""#);
+    // The page a phone gets shows a course or an album as any other playlist.
+    // The channel's tab it is under tells which it is.
+    let open = tabs_in(shown).into_iter().find(|(_, open)| *open);
+    let plain = match open.as_ref().map(|(name, _)| name.as_str()) {
+        Some("courses") => "course",
+        Some("releases") => "album",
+        Some("shows") => "show",
+        Some("podcasts") => "podcast",
+        _ => "playlist",
+    };
+    let list = |names: &[&str]| -> Vec<Record> {
+        let mut found = Vec::new();
+        under(shown, names, &mut found);
+        found
+            .into_iter()
+            .filter_map(|(kind, one)| match kind {
+                "lockupViewModel" => youtube_card(one, plain, utc),
+                "compactPlaylistRenderer" | "playlistRenderer" => youtube_playlist(one, plain),
+                "gridShowRenderer" => youtube_playlist(one, "show"),
+                "shortsLockupViewModel" => youtube_short(one),
+                _ => youtube_entry(one),
+            })
+            .take(most)
+            .collect()
+    };
+    let videos = list(&[
+        "videoRenderer",
+        "videoWithContextRenderer",
+        "gridVideoRenderer",
+        "playlistVideoRenderer",
+        "compactVideoRenderer",
+        "compactPlaylistRenderer",
+        "playlistRenderer",
+        "gridShowRenderer",
+        "lockupViewModel",
+    ]);
+    // Next to videos, shorts are an aside. On a page of their own they are the
+    // list.
+    Some(if videos.is_empty() {
+        list(&["shortsLockupViewModel"])
+    } else {
+        videos
+    })
+}
+
+/// The lists a YouTube channel has, by the end of each one's address, and
+/// whether it is the one on the page.
+pub fn youtube_tabs(page: &str) -> Vec<(String, bool)> {
+    let shown = data(page, "ytInitialData = ").unwrap_or_default();
+    shown.get("contents").map(tabs_in).unwrap_or_default()
+}
+
+fn tabs_in(contents: &Value) -> Vec<(String, bool)> {
+    let mut tabs = Vec::new();
+    under(
+        contents,
+        &["tabRenderer", "expandableTabRenderer"],
+        &mut tabs,
+    );
+    tabs.into_iter()
+        .filter_map(|(_, tab)| {
+            let address = tab.pointer("/endpoint/commandMetadata/webCommandMetadata/url")?;
+            let name = address.as_str()?.rsplit('/').next()?;
+            Some((name.to_owned(), tab["selected"] == true))
+        })
+        .collect()
+}
+
+/// A playlist as YouTube lists one on a narrow screen, or a course, an album or
+/// a show on a wide one.
+fn youtube_playlist(one: &Value, kind: &str) -> Option<Record> {
+    let id = one
+        .get("playlistId")
+        .or_else(|| one.pointer("/navigationEndpoint/browseEndpoint/browseId"))?
+        .as_str()?;
+    let id = id.strip_prefix("VL").unwrap_or(id);
+    // The strip over the picture counts what is in it, as in "10 lessons", and
+    // its icon tells a course and an album from a playlist.
+    let mut strips = Vec::new();
+    under(one, &["thumbnailOverlayBottomPanelRenderer"], &mut strips);
+    let strip = strips.first().map(|(_, strip)| *strip);
+    let kind = match strip.and_then(|strip| strip.pointer("/icon/iconType")?.as_str()) {
+        Some("COURSE") => "course",
+        Some("MUSIC") => "album",
+        _ => kind,
+    };
+    let count = one.get("videoCount").and_then(Value::as_str);
+    let count = count.map(|count| format!("{count} video{}", if count == "1" { "" } else { "s" }));
+    let count = words(strip.and_then(|strip| strip.get("text")))
+        .or_else(|| words(one.get("videoCountText")))
+        .or(count);
+    // An album can have more than one name on it. What kind of list it is comes
+    // after them, behind a dot.
+    let names = one
+        .pointer("/shortBylineText/runs")
+        .and_then(Value::as_array);
+    let names = names.map(|runs| {
+        let names = runs.iter().filter_map(|run| run.get("text")?.as_str());
+        names
+            .take_while(|name| name.trim() != "\u{b7}")
+            .collect::<String>()
+    });
+    Some(
+        Record::default()
+            .with("title", Some(words(one.get("title"))?))
+            .with("channel", names)
+            .with("kind", Some(kind))
+            .with("length", count)
+            .with(
+                "url",
+                Some(format!("https://www.youtube.com/playlist?list={id}")),
+            ),
+    )
+}
+
+/// One of YouTube's short videos, as a list of them shows it.
+fn youtube_short(one: &Value) -> Option<Record> {
+    let said = |path: &str| one.pointer(path)?.as_str();
+    let views = said("/overlayMetadata/secondRow/metadataParts/0/text/content")
+        .or_else(|| said("/overlayMetadata/secondaryText/content"));
+    let id = one.pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId");
+    // Under a hashtag the title is only in what a screen reader says, before the
+    // views.
+    let label = || Some(said("/accessibilityText")?.rsplit_once(", ")?.0);
+    let title = said("/overlayMetadata/primaryText/content").or_else(label)?;
+    Some(
+        Record::default()
+            .with("title", Some(title))
+            .with("kind", Some("short"))
+            .with("views", views.and_then(views_in))
+            .with("url", Some(id.and_then(watch)?)),
+    )
+}
+
+/// A video as YouTube has long listed one, on a wide screen or a narrow one.
+fn youtube_entry(one: &Value) -> Option<Record> {
+    let pick = |names: &[&str]| names.iter().find_map(|name| words(one.get(*name)));
+    let views = pick(&["viewCountText", "shortViewCountText"]);
+    let starts = one.pointer("/upcomingEventData/startTime");
+    let mut marks = Vec::new();
+    under(one, &["thumbnailOverlayTimeStatusRenderer"], &mut marks);
+    let live = marks.iter().any(|(_, mark)| mark["style"] == "LIVE");
+    Some(
+        Record::default()
+            .with("title", Some(pick(&["title", "headline"])?))
+            .with(
+                "channel",
+                pick(&["ownerText", "longBylineText", "shortBylineText"]),
+            )
+            .with("live", Some(live))
+            .with("length", pick(&["lengthText"]))
+            .with("views", views.and_then(|text| views_in(&text)))
+            .with("age", pick(&["publishedTimeText"]))
+            .with(
+                "starts",
+                starts.and_then(|at| moment(at.as_str()?.parse().ok()?)),
+            )
+            .with("url", Some(one.get("videoId").and_then(watch)?))
+            .with(
+                "text",
+                words(one.pointer("/detailedMetadataSnippets/0/snippetText")),
+            ),
+    )
+}
+
+/// A time as YouTube writes it for a visitor in UTC, such as "1/6/27, 4:00 AM".
+fn utc_time(written: &str) -> Option<String> {
+    let (date, time) = written.split_once(", ")?;
+    let (clock, half) = time.split_once(char::is_whitespace)?;
+    let mut numbers = date.split('/').chain(clock.split(':'));
+    let mut next = || numbers.next()?.parse::<u8>().ok();
+    let (month, day, year, hour, minute) = (next()?, next()?, next()?, next()?, next()?);
+    let later = match half {
+        "AM" => 0,
+        "PM" => 12,
+        _ => return None,
+    };
+    let real = (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && (1..=12).contains(&hour)
+        && minute < 60;
+    let hour = hour % 12 + later;
+    real.then(|| format!("20{year:02}-{month:02}-{day:02}T{hour:02}:{minute:02}:00Z"))
+}
+
+/// The card YouTube lists videos, playlists and courses with. `plain` is what a
+/// playlist is called where this one is listed.
+fn youtube_card(one: &Value, plain: &str, utc: bool) -> Option<Record> {
+    let about = one.pointer("/metadata/lockupMetadataViewModel")?;
+    let mut rows: Vec<Vec<&str>> = about
+        .pointer("/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.get("metadataParts")?.as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.pointer("/text/content")?.as_str())
+                .collect()
+        })
+        .filter(|row: &Vec<&str>| !row.is_empty())
+        .collect();
+    let kind = one.get("contentType")?.as_str()?.rsplit('_').next()?;
+    let title = Record::default().with("title", words(about.get("title")));
+    let mut badges = Vec::new();
+    under(one, &["thumbnailBadgeViewModel"], &mut badges);
+    let badge = |name: &str| {
+        badges
+            .iter()
+            .filter_map(|(_, badge)| badge.get(name)?.as_str())
+            .collect::<Vec<_>>()
+    };
+    if kind != "VIDEO" {
+        let id = one.get("contentId")?.as_str()?;
+        // The name of a channel leads to it. On the channel's own page there is
+        // an episode in its place, or what kind of list this is.
+        let first = "/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text";
+        let first = about.pointer(first);
+        let to = "/commandRuns/0/onTap/innertubeCommand/browseEndpoint/browseId";
+        let to = first.and_then(|text| text.pointer(to)?.as_str());
+        let channel = first
+            .filter(|_| to.is_some_and(|id| id.starts_with("UC")))
+            .and_then(|text| text.get("content")?.as_str())
+            .filter(|name| !name.eq_ignore_ascii_case(kind));
+        let kind = match kind {
+            "PLAYLIST" => plain.to_owned(),
+            kind => kind.to_ascii_lowercase(),
+        };
+        return Some(
+            title
+                .with("channel", channel)
+                .with("kind", Some(kind))
+                .with("length", badge("text").first().copied())
+                .with(
+                    "url",
+                    Some(format!("https://www.youtube.com/playlist?list={id}")),
+                ),
+        );
+    }
+    // The last row ends in the views and the age. One that is live has no age,
+    // and one that is still to come has its start there. A list that mixes
+    // channels puts the channel's name before them, in a row of its own or in
+    // the same one.
+    let mut facts = rows.pop().unwrap_or_default();
+    let starts = facts.last().and_then(|line| {
+        let words = ["Scheduled for ", "Premieres "];
+        words.iter().find_map(|word| line.strip_prefix(word))
+    });
+    let age = if facts.len() > 1 || starts.is_some() {
+        facts.pop()
+    } else {
+        None
+    };
+    let views = facts.pop();
+    let channel = rows.iter().flatten().chain(&facts).next().copied();
+    // On a page in another zone it would be read as a time it is not.
+    let at = starts.filter(|_| utc);
+    let at = at.map(|at| utc_time(at).unwrap_or_else(|| at.to_owned()));
+    let live = badge("badgeStyle")
+        .iter()
+        .any(|style| style.ends_with("_LIVE"));
+    // Another badge can say 4K.
+    let length = badge("text").into_iter().find(|text| text.contains(':'));
+    Some(
+        title
+            .with("channel", channel)
+            .with("live", Some(live))
+            .with("length", length)
+            .with("views", views.and_then(views_in))
+            .with("age", age.filter(|_| starts.is_none()))
+            .with("starts", at)
+            .with("url", Some(one.get("contentId").and_then(watch)?)),
+    )
+}
+
+/// How often a video was seen, from a line such as "534,407 views".
+fn views_in(text: &str) -> Option<Value> {
+    let count = text.trim_end_matches(" views").trim_end_matches(" view");
+    let count = if count == "No" { "0" } else { count };
+    number(Some(&Value::from(count)))
+}
+
+/// The address a video plays at.
+fn watch(id: &Value) -> Option<String> {
+    Some(format!("https://www.youtube.com/watch?v={}", id.as_str()?))
+}
+
+/// YouTube's text, which comes in one piece or as a run of pieces.
+fn words(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    let whole = ["simpleText", "content"]
+        .iter()
+        .find_map(|name| value.get(*name)?.as_str());
+    if let Some(text) = whole {
+        return Some(text.to_string());
+    }
+    let runs = value.get("runs")?.as_array()?;
+    Some(
+        runs.iter()
+            .filter_map(|run| run.get("text")?.as_str())
+            .collect(),
+    )
+}
+
+/// Every value kept under one of these names, in page order. The depth is
+/// bounded by the parser, which refuses data nested past 128 levels.
+fn under<'a>(value: &'a Value, names: &[&str], found: &mut Vec<(&'a str, &'a Value)>) {
+    match value {
+        Value::Object(map) => {
+            for (name, inside) in map {
+                if names.contains(&name.as_str()) {
+                    found.push((name, inside));
+                } else {
+                    under(inside, names, found);
+                }
+            }
+        }
+        Value::Array(list) => {
+            for inside in list {
+                under(inside, names, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The data a page keeps after a mark. A mark can also be an ordinary word in
+/// a script, so the first place with a list or an object after it is the one.
+fn data(page: &str, mark: &str) -> Option<Value> {
+    every(page, mark).next()
+}
+
+/// The data after each of the first places with this mark.
+fn every<'a>(page: &'a str, mark: &'a str) -> impl Iterator<Item = Value> + 'a {
+    page.match_indices(mark)
+        .take(TRIES)
+        .filter_map(move |(at, _)| value(page.get(at + mark.len()..)?))
+        .filter(|value| value.is_object() || value.is_array())
+}
+
+/// The first value in a piece of a script.
+///
+/// The value can be inside a string, and that string can be in single quotes
+/// with its marks written as numbers.
+fn value(script: &str) -> Option<Value> {
+    fn strict(text: &str) -> Option<Value> {
+        serde_json::Deserializer::from_str(text)
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    }
+    let first = |text: &str| strict(text).or_else(|| strict(&as_json(text)));
+    let script = script.trim_start();
+    let found = match script.strip_prefix('\'') {
+        Some(quoted) => first(&unquoted(quoted))?,
+        None => first(script)?,
+    };
+    match found {
+        Value::String(inside) => first(&inside),
+        value => Some(value),
+    }
+}
+
+/// What a script's single-quoted string says.
+fn unquoted(script: &str) -> String {
+    let mut out = String::new();
+    let mut rest = script.chars();
+    while let Some(next) = rest.next() {
+        match next {
+            '\'' => break,
+            '\\' => match rest.next() {
+                Some('x') => {
+                    let pair: String = rest.by_ref().take(2).collect();
+                    out.extend(u8::from_str_radix(&pair, 16).ok().map(char::from));
+                }
+                // JSON writes these the same way, so the parser reads them.
+                Some('u') => out.push_str("\\u"),
+                Some('n' | 'r' | 't') => out.push(' '),
+                Some(escaped) => out.push(escaped),
+                None => break,
+            },
+            _ => out.push(next),
+        }
+    }
+    out
+}
+
+/// A script's value written the way JSON writes it.
+///
+/// A browser takes more than JSON allows: the word `undefined`, a control
+/// character as it is, an escape that JSON does not know, and half of a
+/// character, which a title cut inside an emoji ends in. One of them in one
+/// title would otherwise lose the whole page.
+fn as_json(script: &str) -> String {
+    const WORD: &str = "undefined";
+    let mut out = String::with_capacity(script.len());
+    let mut quoted = false;
+    let mut rest = script;
+    while let Some(at) = rest.find(|one: char| matches!(one, '"' | '\\' | 'u') || one < ' ') {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        let here = rest.get(at..).unwrap_or_default();
+        let taken = if quoted && here.starts_with('\\') {
+            escape(here, &mut out)
+        } else if !quoted && here.starts_with(WORD) {
+            out.push_str("null");
+            WORD.len()
+        } else if quoted && here.starts_with(|one| one < ' ') {
+            out.push(' ');
+            1
+        } else {
+            quoted ^= here.starts_with('"');
+            out.push_str(here.get(..1).unwrap_or_default());
+            1
+        };
+        rest = here.get(taken..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Write the escape the text opens with the way JSON does. Half of a character
+/// is left out. Gives how much of the text that was.
+fn escape(text: &str, out: &mut String) -> usize {
+    // A character that takes two numbers has the first below 0xDC00.
+    let half = |at: usize| {
+        let number = text.get(at..)?.strip_prefix("\\u")?.get(..4)?;
+        let number = u16::from_str_radix(number, 16).ok()?;
+        (0xD800..0xE000)
+            .contains(&number)
+            .then_some(number < 0xDC00)
+    };
+    let taken = match (half(0), half(6), text.chars().nth(1)) {
+        (Some(true), Some(false), _) => 12,
+        (Some(_), ..) => return 6,
+        (.., Some('x')) => {
+            out.push_str("\\u00");
+            out.push_str(text.get(2..4).unwrap_or_default());
+            return 4;
+        }
+        (.., Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u')) => 2,
+        // Any other escape is the character itself, and the end of a line is
+        // none.
+        (.., Some(other)) => {
+            out.push(if other < ' ' { ' ' } else { other });
+            return 1 + other.len_utf8();
+        }
+        (.., None) => return 1,
+    };
+    out.push_str(text.get(..taken).unwrap_or_default());
+    taken
+}
+
+/// Where the tag that opens the text ends. A quoted value may hold a `>`.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    tag.bytes().position(|byte| {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'"' | b'\'') => quote = Some(byte),
+            None => return byte == b'>',
+        }
+        false
+    })
+}
+
+/// The name in a tag, in small letters. Only what opens the tag is passed
+/// over, so a run of a million `<` is not walked again from each of them.
+fn tag_name(tag: &str) -> String {
+    let tag = tag.strip_prefix('<').unwrap_or(tag);
+    tag.strip_prefix('/')
+        .unwrap_or(tag)
+        .chars()
+        .take_while(|letter| letter.is_ascii_alphanumeric() || *letter == '-')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// What is inside the first element whose opening tag has this mark in it.
+fn inner<'a>(page: &'a str, mark: &str) -> Option<&'a str> {
+    let at = page.find(mark)?;
+    let open = if mark.starts_with('<') {
+        at
+    } else {
+        page.get(..at)?.rfind('<')?
+    };
+    let tag = page.get(open..)?;
+    let name = tag_name(tag);
+    if name.is_empty() {
+        return None;
+    }
+    let body = tag.get(tag_end(tag)? + 1..)?;
+    let mut depth = 1usize;
+    for (at, _) in body.match_indices('<') {
+        // A name is short, so this looks at a few letters of each tag.
+        let here = body.get(at..)?;
+        if tag_name(here) != name {
+            continue;
+        }
+        if here.starts_with("</") {
+            depth -= 1;
+            if depth == 0 {
+                return body.get(..at);
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    None
+}
+
+/// Whether a page of markup has no words in it. One that was handed over before
+/// it was drawn has none, and neither has one that only runs a script. Some
+/// sites never close the body.
+pub fn blank(page: &str) -> bool {
+    inner(page, "<body")
+        .or_else(|| page.get(page.find("<body")?..))
+        .is_some_and(|body| plain(body, false).is_empty())
+}
+
+/// The markup without what is inside the elements that have this mark.
+fn without(html: &str, mark: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(hidden) = inner(rest, mark) {
+        // `inner` is a piece of `rest`, so its place in it is the distance
+        // between where the two begin.
+        let from = hidden.as_ptr() as usize - rest.as_ptr() as usize;
+        out.push_str(rest.get(..from).unwrap_or_default());
+        rest = rest.get(from + hidden.len()..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first value an attribute has, from here on.
+fn attr(page: &str, name: &str) -> Option<String> {
+    let (_, rest) = page.split_once(&format!(" {name}=\""))?;
+    let (value, _) = rest.split_once('"')?;
+    Some(decoded(value))
+}
+
+/// Markup as text, with a line where the markup makes one.
+///
+/// With `links`, a link whose words do not give its address has it after them,
+/// and one whose words are the start of its address has all of it.
+fn plain(html: &str, links: bool) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    let mut kept = false;
+    let mut link: Option<(usize, String)> = None;
+    while let Some((words, tag)) = rest.find('<').and_then(|at| rest.split_at_checked(at)) {
+        say(&mut out, &decoded(words), kept);
+        if let Some(comment) = tag.strip_prefix("<!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        // A tag that never ends takes the rest of the page with it.
+        let Some((head, after)) = tag_end(tag).and_then(|end| tag.split_at_checked(end + 1)) else {
+            return out.trim().to_string();
+        };
+        rest = after;
+        let closing = head.starts_with("</");
+        match tag_name(head).as_str() {
+            name @ ("script" | "style" | "svg") if !closing => {
+                rest = rest
+                    .split_once(&format!("</{name}"))
+                    .map_or("", |(_, after)| after);
+                rest = rest.split_once('>').map_or("", |(_, after)| after);
+            }
+            "br" if !out.ends_with("\n\n") => out.push('\n'),
+            "li" if closing => {
+                // A paragraph in an entry does not set it apart from the next
+                // one, and an entry with no words is not one.
+                out.truncate(out.trim_end().len());
+                if out == "-" || out.ends_with("\n-") {
+                    out.pop();
+                }
+                end_line(&mut out, false);
+            }
+            "li" => {
+                end_line(&mut out, false);
+                out.push_str("- ");
+            }
+            "div" | "tr" => end_line(&mut out, false),
+            "td" | "th" if closing => out.push(' '),
+            "pre" => {
+                kept = !closing;
+                end_line(&mut out, true);
+            }
+            "p" | "ul" | "ol" | "blockquote" | "table" | "hr" | "h1" | "h2" | "h3" | "h4"
+            | "h5" | "h6" => end_line(&mut out, true),
+            "a" if links && !closing => {
+                link = attr(head, "href")
+                    .and_then(|href| target(&href))
+                    .map(|href| (out.len(), href));
+            }
+            "a" => {
+                if let Some((from, href)) = link.take() {
+                    let Some(words) = out.get(from..) else {
+                        continue;
+                    };
+                    let begun = words.strip_suffix("...");
+                    if begun.is_some_and(|begun| !begun.is_empty() && href.starts_with(begun)) {
+                        out.truncate(from);
+                        out.push_str(&href);
+                    } else if !words.contains(&href) {
+                        out.push_str(&format!(" ({href})"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    say(&mut out, &decoded(rest), kept);
+    out.trim().to_string()
+}
+
+/// Add words, with their spacing as it was only where the markup keeps it.
+fn say(out: &mut String, words: &str, kept: bool) {
+    if kept {
+        out.push_str(words);
+        return;
+    }
+    for letter in words.chars() {
+        if !letter.is_whitespace() {
+            out.push(letter);
+        } else if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    }
+}
+
+/// End the line, and leave an empty one after it when asked. The mark that
+/// opens a list entry stays with what follows it.
+fn end_line(out: &mut String, empty: bool) {
+    if out.is_empty() || out.ends_with("\n- ") || out == "- " {
+        return;
+    }
+    out.truncate(out.trim_end_matches([' ', '\t']).len());
+    let want = if empty { 2 } else { 1 };
+    let have = out.bytes().rev().take_while(|byte| *byte == b'\n').count();
+    for _ in have..want {
+        out.push('\n');
+    }
+}
+
+/// Where a link leads, when it leads somewhere worth saying.
+///
+/// Facebook sends each link out through a page of its own, and links the
+/// names and tags in a text to pages that say no more than the words do.
+fn target(href: &str) -> Option<String> {
+    let url = Url::parse(href).ok()?;
+    match url.host_str()? {
+        "l.facebook.com" => url
+            .query_pairs()
+            .find(|(name, _)| name == "u")
+            .map(|(_, value)| value.into_owned()),
+        "www.facebook.com" => None,
+        _ => matches!(url.scheme(), "http" | "https").then(|| href.to_string()),
+    }
+}
+
+/// Text with the marks HTML writes by name or by number put back.
+fn decoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        let end = after.char_indices().take(10).find(|(_, at)| *at == ';');
+        let named = end.and_then(|(end, _)| Some((entity(after.get(..end)?)?, end)));
+        rest = match named {
+            Some((letter, end)) => {
+                out.push(letter);
+                after.get(end + 1..).unwrap_or_default()
+            }
+            None => {
+                out.push('&');
+                after
+            }
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+fn entity(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        return char::from_u32(code.ok()?);
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "hellip" => '\u{2026}',
+        "ndash" => '\u{2013}',
+        "mdash" => '\u{2014}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201c}',
+        "rdquo" => '\u{201d}',
+        "bull" => '\u{2022}',
+        "middot" => '\u{b7}',
+        _ => return None,
+    })
+}
+
+/// The last part of an address's path.
+fn last_part(address: &str) -> Option<&str> {
+    address.trim_end_matches('/').rsplit('/').next()
+}
+
+/// An address without what follows its path.
+fn bare(address: &str) -> String {
+    address
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(address)
+        .to_string()
+}
+
+/// The number in a line such as "View all 1,234 comments".
+///
+/// The site picks the language, and with it what goes between the thousands.
+fn digits(text: &str) -> Option<Value> {
+    let run = |text: &str| {
+        text.find(|letter: char| !letter.is_ascii_digit())
+            .unwrap_or(text.len())
+    };
+    let text = text.get(text.find(|letter: char| letter.is_ascii_digit())?..)?;
+    let (first, mut rest) = text.split_at_checked(run(text))?;
+    let mut whole = first.to_string();
+    while let Some(group) = rest.strip_prefix([',', '.', ' ', '\u{a0}', '\u{202f}']) {
+        if first.len() > 3 || run(group) != 3 {
+            break;
+        }
+        let (three, after) = group.split_at_checked(3)?;
+        whole.push_str(three);
+        rest = after;
+    }
+    // "2.3M" and "12k" are not the numbers they start with.
+    let part = rest
+        .strip_prefix(['.', ','])
+        .is_some_and(|rest| run(rest) > 0);
+    if part || rest.starts_with(['K', 'k', 'M', 'm', 'B', 'b']) {
+        return Some(Value::from(text.split(' ').next()?));
+    }
+    whole.parse::<u64>().ok().map(Value::from)
+}
+
+/// A count, whether the site wrote it as a number or as text. One below zero
+/// is a site's way to hide it, or a number too large for the site itself.
+fn number(value: Option<&Value>) -> Option<Value> {
+    match value? {
+        Value::Number(count) => count.as_u64().map(Value::from),
+        Value::String(text) => match text.replace(',', "").parse::<u64>() {
+            Ok(count) => Some(Value::from(count)),
+            Err(_) => Some(Value::from(text.as_str())),
+        },
+        _ => None,
+    }
+}
+
+/// The time a number stands for, when there is one.
+fn seconds(value: Option<&Value>) -> Option<String> {
+    moment(value?.as_i64()?)
+}
+
+/// A moment in UTC, from the seconds or the milliseconds since 1970.
+fn moment(at: i64) -> Option<String> {
+    // The largest number of seconds with a year of four digits.
+    const LAST: i64 = 253_402_300_799;
+    let at = if at > LAST { at / 1_000 } else { at };
+    if !(1..=LAST).contains(&at) {
+        return None;
+    }
+    let (days, left) = (at / 86_400, at % 86_400);
+    // Days are counted from the first of March, so that a leap day ends its
+    // year, in the 400-year cycles the calendar repeats in.
+    let from = days + 719_468;
+    let (cycle, day) = (from / 146_097, from % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * day + 2) / 153;
+    let date = day - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year + cycle * 400 + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}Z",
+        left / 3_600,
+        left / 60 % 60,
+        left % 60
+    ))
+}
+
+/// A time as sites write one, such as 2012-08-29T20:01:36.428000+0000 or
+/// 2026-12-30T07:31:20-08:00, in UTC and without the parts of a second. A date
+/// alone, or a time that does not say its zone, stays as it was written.
+fn stamp(text: &str) -> String {
+    let part = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let read = || {
+        let zone = text
+            .get(19..)?
+            .trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
+        let ahead = match zone.split_at_checked(1)? {
+            ("Z", "") => 0,
+            (sign @ ("+" | "-"), hours) => {
+                // As in +05:30, +0530 or +05. No place is further off than 14.
+                let hours: i64 = format!("{:0<4}", hours.replace(':', "")).parse().ok()?;
+                if !(0..=1_400).contains(&hours) {
+                    return None;
+                }
+                let ahead = hours / 100 * 3_600 + hours % 100 * 60;
+                if sign == "-" {
+                    -ahead
+                } else {
+                    ahead
+                }
+            }
+            _ => return None,
+        };
+        // A year starts in March here, as it does in `moment`.
+        let (year, month) = match (part(0, 4)?, part(5, 7)?) {
+            (year, month @ 3..) => (year, month - 3),
+            (year, month) => (year - 1, month + 9),
+        };
+        let days =
+            365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + part(8, 10)?
+                - 719_469;
+        moment(days * 86_400 + part(11, 13)? * 3_600 + part(14, 16)? * 60 + part(17, 19)? - ahead)
+    };
+    read().unwrap_or_else(|| text.to_string())
+}
+
+/// "Apr 6, 2016" as 2016-04-06. Anything else stays as it was written.
+fn day(text: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let read = || {
+        let mut parts = text.rsplit([' ', ',']).filter(|part| !part.is_empty());
+        let year: u16 = parts.next()?.parse().ok()?;
+        let date: u8 = parts.next()?.parse().ok()?;
+        let name = parts.next()?;
+        let month = MONTHS.iter().position(|month| name.starts_with(month))? + 1;
+        Some(format!("{year:04}-{month:02}-{date:02}"))
+    };
+    read().unwrap_or_else(|| text.to_string())
+}
+
+/// A number of seconds as a clock shows it. None at all is a site's way to say
+/// that a thing has no length.
+fn clock(value: &Value) -> Option<String> {
+    let total = match value {
+        Value::String(text) => text.parse().ok()?,
+        other => other.as_u64()?,
+    };
+    if total == 0 {
+        return None;
+    }
+    let (hours, minutes, seconds) = (total / 3_600, total / 60 % 60, total % 60);
+    Some(if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+    use super::*;
+    use serde_json::json;
+
+    fn read(reader: Reader, page: &str) -> Vec<Value> {
+        reader
+            .read(page, usize::MAX)
+            .iter()
+            .map(Record::json)
+            .collect()
+    }
+
+    #[test]
+    fn a_post_on_x_has_its_author_time_and_text() {
+        let page = json!({
+            "url": "https://x.com/ann/status/1585841080431321088",
+            "author_name": "Ann",
+            "author_url": "https://x.com/ann",
+            "html": "<blockquote class=\"twitter-tweet\"><p lang=\"en\" dir=\"ltr\">one &amp; two<br><br>three <a href=\"https://t.co/a\">https://t.co/a</a></p>&mdash; Ann (@ann) <a href=\"https://x.com/ann/status/1\">October 28, 2022</a></blockquote>\n",
+        });
+        assert_eq!(
+            read(Reader::XPost, &page.to_string()),
+            [json!({
+                "author": "Ann",
+                "handle": "ann",
+                "posted": "2022-10-28T03:49:11Z",
+                "url": "https://x.com/ann/status/1585841080431321088",
+                "text": "one & two\n\nthree https://t.co/a",
+            })]
+        );
+        // A post from before the numbers held a time keeps the date it shows.
+        let old = page.to_string().replace("1585841080431321088", "20");
+        assert_eq!(read(Reader::XPost, &old)[0]["posted"], "2022-10-28");
+        assert!(read(Reader::XPost, "<html>Nothing to see here</html>").is_empty());
+    }
+
+    const REDDIT_POST: &str = r#"
+        <a href="https://www.reddit.com/r/rust/?utm=1" data-testid="subreddit-name"><b class="x"> rust </b></a>
+        <span>Posted by</span> <a class="y" href="https://www.reddit.com/user/ann/?utm=1">ann</a>
+        <faceplate-timeago ts="2012-08-29T20:01:36.428000+0000" short></faceplate-timeago>
+        <a id="embed-title" href="https://www.reddit.com/r/rust/comments/a1/a_title/?utm=1&amp;b=2"><h1>A title &amp; more</h1></a>
+        <div id="t3_a1-post-rtjson-content" dir="auto"><p>First <code>x &lt; y</code>.</p><ul><li><p>one</p></li><li><p>two</p></li></ul>
+        <pre>fn main() {
+    go();
+}</pre><div>See <a href="https://example.org/a">the docs</a> or <a href="https://example.org/b">https://example.org/b</a></div></div>
+        <a data-testid="upvote" href="z"><svg><path d="M1"/></svg><faceplate-number number="1234" pretty></faceplate-number> upvotes</a>
+        <a data-testid="cta" href="z"><span>View 22,709 comments</span></a>
+        <b data-notes="{&quot;post&quot;:{&quot;url&quot;:&quot;https://www.reddit.com/r/rust/comments/a1/a_title/&quot;,&quot;type&quot;:&quot;multi_media&quot;},&quot;n&quot;:1}"></b>"#;
+
+    #[test]
+    fn a_reddit_post_keeps_its_facts_and_its_shape() {
+        assert_eq!(
+            read(Reader::RedditPost, REDDIT_POST),
+            [json!({
+                "title": "A title & more",
+                "subreddit": "rust",
+                "author": "ann",
+                "posted": "2012-08-29T20:01:36Z",
+                "upvotes": 1234,
+                "comments": 22709,
+                "url": "https://www.reddit.com/r/rust/comments/a1/a_title/",
+                "text": "First x < y.\n\n- one\n- two\n\nfn main() {\n    go();\n}\n\nSee the docs (https://example.org/a) or https://example.org/b",
+            })]
+        );
+        assert!(read(Reader::RedditPost, "<p>Not supported post</p>").is_empty());
+        let (above, below) = REDDIT_POST.split_once("id=\"embed-title\"").unwrap();
+        let unsigned = format!(
+            "{}id=\"embed-title\"{}",
+            above.replace("https://www.reddit.com/user/", "https://www.reddit.com/u/"),
+            below.replace("https://example.org/a", "https://www.reddit.com/user/bob/")
+        );
+        let unsigned = &read(Reader::RedditPost, &unsigned)[0];
+        assert!(unsigned.get("author").is_none(), "{unsigned}");
+
+        // A link has no words of its own, so what it is and where it leads are
+        // what there is to say.
+        let link = REDDIT_POST
+            .replace("a1-post-rtjson-content", "gone")
+            .replace(
+                "url&quot;:&quot;https://www.reddit.com/r/rust/comments/a1/a_title/",
+                "url&quot;:&quot;https://example.org/a?b=1&amp;c=2",
+            )
+            .replace("multi_media", "link");
+        let link = &read(Reader::RedditPost, &link)[0];
+        assert_eq!(link["kind"], "link");
+        assert_eq!(link["link"], "https://example.org/a?b=1&c=2");
+        assert!(link.get("text").is_none());
+        assert_eq!(
+            link["url"],
+            "https://www.reddit.com/r/rust/comments/a1/a_title/"
+        );
+    }
+
+    #[test]
+    fn a_reddit_comment_keeps_its_votes_below_zero() {
+        let page = r#"
+        <p data-notes="{&quot;embed&quot;:{&quot;type&quot;:&quot;comment&quot;,&quot;n&quot;:1},&quot;comment&quot;:{&quot;id&quot;:&quot;t1_c1&quot;,&quot;score&quot;:-12,&quot;created_timestamp&quot;:1510513883914},&quot;n&quot;:1}"></p>
+        <a href="https://www.reddit.com/user/ann/?utm=1" data-testid="user-icon"><img src="a.png"></a>
+        <a href="https://www.reddit.com/user/ann/?utm=1" data-testid="user-name"> ann </a> commented on
+        <a data-testid="post-link" href="https://www.reddit.com/r/rust/comments/a1/a_title/?utm=1&amp;b=2">post</a>
+        <embed-event-handler link="https://www.reddit.com/r/rust/comments/a1/a_title/c1/" id="t1_c1"></embed-event-handler>
+        <div id="t1_c1-post-rtjson-content" dir="auto"><p>First.</p><p>Second &amp; last.</p></div>
+        <a data-testid="upvote" href="z"><faceplate-number number="-12"></faceplate-number> upvotes</a>
+        <a data-testid="replies" href="z"><faceplate-number number="2275"></faceplate-number> replies</a>
+        <a data-testid="cta" href="z"><span>View 2275 comments</span></a>"#;
+        assert_eq!(
+            read(Reader::RedditComment, page),
+            [json!({
+                "author": "ann",
+                "posted": "2017-11-12T19:11:23Z",
+                "upvotes": -12,
+                "replies": 2275,
+                "url": "https://www.reddit.com/r/rust/comments/a1/a_title/c1/",
+                "post": "https://www.reddit.com/r/rust/comments/a1/a_title/",
+                "text": "First.\n\nSecond & last.",
+            })]
+        );
+        for other in ["<p>Not supported comment</p>", REDDIT_POST] {
+            assert!(read(Reader::RedditComment, other).is_empty());
+        }
+    }
+
+    fn card(id: &str, promoted: bool) -> String {
+        let about = json!({ "url": format!("https://www.reddit.com/r/rust/comments/{id}/t/"), "created_timestamp": 1_798_675_902_137i64, "type": "gallery", "promoted": promoted });
+        let about = about.to_string().replace('"', "&quot;");
+        format!(
+            r#"<div data-postdata="{about}"><a data-testid="user-name"><!-- a note > here --> ann </a>
+            <a data-testid="post-title">Title {id}</a><div id="{id}-post-rtjson-content"><p>{}</p></div>
+            <a data-testid="upvote"><i number="7"></i></a></div>"#,
+            "word ".repeat(200)
+        )
+    }
+
+    #[test]
+    fn a_subreddit_lists_its_posts_without_the_ads() {
+        let page = format!(
+            "{}{}{}",
+            card("a", false),
+            card("ad", true),
+            card("b", false)
+        );
+        let posts = Reader::RedditPosts.read(&page, usize::MAX);
+        let titles: Vec<Value> = posts
+            .iter()
+            .map(|one| one.json()["title"].clone())
+            .collect();
+        assert_eq!(titles, ["Title a", "Title b"]);
+        assert_eq!(posts[0].json()["posted"], "2026-12-31T00:11:42Z");
+        assert_eq!(posts[0].json()["upvotes"], 7);
+        assert_eq!(posts[0].json()["kind"], "gallery");
+        assert_eq!(Reader::RedditPosts.read(&page, 1).len(), 1);
+    }
+
+    #[test]
+    fn a_fact_holds_no_code_that_drives_a_terminal() {
+        let text = " a\u{1b}]0;b\u{7}\r\n\tc\u{9b}2J\u{a0}d\u{7f} ";
+        let one = Record::default().with("text", Some(text));
+        assert_eq!(one.json()["text"], "a]0;b\n\tc2J d");
+    }
+
+    #[test]
+    fn an_entry_is_shortened_only_when_its_link_has_the_rest() {
+        let link = format!("https://example.org/{}", "a".repeat(BRIEF));
+        let whole = Record::default()
+            .with("title", Some("t".repeat(BRIEF + 1)))
+            .with("link", Some(link.as_str()))
+            .linked();
+        let mut list = [whole.clone()];
+        shorten(&mut list);
+        assert_eq!(list[0], whole);
+
+        let one = Record::default()
+            .with("title", Some("T"))
+            .with("views", Some(1_000_000))
+            .with("text", Some("\u{7f8e} ".repeat(BRIEF)));
+        let mut list = vec![one.clone(), one.clone().linked()];
+        shorten(&mut list);
+        assert_eq!(list[0], one);
+        let text = list[1].json()["text"].as_str().unwrap().to_string();
+        assert_eq!(text.chars().count(), BRIEF - 1 + 3);
+        assert!(text.ends_with("\u{7f8e}..."));
+        assert!(written(&list).starts_with("title: T\nviews: 1000000\ntext: \u{7f8e}"));
+    }
+
+    #[test]
+    fn a_ceiling_drops_whole_records_and_cuts_only_the_first() {
+        let one = Record::default()
+            .with("title", Some("T"))
+            .with("text", Some("Some words. ".repeat(20)));
+        let cost = max_tokens(&one.lines());
+        let list = vec![one.clone(); 5];
+        let mut kept = list.clone();
+        assert_eq!(fit(&mut kept, cost * 5), 0);
+        assert_eq!(kept, list);
+        assert_eq!(fit(&mut kept, cost * 3 + 1), 2);
+        assert_eq!(kept, list[..3]);
+        // Not one fits, so the first is cut and still says what it is.
+        assert_eq!(fit(&mut kept, cost / 2), 2);
+        assert_eq!(kept.len(), 1);
+        assert!(max_tokens(&written(&kept)) <= cost / 2);
+        let text = kept[0].json()["text"].as_str().unwrap().to_string();
+        assert!(
+            text.starts_with("Some words.") && text.contains("[truncated "),
+            "{text}"
+        );
+        assert_eq!(kept[0].json()["title"], "T");
+        // No room for any of the text leaves the rest.
+        assert_eq!(fit(&mut kept, 1), 0);
+        assert_eq!(kept[0].json(), json!({ "title": "T" }));
+        assert_eq!(fit(&mut Vec::new(), 10), 0);
+    }
+
+    #[test]
+    fn a_number_from_a_site_reads_as_a_time_or_a_length() {
+        assert_eq!(
+            fact("posted", &json!(1_798_671_600)),
+            Some(json!("2026-12-30T23:00:00Z"))
+        );
+        assert_eq!(fact("length", &json!(249)), Some(json!("4:09")));
+        assert_eq!(fact("views", &json!(249)), Some(json!(249)));
+        assert_eq!(fact("posted", &json!("soon")), None);
+    }
+
+    #[test]
+    fn tiktok_reads_a_profile_and_a_hashtag() {
+        let state = |shown: Value| {
+            let state = json!({ "source": { "data": { "/embed/x": shown, "strategy": {} } } });
+            format!("<script id=\"__FRONTITY_CONNECT_STATE__\" type=\"application/json\">{state}</script>")
+        };
+        let video = json!({ "id": "6718335390845095173", "desc": "hi", "playCount": 9, "authorUniqueId": "ann" });
+        let profile = state(json!({
+            "userInfo": { "uniqueId": "ann", "nickname": "Ann", "verified": false, "followerCount": 5, "heartCount": -1_587_268_115, "signature": "bio" },
+            "videoList": [video.clone()],
+        }));
+        assert_eq!(
+            read(Reader::Tiktok, &profile),
+            [
+                json!({ "name": "Ann", "handle": "ann", "followers": 5, "url": "https://www.tiktok.com/@ann", "text": "bio" }),
+                json!({ "posted": "2019-07-27T13:32:33Z", "plays": 9, "url": "https://www.tiktok.com/@ann/video/6718335390845095173", "text": "hi" }),
+            ]
+        );
+        let tag = state(json!({
+            "playlistEndpoint": "cats", "embedInfo": { "videoCount": "12", "viewCount": "3400" },
+            "videoList": [video],
+        }));
+        let found = read(Reader::Tiktok, &tag);
+        assert_eq!(
+            found[0],
+            json!({ "hashtag": "cats", "videos": 12, "views": 3400 })
+        );
+        assert_eq!(found[1]["author"], "ann");
+    }
+
+    #[test]
+    fn instagram_reads_a_profile_and_a_post() {
+        let context = json!({ "context": {
+            "username": "ann", "full_name": "Ann", "is_verified": true, "followers_count": 12, "posts_count": 3,
+            "graphql_media": [{ "shortcode_media": {
+                "shortcode": "Ab1", "is_video": true, "taken_at_timestamp": 1_798_659_000,
+                "edge_liked_by": { "count": -1 }, "edge_media_to_comment": { "count": 4 },
+                "edge_media_to_caption": { "edges": [{ "node": { "text": "a caption" } }] },
+            }}],
+        }});
+        let page = format!(
+            "s.handle({{\"contextJSON\":null}}); x={{\"contextJSON\":{}}}",
+            Value::String(context.to_string())
+        );
+        assert_eq!(
+            read(Reader::InstagramProfile, &page),
+            [
+                json!({ "name": "Ann", "handle": "ann", "verified": true, "followers": 12, "posts": 3, "url": "https://www.instagram.com/ann/" }),
+                json!({ "posted": "2026-12-30T19:30:00Z", "kind": "video", "comments": 4, "url": "https://www.instagram.com/p/Ab1/", "text": "a caption" }),
+            ]
+        );
+        let post = r#"<div class="SocialProof"><a href="https://www.instagram.com/p/Ab1/?utm=1">134,370 likes</a></div>
+            <div class="Caption"><a class="CaptionUsername" href="u">ann</a><br /><br />Line one<br />line two <a href="/explore/tags/a/">#a</a><div class="CaptionComments"><a class="CaptionCommentsExpand">View all 845 comments</a></div></div>"#;
+        assert_eq!(
+            read(Reader::InstagramPost, post),
+            [
+                json!({ "author": "ann", "likes": 134370, "comments": 845, "url": "https://www.instagram.com/p/Ab1/", "text": "Line one\nline two #a" })
+            ]
+        );
+        // No caption, and names in place of a number.
+        let bare = r#"<a class="Username" href="u"><span class="UsernameText">ann</span></a>
+            <div class="SocialProof"><a href="https://www.instagram.com/p/Ab2/?utm=1">Liked by bob2 and others</a></div>"#;
+        assert_eq!(
+            read(Reader::InstagramPost, bare),
+            [json!({ "author": "ann", "url": "https://www.instagram.com/p/Ab2/" })]
+        );
+        let gone = r#"<span class="UsernameText">Instagram</span> The link may be broken"#;
+        assert!(read(Reader::InstagramPost, gone).is_empty());
+    }
+
+    #[test]
+    fn linkedin_reads_every_kind_of_page_it_describes() {
+        let page =
+            |stated: Value| format!("<script type=\"application/ld+json\">{stated}</script>");
+        let count = |kind: &str, count: u32| json!({ "interactionType": format!("http://schema.org/{kind}"), "userInteractionCount": count });
+
+        let job = page(json!({
+            "@type": "JobPosting", "title": "Engineer", "hiringOrganization": { "name": "A &amp; B" },
+            "jobLocation": [
+                { "address": { "addressLocality": "Reston", "addressRegion": "VA", "addressCountry": "US" } },
+                { "address": {} },
+                { "address": { "addressLocality": "Berlin", "addressCountry": "DE" } },
+            ],
+            "employmentType": "FULL_TIME", "datePosted": "2026-12-16T21:30:15.000Z",
+            "description": "&lt;strong&gt;About&lt;/strong&gt;&lt;br&gt;&lt;ul&gt;&lt;li&gt;One&lt;/li&gt;&lt;li&gt;Two&lt;/li&gt;&lt;/ul&gt;",
+        }));
+        assert_eq!(
+            read(Reader::LinkedinJob, &job),
+            [
+                json!({ "title": "Engineer", "company": "A & B", "place": "Reston, VA, US; Berlin, DE", "kind": "full time", "posted": "2026-12-16T21:30:15Z", "text": "About\n\n- One\n- Two" })
+            ]
+        );
+
+        let list = page(json!({ "@type": "ItemList", "itemListElement": [
+            { "url": "https://www.linkedin.com/jobs/view/a-at-b-11", "name": "A", "disambiguatingDescription": "B", "description": "Midvale, UT" },
+            { "url": "https://www.linkedin.com/jobs/view/c-at-d-12", "name": "C", "disambiguatingDescription": "D", "description": "Remote" },
+        ]}));
+        let cards = "<li data-urn=\"jobPosting:11\"><b>A</b></li><li data-urn=\"jobPosting:12\"><time datetime=\"2026-12-20\"></time></li>";
+        let found = read(Reader::LinkedinJobs, &format!("{list}{cards}"));
+        assert_eq!(
+            found[1],
+            json!({ "title": "C", "company": "D", "place": "Remote", "posted": "2026-12-20", "url": "https://www.linkedin.com/jobs/view/c-at-d-12" })
+        );
+        // The date of the next card is not taken for a card without one.
+        assert!(found[0].get("posted").is_none());
+
+        // The newest comes first, wherever the page states it.
+        let person = page(json!({ "@graph": [
+            { "@type": "Article", "datePublished": "2019-03-01T00:00:00.000+00:00", "headline": "Old", "url": "https://www.linkedin.com/pulse/old" },
+            { "@type": "PublicationIssue", "name": "a paper" },
+            { "@type": "DiscussionForumPosting", "datePublished": "2026-12-06T15:46:39.934Z", "author": { "name": "Ann" }, "text": "words", "url": "https://www.linkedin.com/posts/a", "interactionStatistic": count("LikeAction", 7) },
+            { "@type": "WebPage" },
+            { "@type": "Person", "name": "Ann", "jobTitle": ["CEO", "******* ***"], "worksFor": [{ "name": "B " }, { "name": "*** *" }, { "name": "C" }], "interactionStatistic": count("FollowAction", 9), "sameAs": "https://www.linkedin.com/in/ann" },
+        ]}));
+        assert_eq!(
+            read(Reader::LinkedinProfile, &person),
+            [
+                json!({ "name": "Ann", "titles": "CEO", "works_at": "B, C", "followers": 9 }),
+                json!({ "posted": "2026-12-06T15:46:39Z", "likes": 7, "url": "https://www.linkedin.com/posts/a", "text": "words" }),
+                json!({ "title": "Old", "posted": "2019-03-01T00:00:00Z", "url": "https://www.linkedin.com/pulse/old" }),
+            ]
+        );
+        let one = Reader::LinkedinProfile.read(&person, 1);
+        assert_eq!(one[1].json()["text"], "words");
+
+        let post = page(json!({
+            "@type": "VideoObject", "@id": "https://www.linkedin.com/posts/b", "datePublished": "2026-12-18T00:26:45.000+00:00",
+            "headline": "All of it", "description": "All of it, and more", "creator": { "name": "B" }, "commentCount": 30,
+            "interactionStatistic": [count("LikeAction", 841), count("CommentAction", 30)],
+            "comment": [{ "@type": "Comment", "datePublished": "2026-12-25T11:53:52.602Z", "text": "nice", "author": { "name": "Cy" }, "interactionStatistic": count("LikeAction", 0) }],
+        }));
+        assert_eq!(
+            read(Reader::LinkedinPost, &post),
+            [
+                json!({ "author": "B", "posted": "2026-12-18T00:26:45Z", "kind": "video", "likes": 841, "comments": 30, "url": "https://www.linkedin.com/posts/b", "text": "All of it, and more" }),
+                json!({ "author": "Cy", "posted": "2026-12-25T11:53:52Z", "likes": 0, "text": "nice" }),
+            ]
+        );
+        // The name of a video is not what its post says.
+        let named = post.replace("\"headline\"", "\"text\":\"A name\",\"headline\"");
+        assert_eq!(
+            read(Reader::LinkedinPost, &named)[0]["text"],
+            "All of it, and more"
+        );
+
+        // A company's followers are not in what it states about itself.
+        let company = page(json!({ "@graph": [
+            { "@type": "Organization", "name": "C", "description": "One <br>two", "url": "https://www.linkedin.com/company/c" },
+        ]}));
+        let company =
+            format!("<meta name=\"description\" content=\"C | 7,034,226 followers on LinkedIn. One\">{company}");
+        assert_eq!(
+            read(Reader::LinkedinCompany, &company),
+            [
+                json!({ "name": "C", "followers": 7_034_226, "url": "https://www.linkedin.com/company/c", "text": "One \ntwo" })
+            ]
+        );
+
+        // LinkedIn answers a link that is gone with another page, and that one
+        // is no answer to what was asked.
+        let shown = [
+            (Reader::LinkedinJob, job),
+            (Reader::LinkedinJobs, list),
+            (Reader::LinkedinProfile, person),
+            (Reader::LinkedinPost, post),
+            (Reader::LinkedinCompany, company),
+        ];
+        for (reader, _) in &shown {
+            for (other, page) in &shown {
+                let none = read(*reader, page).is_empty();
+                assert_eq!(none, reader != other, "{reader:?} {other:?}");
+            }
+            assert!(read(*reader, "<title>Sign Up | LinkedIn</title>").is_empty());
+        }
+    }
+
+    #[test]
+    fn facebook_reads_a_page_and_a_post() {
+        let page = r#"{"props":{"pageName":"A page","isVerified":true,"followerCountFormatted":"51M","pageURL":"https://www.facebook.com/a?ref=embed_page","timelinePosts":[
+            {"message":"hello","createdTime":1798671600,"attachmentType":"none","commentCount":2,"linkTitle":"A story","attachedStory":{"actorName":"B","message":"theirs"}}]}}"#;
+        assert_eq!(
+            read(Reader::FacebookPage, page),
+            [
+                json!({ "name": "A page", "verified": true, "followers": "51M", "url": "https://www.facebook.com/a" }),
+                json!({ "posted": "2026-12-30T23:00:00Z", "comments": 2, "link_title": "A story", "text": "hello", "shared_from": "B", "shared_text": "theirs" }),
+            ]
+        );
+        let post = r#"<div aria-label="Ann &amp; Co" role="img"></div><abbr data-utime="1451861194">long ago</abbr>
+            <div data-testid="post_message" class="x"><div><p>To understan<span class="text_exposed_hide">...</span><span class="text_exposed_show">d it, see <a href="https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.org%2F&amp;h=k">this</a> by <a href="https://www.facebook.com/b?ref=x">B</a>.</span></p></div><span class="text_exposed_hide"> <span class="more"><a href="/p">See more</a></span></span></div>"#;
+        assert_eq!(
+            read(Reader::FacebookPost, post),
+            [
+                json!({ "author": "Ann & Co", "posted": "2016-01-03T22:46:34Z", "text": "To understand it, see this (https://example.org/) by B." })
+            ]
+        );
+        // A picture can be posted without a word.
+        let picture = post.replace("post_message", "gone");
+        assert_eq!(
+            read(Reader::FacebookPost, &picture),
+            [json!({ "author": "Ann & Co", "posted": "2016-01-03T22:46:34Z" })]
+        );
+        let gone = "<div>This post is no longer available.</div>";
+        assert!(read(Reader::FacebookPost, gone).is_empty());
+    }
+
+    fn story(id: u32, title: &str, link: &str, about: &str) -> String {
+        format!(
+            r#"<tr class="athing submission" id="{id}"><td><span class="rank">1.</span></td><td><a id='up_{id}' href='vote?id={id}'></a></td>
+            <td class="title"><span class="titleline"><a href="{link}">{title}</a><span class="sitebit"> (<a href="from?site=e">e</a>)</span></span></td></tr>
+            <tr><td class="subtext">{about}<span class="age" title="2026-12-30T22:47:32 1798670852"><a href="item?id={id}">2 hours ago</a></span>"#
+        )
+    }
+
+    #[test]
+    fn hacker_news_lists_its_stories_in_their_order() {
+        let scored = r#"<span class="score" id="score_1">1,264 points</span> by <a href="user?id=ann"><font color="green">ann</font></a> "#;
+        let page = format!(
+            "<table>{} | <a href=\"item?id=1\">107&nbsp;comments</a></td></tr>{} | <a href=\"hide?id=2\">hide</a></td></tr></table><a href='?p=2' class='morelink' rel='next'>More</a>",
+            story(1, "One &amp; two", "https://example.org/a?b=1&amp;c=2", scored),
+            story(2, "Ask HN: Why?", "item?id=2", ""),
+        );
+        assert_eq!(
+            read(Reader::Hackernews, &page),
+            [
+                json!({ "title": "One & two", "author": "ann", "posted": "2026-12-30T22:47:32Z", "points": 1264, "comments": 107, "link": "https://example.org/a?b=1&c=2", "url": "https://news.ycombinator.com/item?id=1" }),
+                json!({ "title": "Ask HN: Why?", "posted": "2026-12-30T22:47:32Z", "url": "https://news.ycombinator.com/item?id=2" }),
+            ]
+        );
+        assert_eq!(Reader::Hackernews.read(&page, 1).len(), 1);
+        assert!(read(Reader::Hackernews, "No such item.").is_empty());
+    }
+
+    #[test]
+    fn a_discussion_says_who_answers_whom() {
+        let said = |indent: usize, by: &str, text: &str| {
+            format!(
+                r#"<tr class="athing comtr" id="9"><td class="ind" indent="{indent}"></td><td><a href="user?id={by}">{by}</a> <span class="age" title="2026-12-30T23:00:00"></span><span class="onstory"></span><div class="comment">{text}</div></td></tr>"#
+            )
+        };
+        let words = |text: &str| {
+            format!("<div class=\"commtext c00\">{text}</div><div class=\"reply\"></div>")
+        };
+        let tree = [
+            said(0, "bob", &words("First<p>Then <a href=\"https:&#x2F;&#x2F;example.org&#x2F;long&#x2F;way\" rel=\"nofollow\">https:&#x2F;&#x2F;example.org&#x2F;lo...</a>")),
+            said(1, "cy", &words("to bob")),
+            said(2, "dee", "[flagged]"),
+            said(3, "eve", &words("to dee")),
+            said(1, "fay", &words("to bob too")),
+            said(0, "gus", &words("to the story")),
+            said(1, "", "[deleted]").replace("user?id=", "x"),
+            said(2, "hal", &words("to one that is gone")),
+        ]
+        .concat();
+        let head = format!(
+            "<table class=\"fatitem\">{} | <a href=\"item?id=1\">6&nbsp;comments</a></td></tr><tr><td><div class=\"toptext\">What I <i>ask</i><p>And why</div></td></tr></table>",
+            story(1, "Ask HN: Why?", "item?id=1", "")
+        );
+        let page = format!("{head}<table border=\"0\" class=\"comment-tree\">{tree}</table><a href='item?id=1&amp;p=2' class='morelink' rel='next'>More</a>");
+        let found = read(Reader::Hackernews, &page);
+        assert_eq!(
+            found[0],
+            json!({ "title": "Ask HN: Why?", "posted": "2026-12-30T22:47:32Z", "comments": 6, "url": "https://news.ycombinator.com/item?id=1", "next_page": "https://news.ycombinator.com/item?id=1&p=2", "text": "What I ask\n\nAnd why" })
+        );
+        assert_eq!(
+            found[1],
+            json!({ "author": "bob", "posted": "2026-12-30T23:00:00Z", "text": "First\n\nThen https://example.org/long/way" })
+        );
+        let answers: Vec<(Option<&str>, Option<&str>)> = found[1..]
+            .iter()
+            .map(|one| {
+                (
+                    one["author"].as_str(),
+                    one.get("reply_to").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                (Some("bob"), None),
+                (Some("cy"), Some("bob")),
+                (Some("eve"), Some("dee")),
+                (Some("fay"), Some("bob")),
+                (Some("gus"), None),
+                (Some("hal"), Some("[deleted]")),
+            ]
+        );
+        // Its second page can begin under a comment on the first.
+        let later = format!(
+            "{head}<table class=\"comment-tree\">{}{}{}</table>",
+            said(2, "ivy", &words("goes on")),
+            said(3, "jo", &words("to ivy")),
+            said(0, "kit", &words("to the story"))
+        );
+        let later = read(Reader::Hackernews, &later);
+        assert_eq!(later[1]["reply_to"], "a comment that is not on this page");
+        assert_eq!(later[2]["reply_to"], "ivy");
+        assert!(later[3].get("reply_to").is_none());
+        // The first is what was asked for, so a limit counts what is under it.
+        assert_eq!(Reader::Hackernews.read(&page, 2).len(), 3);
+
+        // A link to a comment starts at the comment, and says which story.
+        let one = "<table class=\"fatitem\"><tr class=\"athing\" id=\"9\"><td><a href=\"user?id=bob\">bob</a> <span class=\"age\" title=\"2026-12-30T23:00:00\"></span><span class=\"onstory\"> | on: <a href=\"item?id=1\" title=\"T\">T</a></span><div class=\"commtext c00\">First</div></td></tr></table>";
+        let page = format!(
+            "{one}<table class=\"comment-tree\">{}</table>",
+            said(0, "cy", &words("yes"))
+        );
+        assert_eq!(
+            read(Reader::Hackernews, &page),
+            [
+                json!({ "author": "bob", "posted": "2026-12-30T23:00:00Z", "story": "https://news.ycombinator.com/item?id=1", "text": "First" }),
+                json!({ "author": "cy", "posted": "2026-12-30T23:00:00Z", "text": "yes" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn xiaohongshu_reads_a_note_and_a_profile() {
+        let page = r#"<script>window.__INITIAL_STATE__={"a":undefined,"note":{"noteDetailMap":{"n1":{"note":{"xsecToken":undefined,"noteId":"n1","title":"T","desc":"say \"undefined\" #tea[话题]#","time":1785154280000,"user":{"nickname":"ann"},"interactInfo":{"likedCount":"1,501","collectedCount":"1万+","commentCount":""}}}},"ids":new Set([])}}</script>"#;
+        assert_eq!(
+            read(Reader::XiaohongshuNote, page),
+            [
+                json!({ "title": "T", "author": "ann", "posted": "2026-07-27T12:11:20Z", "likes": 1501, "saves": "1万+", "text": "say \"undefined\" #tea" })
+            ]
+        );
+        let page = r#"{"userPageData":{"basicInfo":{"nickname":"ann","desc":"bio"},"interactions":[{"type":"fans","count":"10+"}]},"notes":[[{"id":"","noteCard":{"displayTitle":"One","time":1777861944000,"cover":undefined,"interactInfo":{"likedCount":"12"}}}],[]]}"#;
+        assert_eq!(
+            read(Reader::XiaohongshuProfile, page),
+            [
+                json!({ "name": "ann", "followers": "10+", "text": "bio" }),
+                json!({ "title": "One", "posted": "2026-05-04T02:32:24Z", "likes": 12 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_video_is_read_with_or_without_its_player() {
+        let player = json!({ "videoDetails": { "videoId": "v1", "title": "T", "author": "Ann", "lengthSeconds": "3725", "viewCount": "1200", "shortDescription": "all of it" } });
+        let page = format!("var ytInitialPlayerResponse = {player};var x;");
+        assert_eq!(
+            read(Reader::YoutubeVideo, &page),
+            [
+                json!({ "title": "T", "channel": "Ann", "length": "1:02:05", "views": 1200, "url": "https://www.youtube.com/watch?v=v1", "text": "all of it" })
+            ]
+        );
+        let mut now = player.clone();
+        now["videoDetails"]["lengthSeconds"] = json!("0");
+        now["microformat"] = json!({ "playerMicroformatRenderer": { "publishDate": "2026-12-30T16:00:00-08:00", "liveBroadcastDetails": { "isLiveNow": true } } });
+        let now = &read(
+            Reader::YoutubeVideo,
+            &format!("ytInitialPlayerResponse = {now};"),
+        )[0];
+        assert_eq!(now["live"], true);
+        assert_eq!(now["posted"], "2026-12-31T00:00:00Z");
+        assert!(now.get("length").is_none());
+        let around = json!({
+            "currentVideoEndpoint": { "watchEndpoint": { "videoId": "v1" } },
+            "contents": [
+                { "videoPrimaryInfoRenderer": { "title": { "runs": [{ "text": "T" }, { "text": "wo" }] }, "dateText": { "simpleText": "Apr 6, 2016" }, "viewCount": { "videoViewCountRenderer": { "originalViewCount": "62" } } } },
+                { "videoSecondaryInfoRenderer": { "owner": { "videoOwnerRenderer": { "title": { "runs": [{ "text": "Ann" }] } } }, "attributedDescription": { "content": "all of it" } } },
+            ],
+        });
+        let page = format!(
+            "var ytInitialPlayerResponse = {{\"playabilityStatus\":{{}}}};var ytInitialData = {around};"
+        );
+        assert_eq!(
+            read(Reader::YoutubeVideo, &page),
+            [
+                json!({ "title": "Two", "channel": "Ann", "posted": "2016-04-06", "views": 62, "url": "https://www.youtube.com/watch?v=v1", "text": "all of it" })
+            ]
+        );
+        assert!(read(Reader::YoutubeVideo, "Before you continue to YouTube").is_empty());
+    }
+
+    /// The page the script ran in, as it comes back.
+    fn spoken(said: &Value) -> String {
+        let said = said.to_string().replace('&', "&amp;").replace('<', "&lt;");
+        format!("<html><body><h1>Up to date</h1><pre id=\"transcript\">{said}</pre></body></html>")
+    }
+
+    #[test]
+    fn a_transcript_gives_the_time_now_and_then() {
+        let page = spoken(&json!({ "id": "v1", "status": 200, "lines": [
+            ["0:12", "So this"], ["0:19", "is <b> & c."], ["0:41", "Half a"], ["0:45", "minute.\nMore"],
+            ["1:12", "no stop"], ["1:40", "yet"], ["1:41", "it goes on"], ["1:02:05", "The end"], ["1:02:06", null],
+        ] }));
+        assert_eq!(
+            read(Reader::YoutubeTranscript, &page),
+            [json!({
+                "url": "https://www.youtube.com/watch?v=v1",
+                "text": "0:12 So this is <b> & c. Half a minute. More\n1:12 no stop yet it goes on\n1:02:05 The end",
+            })]
+        );
+    }
+
+    #[test]
+    fn a_video_without_a_transcript_is_told_from_one_to_ask_for_again() {
+        let reader = Reader::YoutubeTranscript;
+        for (page, answered) in [
+            (spoken(&json!({ "status": 200, "lines": [] })), true),
+            (spoken(&json!({ "status": 429, "lines": [] })), false),
+            (spoken(&json!({ "lines": [], "error": "TypeError" })), false),
+            ("<html><body>Up to date</body></html>".to_string(), false),
+        ] {
+            assert!(read(reader, &page).is_empty(), "{page}");
+            assert_eq!(reader.answered(&page), Some(answered), "{page}");
+        }
+        assert_eq!(Reader::YoutubeVideo.answered(""), None);
+    }
+
+    #[test]
+    fn a_list_of_videos_is_read_from_every_kind_of_card() {
+        let part = |text: &str| json!({ "text": { "content": text } });
+        // The name of a channel leads to the channel.
+        let tap = json!({ "innertubeCommand": { "browseEndpoint": { "browseId": "UC1" } } });
+        let bob = json!({ "text": { "content": "Bob", "commandRuns": [{ "onTap": tap }] } });
+        let strip = |text: &str, icon: &str| json!({ "thumbnailOverlayBottomPanelRenderer": { "text": { "simpleText": text }, "icon": { "iconType": icon } } });
+        let list = json!({ "contents": [
+            { "videoRenderer": { "videoId": "a", "title": { "runs": [{ "text": "A" }] }, "ownerText": { "runs": [{ "text": "Ann" }] }, "viewCountText": { "simpleText": "534,407 views" }, "lengthText": { "simpleText": "7:03" }, "publishedTimeText": { "simpleText": "1y ago" } } },
+            { "lockupViewModel": { "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": "b", "contentImage": { "thumbnailBadgeViewModel": { "text": "1:32" } },
+                "metadata": { "lockupMetadataViewModel": { "title": { "content": "B" }, "metadata": { "contentMetadataViewModel": { "metadataRows": [{ "metadataParts": [part("85K"), part("8h ago")] }] } } } } } },
+            { "lockupViewModel": { "contentType": "LOCKUP_CONTENT_TYPE_COURSE", "contentId": "PL1",
+                "metadata": { "lockupMetadataViewModel": { "title": { "content": "C" }, "metadata": { "contentMetadataViewModel": { "metadataRows": [{ "metadataParts": [bob, part("Course")] }] } } } } } },
+            { "videoRenderer": { "title": { "runs": [{ "text": "no number" }] } } },
+            // What a channel's courses, releases and shows are listed with.
+            { "playlistRenderer": { "playlistId": "PL3", "title": { "simpleText": "G" }, "videoCount": "10", "videos": [{ "childVideoRenderer": { "title": { "simpleText": "no" } } }] } },
+            { "playlistRenderer": { "playlistId": "PL4", "title": { "simpleText": "H" }, "videoCount": "1", "shortBylineText": { "runs": [{ "text": "Cat" }, { "text": ", " }, { "text": "Dan" }, { "text": " \u{b7} " }, { "text": "Album" }] }, "thumbnailOverlays": [strip("1 song", "MUSIC")] } },
+            { "playlistRenderer": { "playlistId": "PL7", "title": { "simpleText": "K" }, "videoCount": "1" } },
+            { "playlistRenderer": { "playlistId": "PL6", "title": { "simpleText": "J" }, "videoCount": "4", "thumbnailOverlays": [strip("4 lessons", "COURSE")] } },
+            { "gridShowRenderer": { "title": { "simpleText": "I" }, "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL5" } }, "shortBylineText": { "runs": [{ "text": "Ann" }] }, "thumbnailOverlays": [strip("5 episodes", "")] } },
+            // The kinds a narrow screen gets.
+            { "compactVideoRenderer": { "videoId": "d", "title": { "runs": [{ "text": "D" }] }, "viewCountText": { "runs": [{ "text": "15" }, { "text": " waiting" }] }, "upcomingEventData": { "startTime": "1799236800" }, "thumbnailOverlays": [{ "thumbnailOverlayTimeStatusRenderer": { "style": "UPCOMING" } }] } },
+            { "compactVideoRenderer": { "videoId": "f", "title": { "runs": [{ "text": "F" }] }, "viewCountText": { "runs": [{ "text": "179" }, { "text": " watching" }] }, "thumbnailOverlays": [{ "thumbnailOverlayTimeStatusRenderer": { "style": "LIVE" } }] } },
+            { "compactPlaylistRenderer": { "playlistId": "PL2", "title": { "runs": [{ "text": "E" }] }, "shortBylineText": { "runs": [{ "text": "Ann" }, { "text": " · " }, { "text": "Playlist" }] }, "videoCountText": { "runs": [{ "text": "13" }, { "text": " videos" }] } } },
+        ]});
+        let want = [
+            json!({ "title": "A", "channel": "Ann", "length": "7:03", "views": 534_407, "age": "1y ago", "url": "https://www.youtube.com/watch?v=a" }),
+            json!({ "title": "B", "length": "1:32", "views": "85K", "age": "8h ago", "url": "https://www.youtube.com/watch?v=b" }),
+            json!({ "title": "C", "channel": "Bob", "kind": "course", "url": "https://www.youtube.com/playlist?list=PL1" }),
+            json!({ "title": "G", "kind": "playlist", "length": "10 videos", "url": "https://www.youtube.com/playlist?list=PL3" }),
+            json!({ "title": "H", "channel": "Cat, Dan", "kind": "album", "length": "1 song", "url": "https://www.youtube.com/playlist?list=PL4" }),
+            json!({ "title": "K", "kind": "playlist", "length": "1 video", "url": "https://www.youtube.com/playlist?list=PL7" }),
+            json!({ "title": "J", "kind": "course", "length": "4 lessons", "url": "https://www.youtube.com/playlist?list=PL6" }),
+            json!({ "title": "I", "channel": "Ann", "kind": "show", "length": "5 episodes", "url": "https://www.youtube.com/playlist?list=PL5" }),
+            json!({ "title": "D", "views": "15 waiting", "starts": "2027-01-06T12:00:00Z", "url": "https://www.youtube.com/watch?v=d" }),
+            json!({ "title": "F", "live": true, "views": "179 watching", "url": "https://www.youtube.com/watch?v=f" }),
+            json!({ "title": "E", "channel": "Ann", "kind": "playlist", "length": "13 videos", "url": "https://www.youtube.com/playlist?list=PL2" }),
+        ];
+        let page = format!("<script>var ytInitialData = {list};</script>");
+        assert_eq!(read(Reader::YoutubeVideos, &page), want);
+        assert_eq!(Reader::YoutubeVideos.read(&page, 2).len(), 2);
+        // A narrow screen gets the same data in a quoted string.
+        let quoted = list
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\x22")
+            .replace('{', "\\x7b\\n");
+        let page = format!("<script>var ytInitialData = '{quoted}';</script>");
+        assert_eq!(read(Reader::YoutubeVideos, &page), want);
+        // A phone's page does not say on the card what kind of list it is.
+        for (tab, kind) in [
+            ("courses", "course"),
+            ("releases", "album"),
+            ("shows", "show"),
+            ("podcasts", "podcast"),
+            ("playlists", "playlist"),
+            ("featured", "playlist"),
+        ] {
+            let cards = json!([
+                { "compactPlaylistRenderer": { "playlistId": "PL1", "title": { "simpleText": "A" } } },
+                { "lockupViewModel": { "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST", "contentId": "PL2",
+                    "metadata": { "lockupMetadataViewModel": { "title": { "content": "B" } } } } },
+            ]);
+            let to = |name: &str| json!({ "commandMetadata": { "webCommandMetadata": { "url": format!("/@a/{name}") } } });
+            let page = json!({ "contents": { "tabs": [
+                { "tabRenderer": { "endpoint": to("courses") } },
+                { "tabRenderer": { "endpoint": to(tab), "selected": true, "content": cards } },
+            ] } });
+            let found = read(Reader::YoutubeVideos, &format!("ytInitialData = {page};"));
+            let kinds: Vec<&Value> = found.iter().map(|one| &one["kind"]).collect();
+            assert_eq!(kinds, [kind, kind], "{tab}");
+        }
+    }
+
+    /// A browser reads the script of a page, and it takes more than JSON allows.
+    #[test]
+    fn a_script_is_read_as_a_browser_reads_it() {
+        for (written, said) in [
+            (r"cut \ud83d", "cut "),
+            (r"\udE00 end", " end"),
+            (r"\ud83dx\ude00", "x"),
+            (r"\ud83d\ud83d\ude00", "\u{1f600}"),
+            (r"\ud83d\u0041", "A"),
+            (r"a \x26 b", "a & b"),
+            (r"it\'s \/ \n", "it's / \n"),
+            ("a\tb\u{0}c", "a b c"),
+            ("a\\\nb\\\tc", "a b c"),
+            (r#"\\ud83d \"undefined\""#, r#"\ud83d "undefined""#),
+        ] {
+            for script in [
+                format!(r#"{{"b":"{written}"}};"#),
+                format!(r#"{{"a":undefined,"b":"{written}"}}"#),
+            ] {
+                let found = value(&script).unwrap_or_default();
+                assert_eq!(found["b"], said, "{script}");
+            }
+        }
+        for broken in [r#"{"a":"\"#, r#"{"a":"\x"#, r#"{"a":"\ud83"#, r#"{"a":"b"#] {
+            assert_eq!(value(broken), None, "{broken}");
+        }
+        // One video with half of an emoji does not lose the others.
+        let list = r#"{"contents":[{"videoRenderer":{"videoId":"a","title":{"simpleText":"A \ud83d"}}},{"videoRenderer":{"videoId":"b","title":{"simpleText":"B"}}}]}"#;
+        let narrow = list.replace('\\', r"\\").replace('"', r"\x22");
+        for page in [
+            format!("var ytInitialData = {list};"),
+            format!("var ytInitialData = '{narrow}';"),
+        ] {
+            let found = read(Reader::YoutubeVideos, &page);
+            let titles: Vec<&Value> = found.iter().map(|one| &one["title"]).collect();
+            assert_eq!(titles, ["A", "B"], "{page}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_shorts_or_playlists_is_a_list_as_well() {
+        let short = |id: &str, title: &str, views: Value| {
+            let tap = json!({ "innertubeCommand": { "reelWatchEndpoint": { "videoId": id } } });
+            let mut text = views;
+            text["primaryText"] = json!({ "content": title });
+            json!({ "shortsLockupViewModel": { "onTap": tap, "overlayMetadata": text } })
+        };
+        let row =
+            json!({ "secondRow": { "metadataParts": [{ "text": { "content": "90K views" } }] } });
+        let line = json!({ "secondaryText": { "content": "1 view" } });
+        // As a hashtag lists them.
+        let mut said = short("d", "", row.clone());
+        said["shortsLockupViewModel"]["overlayMetadata"]["primaryText"] = Value::Null;
+        said["shortsLockupViewModel"]["accessibilityText"] =
+            json!("D, or not #d, 90 thousand views - play Short");
+        let shorts = json!([
+            short("a", "A", row),
+            short("b", "B", line),
+            short("c", "C", json!({})),
+            said
+        ]);
+        let page = |list: &Value| format!("ytInitialData = {};", json!({ "contents": list }));
+        let watch = |id: &str| format!("https://www.youtube.com/watch?v={id}");
+        assert_eq!(
+            read(Reader::YoutubeVideos, &page(&shorts)),
+            [
+                json!({ "title": "A", "kind": "short", "views": "90K", "url": watch("a") }),
+                json!({ "title": "B", "kind": "short", "views": 1, "url": watch("b") }),
+                json!({ "title": "C", "kind": "short", "url": watch("c") }),
+                json!({ "title": "D, or not #d", "kind": "short", "views": "90K", "url": watch("d") }),
+            ]
+        );
+        // On the channel's own page a playlist does not name the channel.
+        let part = |text: &str, to: &str| {
+            let tap = json!({ "innertubeCommand": { "browseEndpoint": { "browseId": to } } });
+            let text = json!({ "content": text, "commandRuns": [{ "onTap": tap }] });
+            json!({ "metadataParts": [{ "text": text }] })
+        };
+        let list = part("View full playlist", "VLPL1");
+        let episode = json!({ "metadataParts": [{ "text": { "content": "The first one" } }] });
+        for (kind, rows, videos) in [
+            (
+                "PLAYLIST",
+                json!([part("Playlist", "UC1"), list]),
+                "13 videos",
+            ),
+            ("PODCAST", json!([{}, list]), "14 episodes"),
+            ("PODCAST", json!([list]), "14 episodes"),
+            ("SHOW", json!([episode, list]), "2 episodes"),
+        ] {
+            let list = json!([shorts, { "lockupViewModel": {
+                "contentType": format!("LOCKUP_CONTENT_TYPE_{kind}"), "contentId": "PL1",
+                "contentImage": { "thumbnailBadgeViewModel": { "text": videos } },
+                "metadata": { "lockupMetadataViewModel": { "title": { "content": "P" }, "metadata": { "contentMetadataViewModel": { "metadataRows": rows } } } },
+            } }]);
+            let kind = kind.to_ascii_lowercase();
+            assert_eq!(
+                read(Reader::YoutubeVideos, &page(&list)),
+                [
+                    json!({ "title": "P", "kind": kind, "length": videos, "url": "https://www.youtube.com/playlist?list=PL1" })
+                ]
+            );
+        }
+    }
+
+    /// What stands on a card moves with the list it is in, so each shape seen
+    /// has a line here.
+    #[test]
+    fn a_card_says_whose_video_it_is_and_when_it_is_live() {
+        let card = |rows: &[&[&str]], badge: &str, style: &str| {
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    let parts: Vec<Value> = row
+                        .iter()
+                        .map(|text| json!({ "text": { "content": text } }))
+                        .collect();
+                    json!({ "metadataParts": parts })
+                })
+                .collect();
+            let list = json!({ "contents": [{ "lockupViewModel": {
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": "b",
+                "contentImage": { "thumbnailBadgeViewModel": { "text": badge, "badgeStyle": style } },
+                "metadata": { "lockupMetadataViewModel": { "title": { "content": "B" }, "metadata": { "contentMetadataViewModel": { "metadataRows": rows } } } },
+            } }] });
+            let page = format!(r#"{{"timeZone":"UTC"}}; ytInitialData = {list};"#);
+            read(Reader::YoutubeVideos, &page)
+        };
+        let video = |facts: Value| {
+            let mut one = json!({ "title": "B", "url": "https://www.youtube.com/watch?v=b" });
+            for (name, fact) in facts.as_object().unwrap() {
+                one[name] = fact.clone();
+            }
+            [one]
+        };
+        let plain = "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT";
+        for rows in [
+            &[&["Ann"][..], &["85K views", "8h ago"]][..],
+            &[&["Ann"], &["85K views", "8h ago"], &[]],
+            &[&["Ann", "Verified"], &["85K views", "8h ago"]],
+            &[&["Ann", "Verified", "85K views", "8h ago"]],
+        ] {
+            let want = video(
+                json!({ "channel": "Ann", "length": "1:32", "views": "85K", "age": "8h ago" }),
+            );
+            assert_eq!(card(rows, "1:32", plain), want, "{rows:?}");
+        }
+        let live = "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE";
+        assert_eq!(
+            card(&[&["Ann"], &["2.4K watching"]], "LIVE", live),
+            video(json!({ "channel": "Ann", "live": true, "views": "2.4K watching" }))
+        );
+        assert_eq!(
+            card(
+                &[&["15 waiting", "Scheduled for 1/6/27, 4:00 AM"]],
+                "Upcoming",
+                plain
+            ),
+            video(json!({ "views": "15 waiting", "starts": "2027-01-06T04:00:00Z" }))
+        );
+        assert_eq!(
+            card(
+                &[&["Ann"], &["Premieres 1/6/27, 4:00 AM"]],
+                "Upcoming",
+                plain
+            ),
+            video(json!({ "channel": "Ann", "starts": "2027-01-06T04:00:00Z" }))
+        );
+        for (line, views) in [("No views", 0), ("1 view", 1), ("1,204 views", 1_204)] {
+            let want = video(json!({ "views": views, "age": "1m ago" }));
+            assert_eq!(card(&[&[line, "1m ago"]], "4K", plain), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_coming_video_starts_at_a_time_in_utc() {
+        let starts = |zone: &str, line: &str| {
+            let list = json!({ "contents": [{ "lockupViewModel": {
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": "b",
+                "metadata": { "lockupMetadataViewModel": { "title": { "content": "B" }, "metadata": { "contentMetadataViewModel": {
+                    "metadataRows": [{ "metadataParts": [{ "text": { "content": line } }] }],
+                } } } },
+            } }] });
+            let page = format!(r#"{{"timeZone":"{zone}"}}; ytInitialData = {list};"#);
+            read(Reader::YoutubeVideos, &page)[0]["starts"].clone()
+        };
+        for (line, want) in [
+            (
+                "Scheduled for 1/6/27, 4:00\u{202f}AM",
+                "2027-01-06T04:00:00Z",
+            ),
+            ("Premieres 12/31/26, 12:05 AM", "2026-12-31T00:05:00Z"),
+            ("Premieres 12/31/26, 12:30 PM", "2026-12-31T12:30:00Z"),
+            ("Scheduled for 11/16/27, 11:59 PM", "2027-11-16T23:59:00Z"),
+            // Not a time of that form, so it stays as it is written.
+            ("Scheduled for 06.01.27, 04:00", "06.01.27, 04:00"),
+            ("Scheduled for 13/6/27, 4:00 AM", "13/6/27, 4:00 AM"),
+            ("Premieres soon", "soon"),
+        ] {
+            assert_eq!(starts("UTC", line), want, "{line}");
+        }
+        // In another zone it is left out, because the time would be a wrong one.
+        let line = "Scheduled for 1/6/27, 4:00 AM";
+        assert_eq!(starts("Europe/Berlin", line), Value::Null);
+    }
+
+    #[test]
+    fn a_time_with_a_zone_is_given_in_utc() {
+        for (written, want) in [
+            ("2012-08-29T20:01:36.428000+0000", "2012-08-29T20:01:36Z"),
+            ("2026-12-16T21:30:15.000Z", "2026-12-16T21:30:15Z"),
+            ("2026-12-30T07:31:20-08:00", "2026-12-30T15:31:20Z"),
+            ("2025-12-31T20:00:00-0800", "2026-01-01T04:00:00Z"),
+            ("2024-03-01T01:15:00+05:30", "2024-02-29T19:45:00Z"),
+            ("2024-03-01T01:15:00-05", "2024-03-01T06:15:00Z"),
+            (
+                "2024-03-01T01:15:00+9223372036854775807",
+                "2024-03-01T01:15:00+9223372036854775807",
+            ),
+            ("2024-03-01T01:15:00+-900", "2024-03-01T01:15:00+-900"),
+            ("2005-04-23", "2005-04-23"),
+            ("2026-12-30T07:31:20", "2026-12-30T07:31:20"),
+            ("2026-12-30T07:31:20 PST", "2026-12-30T07:31:20 PST"),
+            (
+                "last week, or perhaps earlier",
+                "last week, or perhaps earlier",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(stamp(written), want);
+        }
+    }
+
+    #[test]
+    fn a_time_is_read_on_both_sides_of_a_leap_day() {
+        for (at, want) in [
+            (1, "1970-01-01T00:00:01Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (951_868_800, "2000-03-01T00:00:00Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (1_785_154_280_000, "2026-07-27T12:11:20Z"),
+        ] {
+            assert_eq!(moment(at).unwrap(), want);
+        }
+        assert!(moment(0).is_none());
+        assert!(moment(-5).is_none());
+        assert!(moment(i64::MAX).is_none());
+        assert_eq!(day("Premiered Apr 26, 2005"), "2005-04-26");
+        assert_eq!(day("5 months ago"), "5 months ago");
+    }
+
+    #[test]
+    fn a_short_number_is_not_read_as_its_first_digits() {
+        for (written, want) in [
+            ("View 1 comment", json!(1)),
+            ("134,370 likes", json!(134_370)),
+            // Other languages part the thousands with a space or a dot.
+            ("134 370 mentions", json!(134_370)),
+            ("134\u{a0}370 J'aime", json!(134_370)),
+            ("1.234.567 Mal", json!(1_234_567)),
+            ("Liked 12.", json!(12)),
+            ("1 comment, 234 likes", json!(1)),
+            ("2026 100", json!(2026)),
+            ("2.3M likes", json!("2.3M")),
+            ("2,3 M likes", json!("2,3")),
+            ("12k likes", json!("12k")),
+        ] {
+            assert_eq!(digits(written), Some(want), "{written}");
+        }
+        assert_eq!(digits("Comment"), None);
+    }
+
+    #[test]
+    fn broken_markup_costs_one_walk_and_not_a_failure() {
+        let readers = [
+            Reader::FacebookPage,
+            Reader::FacebookPost,
+            Reader::Hackernews,
+            Reader::InstagramPost,
+            Reader::InstagramProfile,
+            Reader::LinkedinCompany,
+            Reader::LinkedinJob,
+            Reader::LinkedinJobs,
+            Reader::LinkedinPost,
+            Reader::LinkedinProfile,
+            Reader::RedditComment,
+            Reader::RedditPost,
+            Reader::RedditPosts,
+            Reader::Tiktok,
+            Reader::XPost,
+            Reader::XiaohongshuNote,
+            Reader::XiaohongshuProfile,
+            Reader::YoutubeTranscript,
+            Reader::YoutubeVideo,
+            Reader::YoutubeVideos,
+        ];
+        let marks = "id=\"embed-title\" data-testid=\"upvote\" data-postdata=\" \"props\": \"notes\": \"contextJSON\": ytInitialData = ' class=\"Caption\" data-testid=\"post_message\" \u{8bdd}";
+        for page in [
+            String::new(),
+            "\u{7f8e}<".to_string(),
+            marks.to_string(),
+            format!("<a {marks}"),
+            format!("<a {marks}>\u{98df}</a><b>"),
+            "< '".repeat(200_000),
+            "<a id=\"embed-title\">".repeat(50_000),
+            format!("<div class=\"Caption\">{}", "<div>".repeat(100_000)),
+            format!("<div class=\"Caption\">{}", "<".repeat(200_000)),
+            format!("<div class=\"Caption\">{}", "</".repeat(200_000)),
+            format!("<div class=\"Caption\">{}</div>", "&".repeat(500_000)),
+            format!("\"props\":{}", "[".repeat(500_000)),
+        ] {
+            for reader in readers {
+                let _ = reader.read(&page, usize::MAX);
+            }
+        }
+        assert_eq!(
+            plain(
+                "A<ul><li> <br> </li><li>b</li></ul>c<ol><li></li></ol>",
+                false
+            ),
+            "A\n\n- b\n\nc"
+        );
+        assert_eq!(plain("a <!-- never closed", false), "a");
+        assert_eq!(plain("x<script>var a = '<p>';</script>y", false), "xy");
+        assert_eq!(
+            decoded("a &amp b &#x27;&#39;&nope; &\u{8bdd};"),
+            "a &amp b ''&nope; &\u{8bdd};"
+        );
+    }
+}

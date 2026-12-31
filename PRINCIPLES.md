@@ -131,7 +131,7 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 
 11. **`Policy::decide` performs no input or output.** It opens no connections, starts no timers and
     sleeps for nothing; the send loop owns all of that (`spider-cloud-agent/src/policy/mod.rs:3`
-    (`This is the decision layer`), `spider-cloud-agent/src/policy/engine.rs:466`
+    (`This is the decision layer`), `spider-cloud-agent/src/policy/engine.rs:472`
     (`pub fn decide(`)). `scripts/check-policy-purity.sh:11` (`boundary.scan(`) gates production
     policy source against an explicit allowlist and rejects filesystem, network, process,
     environment, timer and logging use, including imports and macro paths. An escalation strategy
@@ -141,9 +141,9 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 
 12. **An escalation answers an observed status, and never runs without room in the budget.** Every
     move comes from a rule matched against what the attempt saw
-    (`spider-cloud-agent/src/policy/engine.rs:473` (`let Some(rule) = self.rules.iter().find`)), and
+    (`spider-cloud-agent/src/policy/engine.rs:479` (`let Some(rule) = self.rules.iter().find`)), and
     the step is priced and checked against every cap before it is returned
-    (`spider-cloud-agent/src/policy/engine.rs:595` (`let estimate = step.estimate`)). The budget is
+    (`spider-cloud-agent/src/policy/engine.rs:601` (`let estimate = step.estimate`)). The budget is
     enforced twice, mirrored onto the request so the service refuses to run past the cap even if
     this client stops asking, and checked here before every retry and every escalation
     (`spider-cloud-agent/src/policy/budget.rs:3` (`The budget is enforced twice`)). A rate limit
@@ -191,7 +191,7 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 17. **A new knob on the curated surface needs an argument, not a use case.** The curated set is
     request mode, proxy pool, country, wait condition, profile, timeout, session, budget, need and
     max tokens, plus `page_links` on page operations. `params_mut()` reaches the full parameter set.
-    The exact method membership is checked at `spider-cloud-agent/src/ops/mod.rs:1342`
+    The exact method membership is checked at `spider-cloud-agent/src/ops/mod.rs:1361`
     (`fn curated_surface_membership_is_explicit`), and each method has a reason in
     `docs/action-vocabulary.md`. Every promotion is a label the router has to learn and a column the
     trainer has to carry, and a new routing action lands in `spider-route` first

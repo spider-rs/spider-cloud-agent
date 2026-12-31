@@ -45,7 +45,7 @@ use crate::routing;
 use crate::status::{ApiStatus, PageStatus};
 use crate::thrift::plan::Endpoint;
 use crate::thrift::tokens::{approx_tokens, max_tokens, TokenBudget};
-use crate::thrift::trim::Trimmer;
+use crate::thrift::trim::{truncate_to_tokens, TrimReason, TrimSettings, Trimmer};
 use crate::thrift::{Need, Plan, ThriftReport};
 use crate::transport::{route, Route};
 use crate::Result;
@@ -711,7 +711,17 @@ impl<'a> Call<'a> {
 
         let mut trimmer = match &self.need {
             Some(need) => Trimmer::for_need(need),
-            None => Trimmer::default(),
+            // The format says what the spaces a line starts with are worth. The
+            // service answers in markup when it is asked for none.
+            None => {
+                let markup = |asked: &ReturnFormatHandling| {
+                    asked.contains(ReturnFormat::Raw) || asked.contains(ReturnFormat::Xml)
+                };
+                Trimmer::new(TrimSettings {
+                    keep_indent: !self.params.return_format.as_ref().is_none_or(markup),
+                    ..TrimSettings::default()
+                })
+            }
         };
         trimmer.learn(&bodies);
 
@@ -719,24 +729,32 @@ impl<'a> Call<'a> {
             Some(total) => TokenBudget::total(total),
             None => TokenBudget::unlimited(),
         };
-        let first_pass: Vec<String> = bodies
+        let (texts, cuts): (Vec<String>, Vec<Vec<TrimReason>>) = bodies
             .iter()
-            .map(|body| trimmer.trim(body, None).text)
-            .collect();
-        let shares = ceilings(&budget, &first_pass);
+            .map(|body| trimmer.trim(body, None))
+            .map(|trimmed| (trimmed.text, trimmed.reasons))
+            .unzip();
+        let shares = ceilings(&budget, &texts);
 
         let mut reasons = Vec::new();
         let mut returned_bytes = 0usize;
         let mut tokens_out = 0usize;
-        for ((result, before), ceiling) in pages.0.iter_mut().zip(&first_pass).zip(shares) {
+        for (((result, text), cuts), ceiling) in pages.0.iter_mut().zip(texts).zip(cuts).zip(shares)
+        {
             let PageResult::Ok(page) = result else {
                 continue;
             };
-            let trimmed = trimmer.trim(before, budget.total.map(|_| ceiling));
-            returned_bytes += trimmed.text.len();
-            tokens_out += approx_tokens(&trimmed.text);
-            reasons.extend(trimmed.reasons);
-            replace_text(&mut page.body, trimmed.text);
+            reasons.extend(cuts);
+            let (text, dropped) = match budget.total {
+                Some(_) => truncate_to_tokens(&text, ceiling),
+                None => (text, 0),
+            };
+            if dropped > 0 {
+                reasons.push(TrimReason::Truncated { tokens: dropped });
+            }
+            returned_bytes += text.len();
+            tokens_out += approx_tokens(&text);
+            replace_text(&mut page.body, text);
             // Extractions and metadata are payload too. Counting only the text
             // body reported a hundred per cent saving on a request that did hand
             // the caller its answer, which is a true number and a dishonest one.
@@ -1301,7 +1319,8 @@ macro_rules! curated_surface {
             ///
             /// Counted with an estimate rather than a tokenizer, and shared out
             /// across the pages in proportion to what each one costs. A page
-            /// cut short ends on a sentence and says how much went.
+            /// cut short ends with a sentence or a line where one is near, and
+            /// says how much went.
             pub fn max_tokens(mut self, tokens: usize) -> Self {
                 self.call.max_tokens = Some(tokens);
                 self

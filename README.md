@@ -148,6 +148,8 @@ spider-agent extract --selectors fields.json --ndjson < urls.txt
 | --- | --- |
 | Read a page as JSON | `spider-agent scrape https://example.com --json` |
 | Search the web | `spider-agent search "Tokio 1.0 release" --json` |
+| Read what is said in a video | `spider-agent reach youtube transcript https://youtu.be/arj7oStGLkU` |
+| List the sites `reach` knows | `spider-agent reach channels` |
 | Preview the request mode locally | `spider-agent route https://example.com` |
 | Inspect commands and output schemas | `spider-agent schema` |
 
@@ -172,7 +174,7 @@ The client reads `SPIDER_API_KEY` or the credentials saved by `spider-agent logi
 
 ```toml
 [dependencies]
-spider-cloud-agent = "0.8"
+spider-cloud-agent = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
