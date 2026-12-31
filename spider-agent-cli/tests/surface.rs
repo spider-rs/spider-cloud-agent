@@ -112,6 +112,37 @@ fn a_local_route_makes_no_call_and_names_a_transport() {
     assert!(value["proxy"].is_string());
 }
 
+/// A setting works on either side of the command. An address, or the value of
+/// a setting, that happens to be a command's name is still what it was.
+#[test]
+fn a_setting_may_come_before_the_command() {
+    let want = stdout(&run(&["route", "https://example.com", "--json"]));
+    assert!(want.contains("\"route\""), "{want}");
+    for before in [
+        &["--json", "route", "https://example.com"][..],
+        &["--json", "--timeout", "60", "route", "https://example.com"],
+        &["--timeout=60", "route", "--json", "https://example.com"],
+    ] {
+        let output = run(before);
+        assert_eq!(code(&output), 0, "{before:?}");
+        assert_eq!(stdout(&output), want, "{before:?}");
+    }
+    let help = stdout(&run(&["--quiet", "reach", "--help"]));
+    assert!(help.contains("--signed-in"), "{help}");
+    let help = stdout(&run(&["--goal", "links", "crawl", "--help"]));
+    assert!(help.contains("--depth"), "{help}");
+
+    // `links` is the goal here and not the command, so this is a page read,
+    // which hands over the page and not a record for each link on it.
+    let base = stub_each(|_, _| served("words"));
+    let output = run_against(&base, &["--goal", "links", "https://example.com", "--json"]);
+    assert_eq!(code(&output), 0, "{output:?}");
+    assert_eq!(document(&output)["items"][0]["type"], "page");
+    // An address first makes the rest addresses too.
+    let output = run(&["--json", "https://example.com", "route"]);
+    assert_eq!(code(&output), 2);
+}
+
 #[test]
 fn ndjson_is_one_object_per_line() {
     let output = run(&[
@@ -1069,6 +1100,48 @@ fn the_wall_caps_the_whole_run_and_not_each_page() {
     assert_eq!(report["stopped"], "time", "{last}");
 }
 
+/// A page that refuses every way there is, or costs more than one page may,
+/// says nothing about the next one. Only a cap on the run ends the run.
+#[test]
+fn one_page_that_fails_does_not_end_a_list() {
+    let base = stub_each(|call, _| {
+        let url = call["url"].as_str().unwrap_or_default().to_string();
+        let mut page = served(serde_json::json!({ "markdown": "# Read" }));
+        page["status"] = serde_json::json!(if url.ends_with("/shut") { 403 } else { 200 });
+        page["url"] = serde_json::json!(url);
+        page
+    });
+    let links = ["https://example.com/shut", "https://example.com/open"];
+    let list = |words: &[&'static str], more: &[&'static str]| {
+        let args = [words, &links, &["--ndjson"], more].concat();
+        run_against(&base, &args)
+    };
+    for (words, more) in [
+        (&["scrape"][..], &[][..]),
+        (&["scrape"], &["--attempts", "2"]),
+        (&["scrape"], &["--attempts", "2", "--mode", "http"]),
+        (&["reach", "read"], &["--attempts", "2"]),
+        (&["run", "--goal", "markdown"], &["--attempts", "2"]),
+    ] {
+        let output = list(words, more);
+        let text = stdout(&output);
+        assert_eq!(code(&output), 5, "{words:?} {more:?}: {text}");
+        let report = report(&output);
+        assert_eq!(report["served"], 1, "{words:?} {more:?}: {text}");
+        assert_eq!(report["refused"], 1, "{words:?} {more:?}: {text}");
+        assert!(report["stopped"].is_null(), "{words:?} {more:?}: {text}");
+        assert!(text.contains("target status 403"), "{words:?}: {text}");
+    }
+    for words in [&["scrape"][..], &["reach", "read"]] {
+        let output = list(words, &["--max-per-page", "0.5"]);
+        let text = stdout(&output);
+        assert_eq!(code(&output), 4, "{words:?}: {text}");
+        let report = report(&output);
+        assert_eq!(report["served"], 1, "{words:?}: {text}");
+        assert!(report["stopped"].is_null(), "{words:?}: {text}");
+    }
+}
+
 /// A cap that is not a number is no cap at all, and a caller who typed one
 /// meant to be stopped. Refused at the command line rather than ignored.
 #[test]
@@ -1848,7 +1921,7 @@ fn scrape_with_no_key_still_goes_out_and_says_so() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert_eq!(code(&output), 0, "{said}");
     assert!(seen.try_recv().is_ok(), "no request reached the service");
-    assert!(said.contains("without one"), "{said}");
+    assert!(said.contains("without an account"), "{said}");
     assert!(stdout(&output).contains("# Example"));
 }
 
@@ -1874,4 +1947,883 @@ fn a_command_other_than_scrape_with_no_key_names_how_to_sign_in() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert_eq!(code(&output), 3, "{said}");
     assert!(said.contains("login --device"), "{said}");
+}
+
+/// One request off a connection, as its body.
+fn asked(stream: &std::net::TcpStream) -> Option<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().ok()?;
+        }
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// A stub that answers each call on a thread of its own, with whatever `reply`
+/// makes of the call and of how many came in before it.
+fn stub_each(
+    reply: impl Fn(&serde_json::Value, &std::sync::atomic::AtomicUsize) -> serde_json::Value
+        + Send
+        + Sync
+        + 'static,
+) -> String {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener =
+        std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 1), 0)).expect("a port");
+    let address = listener.local_addr().expect("an address");
+    let shared = Arc::new((reply, AtomicUsize::new(0)));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let Some(call) = asked(&stream) else { return };
+                shared.1.fetch_add(1, Ordering::SeqCst);
+                let reply = shared.0(&call, &shared.1).to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A page the service served.
+fn served(content: impl Into<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "url": "https://example.com/where-it-was-read",
+        "status": 200,
+        "content": content.into(),
+        "costs": { "total_cost": 0.0001 },
+    })
+}
+
+fn document(output: &Output) -> serde_json::Value {
+    serde_json::from_str(stdout(output).trim()).unwrap_or_else(|_| {
+        panic!(
+            "not one document: {}{}",
+            stdout(output),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// A post is read at the address its site publishes it at for other sites to
+/// show, and the answer is for the link that was given.
+#[test]
+fn reach_reads_a_post_as_facts_and_answers_for_the_link_given() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call.clone());
+        let post = serde_json::json!({
+            "url": "https://x.com/ann/status/1585841080431321088",
+            "author_name": "Ann",
+            "author_url": "https://x.com/ann",
+            "html": "<blockquote><p>one &amp; two</p>&mdash; Ann <a href=\"u\">October 28, 2022</a></blockquote>",
+        });
+        served(post.to_string())
+    });
+    let link = "https://x.com/ann/status/1585841080431321088?s=20";
+    let from = "https://publish.x.com/oembed?omit_script=1&url=https%3A%2F%2Fx.com%2Fi%2Fstatus%2F1585841080431321088";
+    let output = run_against(&base, &["reach", "read", link, "--json"]);
+    let page = &document(&output)["items"][0];
+    assert_eq!(code(&output), 0, "{page}");
+    let call = seen.recv().expect("a call");
+    assert_eq!(call["url"], from);
+    assert_eq!(call["request"], "http");
+    assert_eq!(page["type"], "page");
+    assert_eq!(page["url"], link);
+    assert_eq!(page["read_from"], "https://example.com/where-it-was-read");
+    assert_eq!(page["channel"], "x");
+    assert_eq!(page["action"], "post");
+    assert_eq!(page["content"], "records");
+    assert!(page["body"].is_null());
+    assert_eq!(page["records"][0]["handle"], "ann");
+    assert_eq!(page["records"][0]["posted"], "2022-10-28T03:49:11Z");
+    assert_eq!(page["records"][0]["text"], "one & two");
+    assert!(page["note"].as_str().unwrap().contains("Replies"));
+
+    // The mode a caller types wins over the one in the table.
+    let output = run_against(&base, &["reach", "read", link, "--mode", "smart"]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(seen.recv().expect("a call")["request"], "smart");
+    assert!(stdout(&output).starts_with("author: Ann\nhandle: ann\n"));
+}
+
+/// A plain request is the first choice for some pages and not the only one, so
+/// a site that refuses it is asked again with a browser. A browser shows JSON
+/// in a page of its own. The mode a caller types is the only one used.
+#[test]
+fn reach_asks_with_a_browser_when_a_plain_request_is_refused() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call["request"].clone());
+        if call["request"] == "http" {
+            let mut page = served("");
+            page["status"] = serde_json::json!(403);
+            return page;
+        }
+        if call["url"].as_str().unwrap_or_default().contains("youtube") {
+            return served(
+                "ytInitialPlayerResponse = {\"videoDetails\":{\"title\":\"T\",\"videoId\":\"v\"}};",
+            );
+        }
+        let post = r#"{"url":"https://x.com/ann/status/20","author_name":"Ann","html":"<p>one &amp; two</p>"}"#;
+        let shown = post
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        served(format!("<html><body><pre>{shown}</pre></body></html>"))
+    });
+    for (link, fact, value) in [
+        ("https://youtu.be/v", "title", "T"),
+        ("https://x.com/ann/status/20", "text", "one & two"),
+    ] {
+        let output = run_against(&base, &["reach", "read", link, "--json"]);
+        let document = document(&output);
+        assert_eq!(code(&output), 0, "{document}");
+        assert_eq!(document["items"][0]["records"][0][fact], value);
+        let modes: Vec<serde_json::Value> = seen.try_iter().collect();
+        assert_eq!(modes, ["http", "browser"], "{link}");
+
+        let args = ["reach", "read", link, "--mode", "http", "--attempts", "2"];
+        assert_eq!(code(&run_against(&base, &args)), 5);
+        assert!(seen.try_iter().all(|mode| mode == "http"), "{link}");
+    }
+
+    // A site that refused the links before is not asked the plain way again.
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call["request"].clone());
+        let mut page = served("");
+        page["status"] = serde_json::json!(403);
+        page
+    });
+    let posts = ["https://x.com/ann/status/1", "https://x.com/ann/status/2"];
+    let args = ["reach", "read", posts[0], posts[1], "--budget", "1000"];
+    assert_eq!(code(&run_against(&base, &args)), 5);
+    let modes: Vec<serde_json::Value> = seen.try_iter().collect();
+    assert_eq!(modes.first(), Some(&serde_json::json!("http")));
+    assert_eq!(modes.iter().filter(|mode| *mode == "http").count(), 1);
+    assert!(modes.len() > 5, "{modes:?}");
+}
+
+/// A site can turn a request away with a 200, and the next one can get the
+/// page. One that says there is nothing there has answered.
+#[test]
+fn reach_asks_once_more_for_a_page_that_comes_back_blank() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (sender, seen) = std::sync::mpsc::channel();
+    let asked = AtomicUsize::new(0);
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(format!("{}:{}", call["request"], call["cache"]["maxAge"]));
+        let blank = "<html><head><script>check()</script></head><body></body></html>";
+        match call["url"].as_str().unwrap_or_default() {
+            url if url.contains("=blank") => served(blank),
+            // This one never closes its body.
+            url if url.contains("facebook") => served("<html><body><script>x()</script>"),
+            url if url.contains("=gone") => served("<html><body>No such page</body></html>"),
+            url if url.contains("=refused") => {
+                let mut page = served(blank);
+                if call["cache"]["maxAge"] == 0 {
+                    page["status"] = serde_json::json!(403);
+                }
+                page
+            }
+            _ => match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let mut page = served("");
+                    page["status"] = serde_json::json!(403);
+                    page
+                }
+                1 => served(blank),
+                _ => served(
+                    r#"<html><head><script type="application/ld+json">{"@type":"ItemList","itemListElement":[{"name":"Cook","url":"https://www.linkedin.com/jobs/view/1"}]}</script></head><body>1 job</body></html>"#,
+                ),
+            },
+        }
+    });
+    let jobs = |words: &str, more: &[&str]| {
+        let args = ["reach", "linkedin", "jobs", words, "--json"];
+        let output = run_against(&base, &[&args[..], more].concat());
+        let sent: Vec<String> = seen.try_iter().collect();
+        let sent = sent.join(" ").replace('"', "");
+        (code(&output), document(&output), sent)
+    };
+    let (exit, answer, sent) = jobs("cook", &[]);
+    assert_eq!(exit, 0, "{answer}");
+    assert_eq!(
+        answer["items"][0]["records"][0]["title"], "Cook",
+        "{answer}"
+    );
+    assert_eq!(answer["report"]["attempts"], 3);
+    // A stored copy could be the blank page again, so the last one takes none.
+    assert_eq!(sent, "smart:600000 browser:600000 smart:0");
+    for (words, more, calls, said) in [
+        ("blank", &[][..], "smart:600000 smart:0", "came back empty"),
+        (
+            "blank",
+            &["--mode", "browser", "--max-age", "60"],
+            "browser:60000 browser:0",
+            "came back empty",
+        ),
+        (
+            "blank",
+            &["--attempts", "1"],
+            "smart:600000",
+            "came back empty",
+        ),
+        ("gone", &[], "smart:600000", "without its content"),
+        // A site that refuses it then is asked another way, as it is at first.
+        (
+            "refused",
+            &["--attempts", "3"],
+            "smart:600000 smart:0 browser:0",
+            "came back empty",
+        ),
+    ] {
+        let (exit, answer, sent) = jobs(words, more);
+        let message = answer["items"][0]["message"].as_str().unwrap_or_default();
+        assert_eq!(exit, 5, "{answer}");
+        assert!(message.contains(said), "{message}");
+        assert_eq!(sent, calls, "{words} {more:?}");
+    }
+    // The plain request the table names is a first choice as well.
+    let args = ["reach", "read", "https://www.facebook.com/nasa", "--json"];
+    assert_eq!(code(&run_against(&base, &args)), 5);
+    let sent: Vec<String> = seen.try_iter().collect();
+    assert_eq!(sent, ["\"http\":600000", "\"smart\":0"]);
+}
+
+/// A cap on tokens is on what is handed over. A page cut to it first would be
+/// short enough to pass for the check it quotes, and be paid for twice.
+#[test]
+fn reach_looks_at_all_of_a_page_before_it_cuts_it() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |_, _| {
+        let _ = sender.send(());
+        let page = format!(
+            "# On checks\nVerify you are human, they say.\n{}",
+            "A sentence about them. ".repeat(400)
+        );
+        served(serde_json::json!({ "markdown": page }))
+    });
+    for cap in ["600", "0"] {
+        let link = "https://example.com/a";
+        let args = ["reach", "read", link, "--max-tokens", cap, "--json"];
+        let output = run_against(&base, &args);
+        let answer = document(&output);
+        assert_eq!(code(&output), 0, "{answer}");
+        assert_eq!(seen.try_iter().count(), 1);
+        let body = answer["items"][0]["body"].as_str().unwrap_or_default();
+        assert!(body.len() < 3_000, "{body}");
+        assert_eq!(answer["report"]["returned_bytes"], body.len());
+    }
+}
+
+/// The time ran out while the page was asked for again. The link is told by its
+/// first answer, and the run still says that a cap ended it.
+#[test]
+fn reach_says_when_a_cap_ends_the_second_ask() {
+    let base = stub_each(|_, arrived| {
+        if arrived.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        served("<html><body></body></html>")
+    });
+    let args = ["reach", "linkedin", "jobs", "cook", "--wall", "1", "--json"];
+    let output = run_against(&base, &args);
+    let answer = document(&output);
+    assert_eq!(code(&output), 4, "{answer}");
+    assert_eq!(answer["report"]["stopped"], "time", "{answer}");
+    let message = answer["items"][0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("came back empty"), "{message}");
+}
+
+/// The service may answer with a copy of up to two days, which is no answer to
+/// what is on a front page now. The other commands leave the age to the caller.
+#[test]
+fn reach_takes_a_stored_page_only_when_it_is_young() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call["cache"].clone());
+        served(serde_json::json!({ "markdown": "# Read" }))
+    });
+    let link = "https://example.com/a";
+    for (args, age) in [
+        (&["reach", "read", link][..], Some(600_000)),
+        (&["reach", "read", link, "--max-age", "0"], Some(0)),
+        (&["scrape", link, "--max-age", "5"], Some(5_000)),
+        (&["scrape", link], None),
+    ] {
+        assert_eq!(code(&run_against(&base, args)), 0);
+        let cache = age.map_or(
+            serde_json::Value::Null,
+            |age| serde_json::json!({ "maxAge": age, "skipBrowser": true }),
+        );
+        assert_eq!(seen.recv().expect("a call"), cache, "{args:?}");
+    }
+}
+
+/// The service can keep only what it takes for the article of a page. An issue
+/// then comes back without its comments, and nothing says so.
+#[test]
+fn reach_asks_for_all_of_a_page() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call.clone());
+        served(serde_json::json!({ "markdown": "# Read" }))
+    });
+    for link in ["https://github.com/a/b/issues/1", "https://example.com/a"] {
+        assert_eq!(code(&run_against(&base, &["reach", "read", link])), 0);
+        let call = seen.recv().expect("a call");
+        assert_eq!(call["return_format"], "markdown", "{call}");
+        assert_eq!(call["readability"], false, "{call}");
+        assert_eq!(call["clean_html"], false, "{call}");
+    }
+}
+
+/// YouTube asks a visitor from some countries about optional cookies before it
+/// shows a page, so the no is sent with the call. No other site gets one.
+#[test]
+fn reach_declines_the_optional_cookies_on_youtube_only() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call.clone());
+        served("ytInitialPlayerResponse = {\"videoDetails\":{\"title\":\"T\",\"videoId\":\"v\"}};")
+    });
+    let output = run_against(&base, &["reach", "read", "https://youtu.be/v?t=10"]);
+    assert_eq!(code(&output), 0);
+    let call = seen.recv().expect("a call");
+    assert_eq!(call["cookies"], "SOCS=CAI");
+    assert_eq!(call["url"], "https://www.youtube.com/watch?v=v");
+    run_against(&base, &["reach", "read", "https://example.com/a"]);
+    let call = seen.recv().expect("a call");
+    assert!(call.get("cookies").is_none(), "{call}");
+    // The page as it is, which no reader looks at.
+    run_against(&base, &["reach", "web", "read", "https://youtu.be/v"]);
+    let call = seen.recv().expect("a call");
+    assert_eq!(call["cookies"], "SOCS=CAI");
+    assert_eq!(call["url"], "https://youtu.be/v");
+}
+
+/// YouTube shows a channel's home page for a list the channel does not have. Its
+/// videos are not an answer, and asking again would bring the same page.
+#[test]
+fn reach_says_when_a_channel_has_no_such_list() {
+    const HOME: &str = r#"ytInitialData = {"contents":[{"tabRenderer":{"selected":true,"endpoint":{"commandMetadata":{"webCommandMetadata":{"url":"/@ann/featured"}}},"content":{"videoRenderer":{"videoId":"a","title":{"simpleText":"A"}}}}},{"tabRenderer":{"endpoint":{"commandMetadata":{"webCommandMetadata":{"url":"/@ann/streams"}}}}}]};"#;
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call["url"].clone());
+        // The home page of a channel can have nothing on it.
+        let bare = call["url"].as_str().is_some_and(|url| url.contains("/c/"));
+        served(HOME.replace("videoRenderer", if bare { "none" } else { "videoRenderer" }))
+    });
+    for words in [
+        &["read", "https://www.youtube.com/@ann/shorts"][..],
+        &["youtube", "list", "https://www.youtube.com/@ann/shorts"],
+        &["read", "https://www.youtube.com/c/ann/shorts"],
+    ] {
+        let output = run_against(&base, &[&["reach"], words, &["--json"]].concat());
+        let answer = document(&output);
+        assert_eq!(code(&output), 5, "{answer}");
+        assert_eq!(seen.try_iter().count(), 1);
+        let message = answer["items"][0]["message"].as_str().unwrap_or_default();
+        let said = "this channel has no shorts. It has streams";
+        assert!(message.ends_with(said), "{message}");
+    }
+}
+
+/// A key refused on the second ask is told as that. What the first answer said
+/// about the site would send the reader looking in the wrong place.
+#[test]
+fn reach_says_why_a_page_could_not_be_asked_for_again() {
+    const BLANK: &str = r#"[{"url":"https://example.com","status":200,"content":"<html><body></body></html>","costs":{"total_cost":0.0001}}]"#;
+    for (status, body, exit) in [
+        (401, r#"{"error":"invalid key"}"#, 3),
+        (402, r#"{"error":"no credits"}"#, 3),
+        (400, r#"{"error":"bad request"}"#, 2),
+    ] {
+        let script = Vec::leak(vec![(200, "", BLANK), (status, "", body)]);
+        let base = stub_script(script);
+        let args = ["reach", "linkedin", "jobs", "cook", "--json"];
+        let output = run_against(&base, &args);
+        let answer = document(&output);
+        assert_eq!(code(&output), exit, "{status}: {answer}");
+        assert_eq!(answer["report"]["attempts"], 2, "{status}: {answer}");
+        let message = answer["items"][0]["message"].as_str().unwrap_or_default();
+        assert!(!message.contains("came back empty"), "{status}: {message}");
+    }
+}
+
+/// Bilibili states a page's facts in its head, and its check page has a title
+/// there as well.
+#[test]
+fn reach_asks_again_for_a_check_page_that_has_a_title() {
+    let base = stub_each(|call, _| {
+        let title = if call["cache"]["maxAge"] == 0 {
+            "The video"
+        } else {
+            "The request was rejected because of the bilibili security control policy."
+        };
+        let mut page = served("<html></html>");
+        page["metadata"] = serde_json::json!({ "title": title, "description": "D" });
+        page
+    });
+    let args = ["reach", "bilibili", "video", "BV1", "--json"];
+    let output = run_against(&base, &args);
+    let answer = document(&output);
+    assert_eq!(code(&output), 0, "{answer}");
+    assert_eq!(answer["items"][0]["body"], "The video\n\nD", "{answer}");
+    assert_eq!(answer["report"]["attempts"], 2);
+}
+
+/// A transcript is asked for from inside a page of YouTube's own, so the script
+/// that asks goes with the call and the call takes a browser.
+#[test]
+fn reach_reads_a_transcript_with_a_script_in_the_page() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (sender, seen) = std::sync::mpsc::channel();
+    let asked = AtomicUsize::new(0);
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call.clone());
+        let left = match call["url"].as_str().unwrap_or_default() {
+            url if url.ends_with("=said") => {
+                r#"<pre id="transcript">{"id":"said","status":200,"lines":[["0:05","one &amp;"],["1:07","two"]]}</pre>"#
+            }
+            url if url.ends_with("=none") => {
+                r#"<pre id="transcript">{"id":"none","status":200,"lines":[]}</pre>"#
+            }
+            url if url.ends_with("=late") && asked.fetch_add(1, Ordering::SeqCst) == 1 => {
+                r#"<pre id="transcript">{"id":"late","status":200,"lines":[["0:01","now"]]}</pre>"#
+            }
+            _ => "",
+        };
+        served(format!("<html><body>Up to date{left}</body></html>"))
+    });
+    let transcript = |id: &str, more: &[&str]| {
+        let args = ["reach", "youtube", "transcript", id];
+        run_against(&base, &[&args[..], more].concat())
+    };
+    // A mode that runs no script would hand back the page without an answer.
+    let output = transcript("https://youtu.be/said?t=9", &["--mode", "http"]);
+    let call = seen.recv().expect("a call");
+    assert_eq!(
+        call["url"],
+        "https://m.youtube.com/supported_browsers?v=said"
+    );
+    assert_eq!(call["request"], "browser");
+    let script = call["execution_scripts"]["/"].as_str().expect("a script");
+    assert!(script.contains("id = 'transcript'"), "{script}");
+    assert_eq!(code(&output), 0);
+    assert_eq!(
+        stdout(&output),
+        "url: https://www.youtube.com/watch?v=said\ntext: 0:05 one &\n1:07 two\n"
+    );
+    // A page that did not run the script is asked for once more. One that says
+    // there is no transcript has answered.
+    for (id, calls, exit, said) in [
+        ("none", 1, 5, "no captions"),
+        ("late", 2, 0, "now"),
+        ("lost", 2, 5, "Ask again"),
+    ] {
+        let output = transcript(id, &["--ndjson"]);
+        let answer = stdout(&output);
+        assert_eq!(code(&output), exit, "{answer}");
+        assert!(answer.contains(said), "{answer}");
+        assert!(
+            answer.contains(&format!("\"attempts\":{calls},")),
+            "{answer}"
+        );
+        assert_eq!(seen.try_iter().count(), calls, "{id}");
+    }
+    // The second time is one of the calls a page may take.
+    let output = transcript("lost", &["--attempts", "1"]);
+    assert_eq!(code(&output), 5);
+    assert_eq!(seen.try_iter().count(), 1);
+}
+
+/// A slow link does not hold back the ones after it, and the answers still come
+/// in the order of the links. A budget cannot be kept by calls that go out
+/// together, so under one they go out one by one.
+#[test]
+fn reach_reads_links_together_and_answers_in_their_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let links: Vec<String> = (0..6).map(|n| format!("https://example.com/{n}")).collect();
+    // How many calls had come in when the first link was answered.
+    let run = |extra: &[&str], patience: Duration| {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let at_first = Arc::clone(&seen);
+        let base = stub_each(move |call, arrived| {
+            let url = call["url"].as_str().unwrap_or_default().to_string();
+            if url.ends_with("/0") {
+                let until = Instant::now() + patience;
+                while arrived.load(Ordering::SeqCst) < 6 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                at_first.store(arrived.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            let mut page = served(serde_json::json!({ "markdown": format!("# {url}") }));
+            page["url"] = serde_json::json!(url);
+            page
+        });
+        let mut args = vec!["reach", "read", "--ndjson"];
+        args.extend(links.iter().map(String::as_str));
+        args.extend(extra);
+        let output = run_against(&base, &args);
+        assert_eq!(code(&output), 0, "{}", stdout(&output));
+        let answered: Vec<String> = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a record"))
+            .filter(|record| record["type"] == "page")
+            .map(|record| {
+                record["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace("# ", "")
+            })
+            .collect();
+        assert_eq!(answered, links);
+        seen.load(Ordering::SeqCst)
+    };
+    assert_eq!(run(&[], Duration::from_secs(20)), 6);
+    assert_eq!(run(&["--budget", "1000"], Duration::from_millis(300)), 1);
+}
+
+/// The calls were made and paid for, so what they cost is said even when there
+/// is nowhere to write what they brought.
+#[test]
+fn reach_reports_the_cost_when_an_answer_cannot_be_written() {
+    let base = stub_each(|call, _| {
+        let check = call["url"].as_str().unwrap_or_default().ends_with("/check");
+        if check {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        let text = if check {
+            "Verify you are human"
+        } else {
+            "# Read"
+        };
+        let mut page = served(serde_json::json!({ "markdown": text }));
+        page["url"] = call["url"].clone();
+        page
+    });
+    let dir = std::env::temp_dir().join(format!("spider-agent-reach-dir-{}", std::process::id()));
+    let place = dir.to_string_lossy().to_string();
+    let read = |links: &[&str]| {
+        let args = [&["reach", "read", "--output-dir", &place, "--mkdir"], links].concat();
+        run_against(&base, &args)
+    };
+    let links: Vec<String> = (0..12)
+        .map(|n| format!("https://example.com/{n}"))
+        .collect();
+    let links: Vec<&str> = links.iter().map(String::as_str).collect();
+    assert_eq!(code(&read(&links[..1])), 0);
+    // The ones on their way were waited for. No other went out, and one that
+    // came back as a check was not asked for again.
+    for (links, calls) in [
+        (&links[..], ", 8 calls, "),
+        (&[links[0], "https://example.com/check"], ", 2 calls, "),
+    ] {
+        let output = read(links);
+        let said = String::from_utf8_lossy(&output.stderr).to_string();
+        assert_eq!(code(&output), 7, "{said}");
+        assert!(said.contains("already there"), "{said}");
+        assert!(said.contains(calls), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A search that matches nothing was answered, and a program can tell it from
+/// one that failed.
+#[test]
+fn reach_says_when_a_search_matched_nothing() {
+    let base = stub_each(|_, _| served(r#"{"hits":[]}"#));
+    let args = ["reach", "hackernews", "search", "no such words"];
+    let output = run_against(&base, &args);
+    assert_eq!(code(&output), 0);
+    assert_eq!(stdout(&output), "No story matches these words.\n");
+    let output = run_against(&base, &[&args[..], &["--json"]].concat());
+    let page = &document(&output)["items"][0];
+    assert_eq!(page["content"], "records");
+    assert_eq!(page["records"], serde_json::json!([]));
+    assert!(page["body"].is_null(), "{page}");
+    assert_eq!(page["note"], "No story matches these words.");
+}
+
+/// A list that comes as markdown keeps whole entries under a limit, and a cap
+/// on tokens is on what is left of it.
+#[test]
+fn reach_keeps_a_limit_on_a_list_that_is_markdown() {
+    let base = stub_each(|_, _| {
+        let list: Vec<String> = (1..=5)
+            .map(|n| format!("* ### [Issue {n}](https://github.com/a/b/issues/{n})\nopened by ann"))
+            .collect();
+        served(serde_json::json!({ "markdown": list.join("\n") }))
+    });
+    let read = |more: &[&str]| {
+        let args = ["reach", "github", "issues", "a/b", "--json"];
+        let output = run_against(&base, &[&args[..], more].concat());
+        let page = document(&output)["items"][0].clone();
+        assert_eq!(code(&output), 0, "{page}");
+        page["body"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(read(&[]).matches("### ").count(), 5);
+    let two = read(&["--limit", "2"]);
+    assert_eq!(two.matches("### ").count(), 2, "{two}");
+    assert!(two.ends_with("opened by ann"), "{two}");
+    let cut = read(&["--limit", "2", "--max-tokens", "60"]);
+    assert!(
+        cut.contains("[truncated ") && cut.len() < two.len(),
+        "{cut}"
+    );
+
+    for (args, says) in [
+        (
+            &["reach", "github", "issues", "a/b", "--limit", "0"][..],
+            "0 is not in",
+        ),
+        (
+            &[
+                "reach", "github", "issues", "a/b", "--limit", "2", "--ip", "mine",
+            ],
+            "as text",
+        ),
+        (
+            &["reach", "x", "post", "https://x.com/NASA"],
+            "x.com/*/status/*",
+        ),
+    ] {
+        let output = run_against(&base, args);
+        assert_eq!(code(&output), 2, "{args:?}");
+        let said = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(said.contains(says), "{args:?}: {said}");
+    }
+}
+
+/// A site can answer 200 with a page that has none of what was asked for.
+#[test]
+fn reach_refuses_a_page_without_its_facts() {
+    let link = "https://www.reddit.com/r/rust/comments/abc/";
+    for (page, reason) in [
+        ("<p>Not supported post</p>", "came back without its content"),
+        ("<p>Prove your humanity</p>", "sign-in page or a check"),
+    ] {
+        let base = stub_each(move |_, _| served(page));
+        let output = run_against(&base, &["reach", "read", link, "--ndjson"]);
+        assert_eq!(code(&output), 5, "{}", stdout(&output));
+        let text = stdout(&output);
+        let error: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("a record")).expect("a record");
+        assert_eq!(error["type"], "error", "{text}");
+        let said = error["message"].as_str().unwrap_or_default();
+        assert!(said.contains(link) && said.contains(reason), "{text}");
+        assert!(!text.contains("\"type\":\"page\""), "{text}");
+    }
+}
+
+/// A site can send a link on to another address. The answer keeps the link that
+/// was given, so a caller with a list can match the two.
+#[test]
+fn reach_answers_for_the_link_given_when_the_site_sends_it_on() {
+    let base = stub_each(|call, _| {
+        let url = call["url"].as_str().unwrap_or_default();
+        let mut page = served(serde_json::json!({ "markdown": "# Read" }));
+        page["url"] = serde_json::json!(url.replace("/old", "/new"));
+        page
+    });
+    let output = run_against(
+        &base,
+        &[
+            "reach",
+            "read",
+            "https://example.com/old",
+            "https://example.com/a",
+            "--json",
+        ],
+    );
+    let items = document(&output)["items"].clone();
+    assert_eq!(code(&output), 0, "{items}");
+    assert_eq!(items[0]["url"], "https://example.com/old");
+    assert_eq!(items[0]["read_from"], "https://example.com/new");
+    assert_eq!(items[1]["url"], "https://example.com/a");
+    assert!(items[1].get("read_from").is_none(), "{items}");
+}
+
+/// LinkedIn refuses with 999, which no other site uses. It is a refusal like
+/// 403, so the page is asked for another way before the reader is told no.
+#[test]
+fn reach_asks_another_way_when_linkedin_refuses() {
+    use std::sync::atomic::Ordering;
+
+    let link = "https://www.linkedin.com/in/ann/";
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, arrived| {
+        let _ = sender.send(call.clone());
+        if arrived.load(Ordering::SeqCst) > 1 {
+            return served("<script type=\"application/ld+json\">{\"@type\":\"Person\",\"name\":\"Ann\"}</script>");
+        }
+        let mut page = served("");
+        page["status"] = serde_json::json!(999);
+        page
+    });
+    let output = run_against(&base, &["reach", "read", link, "--json"]);
+    let page = &document(&output)["items"][0];
+    assert_eq!(code(&output), 0, "{page}");
+    assert_eq!(page["records"][0]["name"], "Ann");
+    let calls: Vec<serde_json::Value> = seen.try_iter().collect();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1], "the same call was sent again");
+
+    // Refused every way there is, the answer names what the site said.
+    let base = stub_each(|_, _| {
+        let mut page = served("");
+        page["status"] = serde_json::json!(999);
+        page
+    });
+    let output = run_against(&base, &["reach", "read", link, "--json"]);
+    let error = &document(&output)["items"][0];
+    assert_eq!(code(&output), 5, "{error}");
+    let said = error["message"].as_str().unwrap_or_default();
+    assert!(said.contains("target status 999"), "{said}");
+}
+
+/// A link to a page that is known not to load costs nothing and does not stop
+/// the ones around it.
+#[test]
+fn reach_sends_nothing_for_a_page_known_not_to_load() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call["url"].clone());
+        served(serde_json::json!({ "markdown": "# Read" }))
+    });
+    let output = run_against(
+        &base,
+        &[
+            "reach",
+            "read",
+            "https://www.tiktok.com/@ann/video/1",
+            "https://example.com/b",
+            "--json",
+        ],
+    );
+    let items = document(&output)["items"].clone();
+    assert_eq!(code(&output), 5, "{items}");
+    assert_eq!(items[0]["type"], "error");
+    let reason = items[0]["message"].as_str().unwrap_or_default();
+    assert!(reason.contains("nothing was spent"), "{reason}");
+    assert!(reason.contains("reach tiktok with profile"), "{reason}");
+    assert_eq!(items[1]["body"], "# Read");
+    assert_eq!(seen.recv().expect("a call"), "https://example.com/b");
+    assert!(seen.try_recv().is_err(), "the closed page was asked for");
+}
+
+/// A cap on tokens drops whole entries from the end of a list. What is left is
+/// still data, and the answer says how many went.
+#[test]
+fn reach_keeps_whole_records_under_a_token_cap() {
+    let base = stub_each(|_, _| {
+        let topics: Vec<serde_json::Value> = (0..5)
+            .map(|n| {
+                serde_json::json!({
+                    "title": format!("Topic {n}"),
+                    "member": { "username": "ann" },
+                    "created": 1_798_671_600,
+                    "url": format!("https://www.v2ex.com/t/{n}"),
+                    "content": "word ".repeat(200),
+                })
+            })
+            .collect();
+        served(serde_json::Value::from(topics).to_string())
+    });
+    let titles = |args: &[&str]| {
+        let output = run_against(&base, args);
+        let page = document(&output)["items"][0].clone();
+        assert_eq!(code(&output), 0, "{page}");
+        let titles: Vec<String> = page["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .map(|one| one["title"].as_str().unwrap_or_default().to_string())
+            .collect();
+        (titles, page)
+    };
+    let (all, page) = titles(&["reach", "v2ex", "hot", "--json"]);
+    assert_eq!(all.len(), 5);
+    assert_eq!(page["records"][0]["posted"], "2026-12-30T23:00:00Z");
+    assert!(page.get("left_out").is_none());
+    let (some, page) = titles(&["reach", "v2ex", "hot", "--json", "--max-tokens", "800"]);
+    assert!(!some.is_empty() && some.len() < 5, "{some:?}");
+    assert_eq!(some, all[..some.len()]);
+    assert_eq!(page["left_out"], 5 - some.len());
+    let (two, _) = titles(&["reach", "v2ex", "hot", "--json", "--limit", "2"]);
+    assert_eq!(two, all[..2]);
+}
+
+/// An engine is free to answer a search for one site with pages of another.
+#[test]
+fn reach_keeps_a_site_search_on_its_site() {
+    let found = |urls: &'static [&'static str]| {
+        stub_each(move |call, _| {
+            assert!(
+                call["search"]
+                    .as_str()
+                    .is_some_and(|query| query.starts_with("site:reddit.com ")),
+                "{call}"
+            );
+            let results: Vec<serde_json::Value> = urls
+                .iter()
+                .map(|url| serde_json::json!({ "url": url, "title": "T", "description": "D" }))
+                .collect();
+            serde_json::json!({ "content": results })
+        })
+    };
+    let args = ["reach", "reddit", "search", "async", "rust", "--json"];
+    let base = found(&[
+        "https://example.com/reddit.com/r/rust",
+        "https://www.reddit.com/r/rust/comments/a/",
+        "https://notreddit.com/r/rust",
+    ]);
+    let output = run_against(&base, &args);
+    let found_ = document(&output);
+    let items = found_["items"].as_array().expect("items");
+    assert_eq!(code(&output), 0, "{found_}");
+    assert_eq!(items.len(), 1, "{found_}");
+    assert_eq!(items[0]["url"], "https://www.reddit.com/r/rust/comments/a/");
+    assert_eq!(items[0]["channel"], "reddit");
+
+    let output = run_against(&found(&["https://example.com/a"]), &args);
+    let found_ = document(&output);
+    assert_eq!(code(&output), 1, "{found_}");
+    let message = found_["items"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("no page on ") && message.contains("reddit.com"),
+        "{found_}"
+    );
 }

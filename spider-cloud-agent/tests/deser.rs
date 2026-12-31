@@ -197,7 +197,7 @@ fn the_cache_parameter_reads_and_writes_both_shapes() {
     for value in [
         serde_json::json!(true),
         serde_json::json!(false),
-        serde_json::json!({"max_age": 60000, "allow_stale": true, "skip_browser": false,
+        serde_json::json!({"maxAge": 60000, "allowStale": true, "skipBrowser": false,
                            "period": "2026-09-16T00:00:00Z", "next_year": 1}),
     ] {
         let cache: Cache = serde_json::from_value(value.clone()).unwrap();
@@ -208,7 +208,7 @@ fn the_cache_parameter_reads_and_writes_both_shapes() {
         assert_eq!(serde_json::to_value(params).unwrap()["cache"], value);
     }
     let Cache::Control(control) = serde_json::from_value::<Cache>(serde_json::json!({
-        "max_age": 0, "period": "2026-09-16T00:00:00Z", "next_year": 1
+        "maxAge": 0, "period": "2026-09-16T00:00:00Z", "next_year": 1
     }))
     .unwrap() else {
         panic!("an object is a control")

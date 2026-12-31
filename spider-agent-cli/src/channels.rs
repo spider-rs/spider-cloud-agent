@@ -1,31 +1,53 @@
 //! The channels `reach` knows, read from `channels.json`.
 //!
-//! A channel is data: which addresses belong to it, how to build one from a
-//! name or a query, what to ask for, and whether it loads from Spider's
-//! addresses at all. Nothing here fetches, and nothing asks a model.
+//! A channel is data: which links belong to it, how to build one from a name
+//! or a query, where the content is read from, what to ask for, and whether it
+//! loads from Spider's addresses at all. Nothing here fetches, and nothing
+//! asks a model.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 use serde::Deserialize;
+use serde_json::Value;
 use url::Url;
+
+use crate::readers::{self, Reader, Record};
 
 /// The table, compiled in so the binary and its documentation agree.
 const TABLE: &str = include_str!("channels.json");
 
 /// Pages that say no while answering 200.
 ///
-/// Checked on short bodies only. An article that quotes one of these lines is
-/// longer than any of the walls that carry it.
-const WALLS: [&str; 10] = [
+/// Checked on short bodies, on a page that has one of them for its title, and
+/// on a page that held none of what its reader looks for. An article that
+/// quotes one of these lines is longer than most of the walls that carry it.
+const WALLS: [&str; 17] = [
     "Prove your humanity",
     "blocked by network security",
     "JavaScript is not available",
     "Before you continue to Google",
+    "Before you continue to Google Search",
     "Before you continue to YouTube",
     "Verify you are human",
     "Checking your browser before accessing",
     "Enable JavaScript and cookies to continue",
     "The request was rejected because of the bilibili",
     "Sign in to confirm you",
+    "Login \u{2022} Instagram",
+    "Welcome back to Instagram. Sign in",
+    // The same page in any other language.
+    "rel=\"canonical\" href=\"https://www.instagram.com/accounts/login/\"",
+    "Sign Up | LinkedIn",
+    "LinkedIn Login, Sign in | LinkedIn",
+    "Sign in to search code on GitHub",
 ];
+
+/// What to say about each of them.
+const WALLED: &str = "the site answered with a sign-in page or a check instead of the page";
+
+/// What asks YouTube for a video's transcript.
+const YOUTUBE_TRANSCRIPT: &str = include_str!("youtube_transcript.js");
 
 /// The longest body a wall is looked for in, in bytes.
 const WALL_BYTES: usize = 3_000;
@@ -38,15 +60,22 @@ pub struct Action {
     pub channel: String,
     /// The action's name, as typed.
     pub action: String,
-    /// Hosts whose addresses this action reads.
+    /// The shapes of the links it reads, such as `x.com/*/status/*`. A star
+    /// stands for one segment, for the rest of one, or for the value of a
+    /// query's field.
     #[serde(default)]
-    pub hosts: Vec<String>,
-    /// Path shapes it reads. A star stands for one segment, or its rest.
-    #[serde(default)]
-    pub paths: Vec<String>,
-    /// How an address is built from what the caller typed.
+    pub links: Vec<String>,
+    /// How the page's address is built from what the caller typed. `{}` is a
+    /// name, `{q}` is a query, and `{place}` is what follows the first comma of
+    /// one, as in "nurse, Austin, TX".
     #[serde(default)]
     pub url: Option<String>,
+    /// Where Spider reads the page's content, when that is another address of
+    /// the same site. `{id}` is what the last star of the link stands for,
+    /// `{path}` is the path up to there, and `{rest}` is all of the link after
+    /// its host, escaped.
+    #[serde(default)]
+    pub from: Option<String>,
     /// How a web query is built, for an action a search answers.
     #[serde(default)]
     pub search: Option<String>,
@@ -56,18 +85,40 @@ pub struct Action {
     /// The metadata field without which there is no answer.
     #[serde(default)]
     pub needs: Option<String>,
-    /// `browser` when plain HTTP returns an empty shell.
+    /// `http` when a browser adds nothing but its cost.
     #[serde(default)]
-    pub mode: Option<String>,
-    /// Lines that mean this site did not answer, beside the shared ones.
+    pub mode: Option<Mode>,
+    /// What runs in the page before it is read, which takes a browser.
     #[serde(default)]
-    pub walls: Vec<String>,
+    pub script: Option<Script>,
+    /// A cookie the page is asked for with, such as the one that says no to
+    /// the optional cookies YouTube asks about before it shows anything.
+    #[serde(default)]
+    pub cookies: Option<String>,
+    /// What takes the facts out of the page.
+    #[serde(default)]
+    pub reader: Option<Reader>,
     /// A piece of every real answer, such as the link to a video in a list of
     /// videos. It holds in any language, which a line of text does not.
     #[serde(default)]
     pub proof: Option<String>,
-    /// The fields to print for each record, when the site answers with a JSON
-    /// list. A dot reaches into a nested object.
+    /// The line the answer begins below, on a page that puts menus above it.
+    #[serde(default)]
+    pub begins: Option<String>,
+    /// What marks the line an entry begins at, in a list read as markdown: a
+    /// piece of every entry's link, or the mark of a heading.
+    #[serde(default)]
+    pub entry: Option<String>,
+    /// Where the records are in a JSON answer. A dot reaches into a nested
+    /// object.
+    #[serde(default)]
+    pub list: Option<String>,
+    /// What a JSON answer with nothing in its list says. Without it, such an
+    /// answer is a page that did not load.
+    #[serde(default)]
+    pub empty: Option<String>,
+    /// The facts of each record in a JSON answer, as `name=field`, as
+    /// `name=text with {field} in it`, or as a field that keeps its name.
     #[serde(default)]
     pub rows: Vec<String>,
     /// What a list page leaves out: `images` for the address of each picture,
@@ -82,14 +133,49 @@ pub struct Action {
     pub argument: bool,
     /// Whether it loads when the browser leaves from Spider's addresses.
     pub spider_ip: bool,
+    /// Whether the rest of the site loads when this does not, so a link that no
+    /// row knows is still sent out.
+    #[serde(default)]
+    pub alone: bool,
     /// What it does, for a person.
     pub about: String,
+    /// What the answer leaves out, when a reader would not expect it.
+    #[serde(default)]
+    pub note: Option<String>,
     /// Something to try.
     pub example: String,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// How a page is fetched, when the table fixes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Http,
+}
+
+/// The scripts a page can be read with. Each leaves what it found on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Script {
+    YoutubeTranscript,
+}
+
+impl Script {
+    pub fn source(self) -> &'static str {
+        match self {
+            Script::YoutubeTranscript => YOUTUBE_TRANSCRIPT,
+        }
+    }
+}
+
+/// The parts of a link that a source is built from.
+struct Fit {
+    id: String,
+    path: String,
 }
 
 /// One markdown link or picture.
@@ -101,6 +187,12 @@ struct Link<'a> {
 }
 
 impl<'a> Link<'a> {
+    /// The link a line is made of, when there is nothing else on it.
+    fn alone(line: &'a str) -> Option<Link<'a>> {
+        let line = line.trim();
+        Link::at(line, 0).filter(|link| link.end == line.len())
+    }
+
     /// The link whose opening bracket is at `open`.
     fn at(text: &'a str, open: usize) -> Option<Link<'a>> {
         let close = pair(text, open, b'[', b']')?;
@@ -158,6 +250,19 @@ pub fn all() -> Vec<Action> {
     serde_json::from_str(TABLE).unwrap_or_default()
 }
 
+/// A channel's name as the table has it, for one typed the way its site is
+/// written, such as "Hacker News".
+pub fn channel_name(typed: &str) -> String {
+    let letters = typed.chars().filter(|one| !one.is_whitespace());
+    letters.collect::<String>().to_ascii_lowercase()
+}
+
+/// Whether a link is on one of a channel's sites, whatever page it is.
+pub fn on_channel(channel: &str, url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    hosts(channel).iter().any(|known| on_host(host, known))
+}
+
 /// The action a channel and a name stand for.
 pub fn named(channel: &str, action: &str) -> Option<Action> {
     all()
@@ -165,35 +270,47 @@ pub fn named(channel: &str, action: &str) -> Option<Action> {
         .find(|one| one.channel == channel && one.action == action)
 }
 
-/// The action that reads an address: the first whose host and path match, and
-/// the plain web read when none does.
-pub fn for_url(url: &Url) -> Option<Action> {
+/// The action that reads a link: the first with a shape for it, and the plain
+/// web read when there is none. The table is the caller's, so a long list of
+/// links parses it once.
+pub fn for_url(table: &[Action], url: &Url) -> Option<Action> {
+    table
+        .iter()
+        .find(|one| one.links.iter().any(|shape| fit(shape, url).is_some()))
+        .cloned()
+        .or_else(|| site(table, url.host_str().unwrap_or_default()))
+        .or_else(|| web(table, url))
+}
+
+/// Any page as it is, asked for the way its site takes it.
+pub fn web(table: &[Action], url: &Url) -> Option<Action> {
+    // A site that asks about its cookies does so on every page.
     let host = url.host_str().unwrap_or_default();
-    let path = url.path().trim_end_matches('/');
-    all()
-        .into_iter()
-        .find(|one| {
-            one.hosts.iter().any(|known| on_host(host, known))
-                && one.paths.iter().any(|shape| matches(shape, path))
-        })
-        .or_else(|| site(host))
-        .or_else(|| named("web", "read"))
+    let on_site = |one: &&Action| {
+        one.cookies.is_some() && one.links.iter().any(|shape| on_host(host, host_of(shape)))
+    };
+    Some(Action {
+        cookies: table
+            .iter()
+            .find(on_site)
+            .and_then(|one| one.cookies.clone()),
+        ..named("web", "read")?
+    })
 }
 
 /// A page of a known site that no action describes.
 ///
 /// It keeps the site's reachability, so an odd address on a site that refuses
 /// Spider's addresses is not sent out to be paid for and refused.
-fn site(host: &str) -> Option<Action> {
-    let known = all()
-        .into_iter()
-        .find(|one| !one.spider_ip && one.hosts.iter().any(|known| on_host(host, known)))?;
+fn site(table: &[Action], host: &str) -> Option<Action> {
+    let known = table.iter().find(|one| {
+        let closed = !one.spider_ip && !one.alone;
+        closed && one.links.iter().any(|shape| on_host(host, host_of(shape)))
+    })?;
     Some(Action {
         action: "read".to_string(),
         url: Some("{}".to_string()),
-        goal: None,
-        needs: None,
-        ..known
+        ..known.clone()
     })
 }
 
@@ -205,48 +322,114 @@ pub fn on_host(host: &str, known: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
-/// Whether a path has a shape. Segments past the end of the shape are allowed
-/// only when the shape ends in a star.
-fn matches(shape: &str, path: &str) -> bool {
+/// The host a link's shape begins with.
+fn host_of(shape: &str) -> &str {
+    shape.split(['/', '?']).next().unwrap_or(shape)
+}
+
+/// The parts of a link that has a shape, or nothing when it has another.
+fn fit(shape: &str, url: &Url) -> Option<Fit> {
+    let host = host_of(shape);
+    if !on_host(url.host_str()?, host) {
+        return None;
+    }
+    let shape = shape.get(host.len()..)?;
+    let (shape, field) = match shape.split_once('?') {
+        Some((shape, query)) => (shape, query.strip_suffix("=*")),
+        None => (shape, None),
+    };
+    let path = url.path().trim_end_matches('/');
+    let star = matches(shape, path)?;
+    let id = match field {
+        Some(field) => {
+            let (_, value) = url.query_pairs().find(|(name, _)| name == field)?;
+            escaped(&value)
+        }
+        // A path may hold two marks that mean something else in a query.
+        None => path
+            .get(star.clone())?
+            .replace('&', "%26")
+            .replace('+', "%2B"),
+    };
+    Some(Fit {
+        id,
+        path: path.get(..star.end)?.to_string(),
+    })
+}
+
+/// Text for one part of an address, in its path or its query.
+fn escaped(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
+/// What the last star of a shape stands for in a path, when the path has that
+/// shape. Segments past the end of the shape are allowed only when the shape
+/// ends in a star.
+fn matches(shape: &str, path: &str) -> Option<std::ops::Range<usize>> {
+    let mut at = 0;
+    let mut have = path
+        .split('/')
+        .map(|part| {
+            let from = at;
+            at += part.len() + 1;
+            (from, part)
+        })
+        .skip(1)
+        .filter(|(_, part)| !part.is_empty());
     let mut want = shape.split('/').skip(1).peekable();
-    let mut have = path.split('/').skip(1).filter(|part| !part.is_empty());
+    let mut star = path.len()..path.len();
     let mut open = false;
     while let Some(part) = want.next() {
-        let Some(got) = have.next() else { return false };
-        let fits = match part.strip_suffix('*') {
-            Some(start) => got.starts_with(start),
-            None => got == part,
-        };
-        if !fits {
-            return false;
+        let (from, got) = have.next()?;
+        match part.strip_suffix('*') {
+            Some(start) if got.len() > start.len() && got.starts_with(start) => {
+                star = from + start.len()..from + got.len();
+            }
+            None if got == part => {}
+            _ => return None,
         }
         open = want.peek().is_none() && part == "*" && shape.matches('/').count() > 2;
     }
-    open || have.next().is_none()
+    (open || have.next().is_none()).then_some(star)
 }
 
 impl Action {
-    /// The address this action reads for what the caller typed.
+    /// The page this action is about, for what the caller typed.
     ///
-    /// A whole address is taken as it is, as long as it is on this channel. A
-    /// name fills the template, with everything but its slashes escaped, so
-    /// nothing typed can move the request to another host.
+    /// A whole address is taken as it is, as long as it is one this action
+    /// reads. A name fills the template, with everything but its slashes
+    /// escaped, so nothing typed can move the request to another host.
     pub fn address(&self, typed: &str) -> Result<Url, String> {
         let typed = typed.trim();
-        if let Ok(url) = Url::parse(typed) {
+        let hosts = hosts(&self.channel);
+        let ours = |host: &str| hosts.iter().any(|known| on_host(host, known));
+        // A person leaves the scheme off, and a name has no host in front.
+        let host = typed.split(['/', '?']).next().unwrap_or_default();
+        let link = if ours(&host.to_ascii_lowercase()) {
+            Url::parse(&format!("https://{typed}"))
+        } else {
+            Url::parse(typed)
+        };
+        if let Ok(url) = link {
             if matches!(url.scheme(), "http" | "https") {
-                let ours = self.channel == "web"
-                    || hosts(&self.channel)
-                        .iter()
-                        .any(|known| on_host(url.host_str().unwrap_or_default(), known));
-                return if ours && !self.rows.is_empty() {
-                    self.record(&url)
-                } else if ours {
+                return if self.channel == "web" {
+                    Ok(url)
+                } else if !ours(url.host_str().unwrap_or_default()) {
+                    Err(format!("{url} is not on {}", self.channel))
+                } else if self.links.iter().any(|shape| fit(shape, &url).is_some()) {
                     Ok(url)
                 } else {
-                    Err(format!("{url} is not on {}", self.channel))
+                    Err(self.other(&url))
                 };
             }
+        }
+        if !self.argument && !typed.is_empty() {
+            return Err(format!(
+                "{} {} takes nothing to look up",
+                self.channel, self.action
+            ));
         }
         let template = self
             .url
@@ -258,16 +441,26 @@ impl Action {
                 self.channel, self.action, self.example
             ));
         }
-        let name = typed.trim_start_matches('@');
-        let query: String = url::form_urlencoded::byte_serialize(typed.as_bytes()).collect();
+        let name = typed.trim_start_matches(['@', '/', '#']);
+        // "r/rust" names the same thing as "rust", because the r is already in
+        // the address.
+        let before = template.split("{}").next().unwrap_or_default();
+        let before = before.trim_end_matches('/').rsplit('/').next();
+        let name = before
+            .and_then(|part| name.strip_prefix(part)?.strip_prefix('/'))
+            .unwrap_or(name);
+        // A site that asks for a place fills in the reader's own when it gets
+        // none, which here is wherever the remote browser is.
+        let (query, place) = match typed.split_once(',') {
+            Some((query, place)) if template.contains("{place}") => (query, place.trim()),
+            _ => (typed, ""),
+        };
+        let place = if place.is_empty() { "Worldwide" } else { place };
+        let query: String = url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
         let path: String = name
             .split('/')
             .filter(|part| !matches!(*part, "" | "." | ".."))
-            .map(|part| {
-                url::form_urlencoded::byte_serialize(part.as_bytes())
-                    .collect::<String>()
-                    .replace('+', "%20")
-            })
+            .map(escaped)
             .collect::<Vec<_>>()
             .join("/");
         if self.argument && path.is_empty() {
@@ -276,27 +469,66 @@ impl Action {
                 self.channel, self.action, self.example
             ));
         }
-        let address = template.replace("{q}", &query).replace("{}", &path);
+        let address = template
+            .replace("{place}", &escaped(place))
+            .replace("{q}", &query)
+            .replace("{}", &path);
         Url::parse(&address).map_err(|error| format!("{address} is not an address: {error}"))
     }
 
-    /// The data address behind a page's link, for a site that publishes one.
+    /// What to say about a link on this channel that another action reads.
+    fn other(&self, url: &Url) -> String {
+        let shape = self
+            .links
+            .first()
+            .map(|shape| format!(", which reads links like {shape}"))
+            .unwrap_or_default();
+        format!(
+            "{url} is not a link for {} {}{shape}. spider-agent reach read takes any link and picks the action",
+            self.channel, self.action
+        )
+    }
+
+    /// Where Spider reads a page's content, which is the page itself unless
+    /// the table names another place.
     ///
-    /// Only a number crosses over, so a link cannot shape the request.
-    fn record(&self, link: &Url) -> Result<Url, String> {
-        let id = link
-            .path_segments()
-            .into_iter()
-            .flatten()
-            .find(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .ok_or_else(|| format!("{link} has no number to look up"))?;
-        self.address(id)
+    /// Only the parts of the link that its shape describes cross over, and the
+    /// host is the table's, so a link cannot send the request anywhere else.
+    pub fn source(&self, page: &Url) -> Result<Url, String> {
+        let Some(from) = &self.from else {
+            return Ok(page.clone());
+        };
+        let mut address = from.clone();
+        if from.contains('{') {
+            let fit = self.links.iter().find_map(|shape| fit(shape, page));
+            let fit = fit.ok_or_else(|| self.other(page))?;
+            let rest = match page.query() {
+                Some(query) => format!("{}?{query}", page.path()),
+                None => page.path().to_string(),
+            };
+            address = from
+                .replace("{id}", &fit.id)
+                .replace("{path}", &fit.path)
+                .replace("{rest}", &escaped(&rest));
+        }
+        Url::parse(&address).map_err(|error| format!("{address} is not an address: {error}"))
+    }
+
+    /// The page from where its answer begins, under the page's own title. All
+    /// of it, when it has no such line.
+    pub fn begun<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let below = self.begins.as_deref().and_then(|mark| {
+            let (_, below) = text.split_once(&format!("\n{mark}\n"))?;
+            Some(format!("{}\n{below}", text.lines().next()?))
+        });
+        below.map_or(Cow::Borrowed(text), Cow::Owned)
     }
 
     /// A list page without what an agent would pay to read and not use.
     ///
-    /// A picture keeps its caption. Markup that does not close is left as it
-    /// came.
+    /// A picture keeps its caption, and an entry that is linked by its picture
+    /// and again by its title is kept once. Markup that does not close is left
+    /// as it came.
     pub fn leaned(&self, text: &str) -> Option<String> {
         let titles = self.lean.as_deref()? == "titles";
         let mut out = String::with_capacity(text.len());
@@ -323,33 +555,143 @@ impl Action {
             }
         }
         out.push_str(cut(text, at..text.len()));
-        Some(out)
+        let mut lines = String::with_capacity(out.len());
+        let mut before: Option<Link<'_>> = None;
+        for line in out.split_inclusive('\n') {
+            let link = Link::alone(line);
+            let pair = link.as_ref().zip(before.as_ref());
+            let twice = pair.is_some_and(|(link, before)| {
+                let title = link.label.trim_start_matches(['#', ' ']);
+                link.target == before.target && before.label.contains(title)
+            });
+            // A menu leaves bullets with nothing after them.
+            if twice || line.trim() == "*" {
+                continue;
+            }
+            before = link;
+            lines.push_str(line);
+        }
+        Some(lines)
     }
 
-    /// The records of a JSON list as text, one block each.
-    pub fn listed(&self, body: &str) -> Result<String, &'static str> {
-        let records: Vec<serde_json::Value> =
-            serde_json::from_str(body).map_err(|_| "the site did not answer with its list")?;
-        let blocks: Vec<String> = records
-            .iter()
-            .map(|one| {
-                self.rows
-                    .iter()
-                    .filter_map(|name| {
-                        let found = name.split('.').try_fold(one, |at, key| at.get(key))?;
-                        let text = match found {
-                            serde_json::Value::String(text) => text.trim().replace('\r', ""),
-                            serde_json::Value::Null => String::new(),
-                            other => other.to_string(),
-                        };
-                        (!text.is_empty()).then_some(text)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .filter(|block| !block.is_empty())
-            .collect();
-        Ok(blocks.join("\n\n"))
+    /// As much of a list page as holds its first entries. All of it, when the
+    /// table does not say what an entry begins with.
+    ///
+    /// A site can link one entry twice, so entries are told apart by where
+    /// they lead.
+    pub fn listed<'a>(&self, text: &'a str, most: usize) -> &'a str {
+        let Some(mark) = self.entry.as_deref().filter(|_| most < usize::MAX) else {
+            return text;
+        };
+        let mut entries = HashSet::new();
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            let link = line.split_once("](").filter(|_| line.contains(mark));
+            if let Some((_, link)) = link {
+                let new = entries.insert(link.split([')', ' ']).next().unwrap_or(link));
+                if new && entries.len() > most {
+                    return cut(text, 0..at).trim_end();
+                }
+            }
+            at += line.len();
+        }
+        text
+    }
+
+    /// Whether the page is read for its facts, and not handed over as it came.
+    pub fn has_records(&self) -> bool {
+        self.reader.is_some() || !self.rows.is_empty()
+    }
+
+    /// The facts a page states, for an action that reads them. `most` caps the
+    /// entries of a list.
+    pub fn records(&self, page: &str, most: usize) -> Vec<Record> {
+        if let Some(reader) = self.reader {
+            return reader.read(page, most);
+        }
+        let body = readers::answer(page).unwrap_or_default();
+        let Some(found) = self.list_in(&body) else {
+            return Vec::new();
+        };
+        // One record can come back on its own, or in a list of one.
+        let list = found
+            .as_array()
+            .map_or(std::slice::from_ref(found), Vec::as_slice);
+        // What a topic or a video says is on its own page. A reply has none.
+        let linked = list.len() > 1 && self.rows.iter().any(|row| row.starts_with("url"));
+        list.iter()
+            .take(most)
+            .map(|one| self.row(one))
+            .filter(|one| !one.is_empty())
+            .map(|one| if linked { one.linked() } else { one })
+            .collect()
+    }
+
+    /// Why a page has another list on it than the one that was asked for.
+    ///
+    /// YouTube answers for a list that a channel does not have with the
+    /// channel's home page, which shows videos too.
+    pub fn elsewhere(&self, page: &str, asked: &Url) -> Option<String> {
+        let youtube = self.reader == Some(Reader::YoutubeVideos);
+        if !youtube || asked.path().starts_with("/hashtag/") {
+            return None;
+        }
+        let wanted = asked.path().trim_end_matches('/').rsplit('/').next()?;
+        let tabs = readers::youtube_tabs(page);
+        let (open, _) = tabs.iter().find(|(_, open)| *open)?;
+        if open == wanted {
+            return None;
+        }
+        if tabs.iter().any(|(name, _)| name == wanted) {
+            let said = "YouTube answered with another list of this channel than its";
+            return Some(format!("{said} {wanted}. Ask again in a moment"));
+        }
+        let table = all();
+        let read = |name: &&str| {
+            let end = format!("/{name}");
+            let listed = |one: &Action| {
+                one.reader == self.reader && one.links.iter().any(|shape| shape.ends_with(&end))
+            };
+            !matches!(*name, "featured" | "search") && table.iter().any(listed)
+        };
+        let names = tabs.iter().map(|(name, _)| name.as_str());
+        let has: Vec<&str> = names.filter(read).collect();
+        let has = if has.is_empty() {
+            String::new()
+        } else {
+            format!(". It has {}", has.join(", "))
+        };
+        Some(format!("this channel has no {wanted}{has}"))
+    }
+
+    /// The part of a JSON answer the records are in.
+    fn list_in<'a>(&self, body: &'a Value) -> Option<&'a Value> {
+        self.list
+            .as_deref()
+            .map_or(Some(body), |name| dig(body, name))
+    }
+
+    /// What to say when the site answered with a list that has nothing in it,
+    /// for an action where that is an answer.
+    pub fn nothing(&self, page: &str) -> Option<&str> {
+        let said = self.empty.as_deref()?;
+        let body = readers::answer(page)?;
+        let list = self.list_in(&body)?.as_array()?;
+        list.is_empty().then_some(said)
+    }
+
+    fn row(&self, one: &Value) -> Record {
+        self.rows.iter().fold(Record::default(), |record, row| {
+            let (name, field) = row.split_once('=').unwrap_or((row, row));
+            let value = match field.split_once('{').zip(field.split_once('}')) {
+                Some(((before, _), (inside, after))) => inside
+                    .get(before.len() + 1..)
+                    .and_then(|field| dig(one, field)?.as_str())
+                    .map(|part| Value::from(format!("{before}{part}{after}"))),
+                None => dig(one, field).and_then(|value| readers::fact(name, value)),
+            };
+            record.with(name, value)
+        })
     }
 
     /// Whether the answer comes back in the metadata.
@@ -363,12 +705,45 @@ impl Action {
         if text.is_empty() {
             return Some("the page came back empty");
         }
-        if text.len() > WALL_BYTES {
+        let title = text.lines().next().unwrap_or_default().trim();
+        if text.len() > WALL_BYTES && !WALLS.contains(&title) {
             return None;
         }
-        let walled = WALLS.iter().any(|line| text.contains(line))
-            || self.walls.iter().any(|line| text.contains(line.as_str()));
-        walled.then_some("the site answered with a check instead of the page")
+        walled(text).then_some(WALLED)
+    }
+
+    /// Whether the site turned this one request away, or the page was handed
+    /// over before it showed anything. Both come with a 200, and both can go
+    /// another way a moment later. A post that is gone says so every time.
+    ///
+    /// YouTube has something to list for almost any address, so a page of its
+    /// lists with nothing in it is asked for again as well.
+    pub fn turned_away(&self, page: &str) -> bool {
+        if let Some(answered) = self.reader.and_then(|reader| reader.answered(page)) {
+            return !answered;
+        }
+        if self.has_records() {
+            let youtube = self.reader == Some(Reader::YoutubeVideos);
+            let suspect = youtube || walled(page) || readers::blank(page);
+            return suspect && self.records(page, 1).is_empty();
+        }
+        !self.wants_metadata() && self.wall(page).is_some()
+    }
+
+    /// Why a page that stated nothing is not an answer. All of it is looked
+    /// at, because a page of markup is long whatever it says.
+    pub fn missing(&self, page: &str) -> &'static str {
+        if page.trim().is_empty() || readers::blank(page) {
+            "the page came back empty"
+        } else if walled(page) {
+            WALLED
+        } else {
+            match self.reader.and_then(|reader| reader.answered(page)) {
+                Some(true) => "YouTube shows no transcript for this video. It may have no captions, or be private or removed",
+                Some(false) => "the page came back without its transcript. Ask again in a moment",
+                None => "the page came back without its content. It may be private, removed or mistyped",
+            }
+        }
     }
 
     /// Why a page with its links kept is not an answer, when it is not one.
@@ -383,12 +758,23 @@ impl Action {
     }
 }
 
+/// Whether a page carries a line that only a wall has.
+fn walled(page: &str) -> bool {
+    WALLS.iter().any(|line| page.contains(line))
+}
+
+/// The value a dotted name reaches in nested objects.
+fn dig<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    name.split('.').try_fold(value, |at, key| at.get(key))
+}
+
 /// Every host a channel reads.
 pub fn hosts(channel: &str) -> Vec<String> {
     let mut found: Vec<String> = all()
         .into_iter()
         .filter(|one| one.channel == channel)
-        .flat_map(|one| one.hosts)
+        .flat_map(|one| one.links)
+        .map(|shape| host_of(&shape).to_string())
         .collect();
     found.sort();
     found.dedup();
@@ -401,7 +787,7 @@ mod tests {
     use super::*;
 
     fn pick(address: &str) -> String {
-        let one = for_url(&Url::parse(address).unwrap()).unwrap();
+        let one = for_url(&all(), &Url::parse(address).unwrap()).unwrap();
         format!("{} {}", one.channel, one.action)
     }
 
@@ -419,41 +805,209 @@ mod tests {
         assert_eq!(names.len(), count);
         for one in &table {
             assert!(one.url.is_some() != one.search.is_some(), "{one:?}");
+            assert!(one.reader.is_none() || one.rows.is_empty(), "{one:?}");
+            // A script takes a browser, and a reader for what it leaves.
+            let runs = one.mode.is_none() && one.reader.is_some();
+            assert!(one.script.is_none() || runs, "{one:?}");
+            // A source with a hole in it is filled from a link's shape.
+            let holed = one.from.as_deref().is_some_and(|from| from.contains('{'));
+            assert!(!holed || !one.links.is_empty(), "{one:?}");
+            // A search result is kept by its host.
+            let hosted = one.channel == "web" || !hosts(&one.channel).is_empty();
+            assert!(one.search.is_none() || hosted, "{one:?}");
+        }
+    }
+
+    /// The example is what a person copies, and each one of them has to lead
+    /// to an address.
+    #[test]
+    fn every_example_in_the_table_reads() {
+        for one in all().iter().filter(|one| one.url.is_some()) {
+            let page = one.address(&one.example).unwrap();
+            one.source(&page).unwrap();
         }
     }
 
     #[test]
     fn a_link_picks_its_channel() {
-        for (address, want) in [
-            ("https://github.com/tokio-rs/tokio", "github repo"),
-            ("https://github.com/tokio-rs/tokio/issues", "github issues"),
-            (
-                "https://github.com/tokio-rs/tokio/issues/8083",
-                "github issue",
-            ),
-            ("https://github.com/rust-lang/rust/pull/1", "github pr"),
-            ("https://www.youtube.com/watch?v=abc", "youtube video"),
-            ("https://youtu.be/abc", "youtube video"),
-            ("https://www.youtube.com/@name/videos", "youtube channel"),
-            (
-                "https://www.youtube.com/results?search_query=x",
-                "youtube search",
-            ),
-            (
-                "https://old.reddit.com/r/rust/comments/a1/b/",
-                "reddit thread",
-            ),
-            ("https://www.reddit.com/r/rust/", "reddit subreddit"),
-            ("https://www.reddit.com/user/someone", "reddit read"),
-            ("https://x.com/jack/status/20", "x post"),
-            ("https://x.com/NASA", "x profile"),
-            ("https://news.ycombinator.com/item?id=1", "hackernews item"),
-            ("https://news.ycombinator.com/", "hackernews front"),
-            ("https://example.com/a/b", "web read"),
-            ("https://notx.com/NASA", "web read"),
-            ("https://github.com.example.com/a/b", "web read"),
+        for (want, links) in [
+            ("github repo", "github.com/tokio-rs/tokio"),
+            ("github issues", "github.com/tokio-rs/tokio/issues"),
+            ("github issue", "github.com/tokio-rs/tokio/issues/8083"),
+            ("github pr", "github.com/rust-lang/rust/pull/1 github.com/rust-lang/rust/pull/1/files"),
+            ("github search", "github.com/search?q=rust&type=repositories"),
+            ("youtube video", "www.youtube.com/watch?v=abc youtu.be/abc?t=1 www.youtube.com/shorts/abc m.youtube.com/live/abc"),
+            ("youtube channel", "www.youtube.com/@name www.youtube.com/@name/videos www.youtube.com/channel/UC1 www.youtube.com/c/name www.youtube.com/user/name/videos"),
+            ("youtube tag", "www.youtube.com/hashtag/rust www.youtube.com/hashtag/rust/shorts"),
+            ("youtube list", "www.youtube.com/@name/streams www.youtube.com/@name/search?query=a www.youtube.com/channel/UC1/playlists www.youtube.com/c/name/shows www.youtube.com/user/name/shorts www.youtube.com/@name/courses m.youtube.com/@name/releases/"),
+            ("youtube playlist", "www.youtube.com/playlist?list=PL1"),
+            ("youtube video", "www.youtube.com/watch?v=abc&list=PL1"),
+            ("youtube search", "www.youtube.com/results?search_query=x"),
+            ("reddit comment", "www.reddit.com/r/rust/comments/a1/b/c1/ www.reddit.com/r/rust/comments/a1/comment/c1/?context=3"),
+            ("reddit post", "old.reddit.com/r/rust/comments/a1/b/ www.reddit.com/r/rust/comments/a1"),
+            ("reddit subreddit", "www.reddit.com/r/rust/"),
+            ("reddit thread", "redd.it/a1"),
+            ("reddit read", "www.reddit.com/user/someone www.reddit.com/r/rust/s/a1"),
+            ("x post", "x.com/jack/status/20 twitter.com/jack/status/20/photo/1 x.com/i/web/status/20"),
+            ("x profile", "x.com/NASA"),
+            ("x read", "x.com/NASA/likes"),
+            ("linkedin job", "www.linkedin.com/jobs/view/1 uk.linkedin.com/jobs/view/a-at-b-1"),
+            ("linkedin jobs", "www.linkedin.com/jobs/search?keywords=a www.linkedin.com/jobs/rust-jobs"),
+            ("linkedin company", "www.linkedin.com/company/github/ www.linkedin.com/company/github/posts/?x=1"),
+            ("linkedin school", "www.linkedin.com/school/mit/ www.linkedin.com/school/mit/people/"),
+            ("linkedin profile", "www.linkedin.com/in/ann/"),
+            ("linkedin post", "www.linkedin.com/posts/ann_a www.linkedin.com/feed/update/urn:li:activity:1/"),
+            ("instagram post", "www.instagram.com/p/Ab1/ www.instagram.com/reel/Ab1/ www.instagram.com/nasa/p/Ab1/"),
+            ("instagram profile", "www.instagram.com/nasa/"),
+            ("instagram tag", "www.instagram.com/explore/tags/a/"),
+            ("instagram read", "www.instagram.com/stories/nasa/1/"),
+            ("tiktok profile", "www.tiktok.com/@nasa"),
+            ("tiktok tag", "www.tiktok.com/tag/space"),
+            ("tiktok video", "www.tiktok.com/@nasa/video/1"),
+            ("facebook page", "www.facebook.com/NASA www.facebook.com/profile.php?id=1"),
+            ("facebook post", "www.facebook.com/NASA/posts/1 www.facebook.com/NASA/videos/a/1/ www.facebook.com/watch/?v=1 www.facebook.com/reel/1 m.facebook.com/story.php?story_fbid=1&id=2"),
+            ("facebook group", "www.facebook.com/groups/a"),
+            ("facebook read", "www.facebook.com/events/1/2"),
+            ("hackernews item", "news.ycombinator.com/item?id=1"),
+            ("hackernews front", "news.ycombinator.com/ news.ycombinator.com/?p=2 news.ycombinator.com/newest news.ycombinator.com/from?site=e.org"),
+            ("hackernews search", "hn.algolia.com/?q=rust"),
+            ("bilibili video", "www.bilibili.com/video/BV1NSUCzzEVg/"),
+            ("bilibili hot", "www.bilibili.com/v/popular/all"),
+            ("bilibili search", "search.bilibili.com/all?keyword=rust"),
+            ("v2ex topic", "www.v2ex.com/t/1000000?p=2#reply3"),
+            ("v2ex node", "www.v2ex.com/go/python"),
+            ("v2ex profile", "www.v2ex.com/member/Livid"),
+            ("xueqiu quote", "xueqiu.com/S/SH600519"),
+            ("xiaoyuzhou podcast", "www.xiaoyuzhoufm.com/podcast/a1"),
+            ("xiaoyuzhou episode", "www.xiaoyuzhoufm.com/episode/a1"),
+            ("xiaohongshu note", "www.xiaohongshu.com/explore/a1?xsec_token=b www.xiaohongshu.com/discovery/item/a1 www.rednote.com/explore/a1"),
+            ("xiaohongshu profile", "www.xiaohongshu.com/user/profile/a1"),
+            ("boss jobs", "www.zhipin.com/job_detail/a1.html"),
+            ("web read", "news.ycombinator.com/user?id=a example.com/a/b notx.com/NASA github.com.example.com/a/b www.linkedin.com/pulse/a www.youtube.com/ www.youtube.com/@name/posts"),
         ] {
-            assert_eq!(pick(address), want, "{address}");
+            for link in links.split(' ') {
+                assert_eq!(pick(&format!("https://{link}")), want, "{link}");
+            }
+        }
+    }
+
+    /// What is typed, the page it stands for, and where that page is read.
+    #[test]
+    fn a_page_is_read_where_its_site_publishes_it() {
+        for (name, typed, page, from) in [
+            ("x post", "twitter.com/jack/status/20/photo/1?s=20", "https://twitter.com/jack/status/20/photo/1?s=20", "https://publish.x.com/oembed?omit_script=1&url=https%3A%2F%2Fx.com%2Fi%2Fstatus%2F20"),
+            ("x post", "20", "https://x.com/i/status/20", "https://publish.x.com/oembed?omit_script=1&url=https%3A%2F%2Fx.com%2Fi%2Fstatus%2F20"),
+            ("youtube video", "a_-1", "https://www.youtube.com/watch?v=a_-1", "https://www.youtube.com/watch?v=a_-1"),
+            ("youtube transcript", "https://youtu.be/a1?si=2", "https://youtu.be/a1?si=2", "https://m.youtube.com/supported_browsers?v=a1"),
+            ("youtube channel", "@ann", "https://www.youtube.com/@ann/videos", "https://www.youtube.com/@ann/videos"),
+            ("youtube channel", "youtube.com/channel/UC1", "https://youtube.com/channel/UC1", "https://www.youtube.com/channel/UC1/videos"),
+            ("youtube channel", "youtube.com/c/ann", "https://youtube.com/c/ann", "https://www.youtube.com/c/ann/videos"),
+            ("youtube tag", "rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
+            ("youtube tag", "#rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
+            ("youtube list", "https://www.youtube.com/@ann/streams", "https://www.youtube.com/@ann/streams", "https://www.youtube.com/@ann/streams"),
+            ("reddit post", "https://old.reddit.com/r/rust/comments/a1/t/?utm=1#c", "https://old.reddit.com/r/rust/comments/a1/t/?utm=1#c", "https://embed.reddit.com/r/rust/comments/a1/"),
+            ("reddit comment", "https://www.reddit.com/r/rust/comments/a1/t/c1/?context=3", "https://www.reddit.com/r/rust/comments/a1/t/c1/?context=3", "https://embed.reddit.com/r/rust/comments/a1/t/c1/"),
+            ("reddit subreddit", "rust", "https://www.reddit.com/r/rust/", "https://embed.reddit.com/r/rust/"),
+            ("reddit subreddit", "r/rust", "https://www.reddit.com/r/rust/", "https://embed.reddit.com/r/rust/"),
+            ("reddit subreddit", "/r/rust", "https://www.reddit.com/r/rust/", "https://embed.reddit.com/r/rust/"),
+            ("instagram post", "https://www.instagram.com/nasa/reel/Ab1/?x=1", "https://www.instagram.com/nasa/reel/Ab1/?x=1", "https://www.instagram.com/p/Ab1/embed/captioned/"),
+            ("instagram profile", "nasa", "https://www.instagram.com/nasa/", "https://www.instagram.com/nasa/embed/"),
+            ("tiktok profile", "@nasa", "https://www.tiktok.com/@nasa", "https://www.tiktok.com/embed/@nasa"),
+            ("tiktok tag", "space", "https://www.tiktok.com/tag/space", "https://www.tiktok.com/embed/tag/space"),
+            ("facebook page", "https://www.facebook.com/profile.php?id=1&b=2", "https://www.facebook.com/profile.php?id=1&b=2", "https://www.facebook.com/plugins/page.php?tabs=timeline&width=500&height=800&href=https%3A%2F%2Fwww.facebook.com%2Fprofile.php%3Fid%3D1%26b%3D2"),
+            ("facebook post", "https://m.facebook.com/watch/?v=1", "https://m.facebook.com/watch/?v=1", "https://www.facebook.com/plugins/post.php?show_text=true&width=500&href=https%3A%2F%2Fwww.facebook.com%2Fwatch%2F%3Fv%3D1"),
+            ("v2ex topic", "https://www.v2ex.com/t/1000000?p=2#reply3", "https://www.v2ex.com/t/1000000?p=2#reply3", "https://www.v2ex.com/api/topics/show.json?id=1000000"),
+            ("v2ex node", "a&b+c", "https://www.v2ex.com/go/a%26b%2Bc", "https://www.v2ex.com/api/topics/show.json?node_name=a%26b%2Bc"),
+            ("hackernews search", "rust & go", "https://hn.algolia.com/?q=rust+%26+go", "https://hn.algolia.com/api/v1/search?tags=story&query=rust%20%26%20go"),
+            ("bilibili hot", "", "https://www.bilibili.com/v/popular/all", "https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1"),
+            ("linkedin company", "company/github", "https://www.linkedin.com/company/github/", "https://www.linkedin.com/company/github/"),
+            ("linkedin company", "https://de.linkedin.com/company/github/posts/?x=1", "https://de.linkedin.com/company/github/posts/?x=1", "https://www.linkedin.com/company/github/"),
+            ("linkedin jobs", "rust & go engineer", "https://www.linkedin.com/jobs/search?keywords=rust+%26+go+engineer&location=Worldwide", "https://www.linkedin.com/jobs/search?keywords=rust+%26+go+engineer&location=Worldwide"),
+            ("linkedin jobs", "nurse, Austin, TX", "https://www.linkedin.com/jobs/search?keywords=nurse&location=Austin%2C%20TX", "https://www.linkedin.com/jobs/search?keywords=nurse&location=Austin%2C%20TX"),
+            ("youtube playlist", "PL1", "https://www.youtube.com/playlist?list=PL1", "https://www.youtube.com/playlist?list=PL1"),
+            ("youtube playlist", "https://www.youtube.com/watch?v=a1&list=PL1&index=2", "https://www.youtube.com/watch?v=a1&list=PL1&index=2", "https://www.youtube.com/playlist?list=PL1"),
+            ("hackernews search", "HN.Algolia.com?q=rust", "https://hn.algolia.com/?q=rust", "https://hn.algolia.com/api/v1/search?tags=story&query=rust"),
+        ] {
+            let (channel, action) = name.split_once(' ').unwrap();
+            let action = named(channel, action).unwrap();
+            let read = action.address(typed).unwrap();
+            assert_eq!(read.as_str(), page, "{name} {typed}");
+            assert_eq!(action.source(&read).unwrap().as_str(), from, "{name} {typed}");
+        }
+    }
+
+    /// The page behind a link of another kind holds something else, so it is
+    /// refused before it costs anything, with the shape of the ones that fit.
+    #[test]
+    fn a_link_of_another_kind_is_refused_before_it_is_read() {
+        for (name, link, says) in [
+            (
+                "facebook post",
+                "https://www.facebook.com/NASA",
+                "facebook.com/*/posts/*",
+            ),
+            ("x post", "https://x.com/NASA", "x.com/*/status/*"),
+            (
+                "reddit post",
+                "https://www.reddit.com/r/rust/",
+                "reddit.com/r/*/comments/*",
+            ),
+            (
+                "youtube video",
+                "https://www.youtube.com/@name",
+                "youtube.com/watch?v=*",
+            ),
+            (
+                "youtube playlist",
+                "https://www.youtube.com/watch?v=a1",
+                "youtube.com/playlist?list=*",
+            ),
+            (
+                "v2ex topic",
+                "https://www.v2ex.com/go/python",
+                "v2ex.com/t/*",
+            ),
+            (
+                "github repo",
+                "https://github.com/a/b/issues/1",
+                "github.com/*/*",
+            ),
+            (
+                "linkedin profile",
+                "https://www.linkedin.com/company/github/",
+                "linkedin.com/in/*",
+            ),
+            (
+                "v2ex hot",
+                "https://www.v2ex.com/t/1000000",
+                "reach read takes any link",
+            ),
+            ("hackernews front", "rust", "takes nothing to look up"),
+        ] {
+            let (channel, action) = name.split_once(' ').unwrap();
+            let refused = named(channel, action).unwrap().address(link).unwrap_err();
+            assert!(refused.contains(says), "{name}: {refused}");
+        }
+        let front = named("hackernews", "front").unwrap();
+        assert!(front.address("news.ycombinator.com/newest").is_ok());
+        // Nothing a link holds changes the host it is read on.
+        let post = named("x", "post").unwrap();
+        for id in [
+            "20&url=https://evil.example",
+            "20%26url%3Devil",
+            "..%2f..%2fevil",
+            "a@evil.example",
+        ] {
+            let page = post
+                .address(&format!("https://x.com/a/status/{id}"))
+                .unwrap();
+            let from = post.source(&page).unwrap();
+            assert_eq!(from.host_str(), Some("publish.x.com"), "{id}");
+            assert_eq!(
+                from.query_pairs().filter(|(name, _)| name == "url").count(),
+                1,
+                "{id}"
+            );
         }
     }
 
@@ -504,46 +1058,68 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_or_cookie_page_is_a_wall() {
-        let login = "Login • Instagram\n\nWelcome back to Instagram. Sign in to check out what your friends";
+    fn a_page_without_its_facts_says_why() {
         let profile = named("instagram", "profile").unwrap();
-        assert!(profile.wall(login).is_some());
-        assert!(profile
-            .wall("NASA (@nasa) • Instagram photos and videos\n\n104M Followers")
-            .is_none());
-        let consent = "Before you continue to YouTube\nWe use cookies and data";
-        for action in ["channel", "search", "video"] {
-            assert!(named("youtube", action).unwrap().wall(consent).is_some());
+        let login = format!(
+            "<title>Login \u{2022} Instagram</title>{}",
+            " ".repeat(WALL_BYTES)
+        );
+        assert_eq!(profile.missing(&login), WALLED);
+        let elsewhere = "<title>Iniciar sesi\u{f3}n \u{2022} Instagram</title>\
+            <link rel=\"canonical\" href=\"https://www.instagram.com/accounts/login/\" />";
+        assert_eq!(profile.missing(elsewhere), WALLED);
+        let blank = "<html><head><title>a</title><script>b</script></head><body>\n<script>c</script></body></html>";
+        for page in [" \n", blank] {
+            assert_eq!(profile.missing(page), "the page came back empty");
         }
-    }
-
-    #[test]
-    fn a_list_of_videos_needs_a_video() {
-        for action in ["channel", "search"] {
-            let list = named("youtube", action).unwrap();
-            assert!(list
-                .unproven("[Terms](https://www.youtube.com/t/terms)")
-                .is_some());
-            assert!(list
-                .unproven("[A video](https://www.youtube.com/watch?v=abc)")
-                .is_none());
+        for (name, page, turned_away) in [
+            ("instagram profile", blank, true),
+            ("instagram profile", login.as_str(), true),
+            (
+                "instagram profile",
+                "<body>This page is not available</body>",
+                false,
+            ),
+            // It says one of the lines and still has what was asked for.
+            (
+                "x post",
+                r#"{"url":"https://x.com/a/status/1","html":"<p>Prove your humanity</p>"}"#,
+                false,
+            ),
+            ("web read", "Verify you are human", true),
+            (
+                "web read",
+                "LinkedIn Login, Sign in | LinkedIn\nEmail",
+                true,
+            ),
+            ("web read", "A page about cats", false),
+            ("youtube transcript", "<body>Up to date</body>", true),
+            ("youtube channel", "<body>Home</body>", true),
+            (
+                "youtube channel",
+                r#"ytInitialData = {"contents":{"videoRenderer":{"videoId":"a","title":{"simpleText":"A"}}}};"#,
+                false,
+            ),
+            ("youtube video", "<body>Video unavailable</body>", false),
+        ] {
+            let (channel, action) = name.split_once(' ').unwrap();
+            let action = named(channel, action).unwrap();
+            assert_eq!(action.turned_away(page), turned_away, "{name}: {page}");
+        }
+        assert!(profile
+            .missing("<p>Sorry, this page is not here.</p>")
+            .contains("private"));
+        let consent = "Before you continue to YouTube\nWe use cookies and data";
+        for action in ["channel", "search", "video", "playlist"] {
+            let action = named("youtube", action).unwrap();
+            assert!(action.records(consent, usize::MAX).is_empty());
+            assert_eq!(action.missing(consent), WALLED);
         }
         assert!(named("web", "read").unwrap().unproven("text").is_none());
-    }
-
-    #[test]
-    fn a_topic_link_becomes_its_record() {
-        assert_eq!(
-            pick("https://www.v2ex.com/t/1000000?p=2#reply3"),
-            "v2ex topic"
-        );
-        let topic = named("v2ex", "topic").unwrap();
-        let want = "https://www.v2ex.com/api/topics/show.json?id=1000000";
-        for typed in ["1000000", "https://www.v2ex.com/t/1000000?p=2#reply3"] {
-            assert_eq!(topic.address(typed).unwrap().as_str(), want);
-        }
-        assert!(topic.address("https://www.v2ex.com/t/abc").is_err());
-        assert!(topic.address("https://example.org/t/1").is_err());
+        let search = named("bilibili", "search").unwrap();
+        assert!(search
+            .unproven("[Terms](https://www.bilibili.com/terms)")
+            .is_some());
     }
 
     #[test]
@@ -559,6 +1135,142 @@ mod tests {
             assert_eq!(search.leaned(broken).unwrap(), broken);
         }
         assert!(named("web", "read").unwrap().leaned(page).is_none());
+        let menu = "## Filter by\n*\n* ![](a.png)\n* ### Languages\n*\n2 * 3";
+        assert_eq!(
+            search.leaned(menu).unwrap(),
+            "## Filter by\n* ### Languages\n2 * 3"
+        );
+    }
+
+    #[test]
+    fn an_entry_linked_twice_is_listed_once() {
+        let search = named("bilibili", "search").unwrap();
+        let page = "[One 2.3 04:09](https://v.example/BV1/)\n[### One](https://v.example/BV1/)\n[ann](https://v.example/ann)\n[### Two](https://v.example/BV2/)\n[More on Two](https://v.example/BV2/)";
+        assert_eq!(
+            search.leaned(page).unwrap(),
+            page.replace("[### One](https://v.example/BV1/)\n", "")
+        );
+    }
+
+    #[test]
+    fn a_repository_begins_at_its_readme() {
+        let repo = named("github", "repo").unwrap();
+        let page = "GitHub - a/b: What it is\n## About\nWhat it is\n## Repository files navigation\n# b\nHow to use it";
+        assert_eq!(
+            repo.begun(page),
+            "GitHub - a/b: What it is\n# b\nHow to use it"
+        );
+        let without = "GitHub - a/b: What it is\n## About\nWhat it is";
+        assert_eq!(repo.begun(without), without);
+        assert_eq!(named("web", "read").unwrap().begun(page), page);
+    }
+
+    #[test]
+    fn a_long_page_is_a_wall_only_by_its_title() {
+        let web = named("web", "read").unwrap();
+        let long = "word ".repeat(1_000);
+        let wall = "Before you continue to YouTube";
+        assert!(web.wall(&format!("{wall}\n{long}")).is_some());
+        assert!(web
+            .wall(&format!("How walls work\n{wall}\n{long}"))
+            .is_none());
+        assert!(web.wall(&format!("{wall} again\n{long}")).is_none());
+    }
+
+    /// YouTube asks about its optional cookies on every page, and not only on
+    /// the ones the table can read.
+    #[test]
+    fn a_link_no_row_reads_is_asked_for_with_the_cookies_of_its_site() {
+        let read = |link: &str| for_url(&all(), &Url::parse(link).unwrap()).unwrap();
+        let video = read("https://www.youtube.com/watch?v=v");
+        assert!(video.cookies.is_some());
+        let about = read("https://www.youtube.com/@ann/about");
+        assert_eq!(
+            (about.channel.as_str(), about.action.as_str()),
+            ("web", "read")
+        );
+        assert_eq!(about.cookies, video.cookies);
+        // The page as it is, named by hand.
+        let link = Url::parse("https://www.youtube.com/watch?v=v").unwrap();
+        let page = web(&all(), &link).unwrap();
+        assert_eq!((page.channel.as_str(), page.reader), ("web", None));
+        assert_eq!(page.cookies, video.cookies);
+        assert!(read("https://example.com/youtube.com").cookies.is_none());
+    }
+
+    /// YouTube answers for a list that a channel does not have with its home
+    /// page, and the videos there are not the ones that were asked for.
+    #[test]
+    fn another_list_than_the_one_asked_for_is_no_answer() {
+        let page = |open: &str, names: &[&str]| {
+            let tab = |name: &&str| {
+                let at = format!("/@ann/{name}");
+                let at = serde_json::json!({ "webCommandMetadata": { "url": at } });
+                let tab = serde_json::json!({ "endpoint": { "commandMetadata": at }, "selected": *name == open });
+                let kind = if *name == "search" {
+                    "expandableTabRenderer"
+                } else {
+                    "tabRenderer"
+                };
+                serde_json::json!({ kind: tab })
+            };
+            let tabs: Vec<Value> = names.iter().map(tab).collect();
+            format!(
+                "ytInitialData = {};",
+                serde_json::json!({ "contents": tabs })
+            )
+        };
+        let list = named("youtube", "list").unwrap();
+        let said = |page: &str, asked: &str| {
+            let asked = format!("https://www.youtube.com/{asked}");
+            list.elsewhere(page, &Url::parse(&asked).unwrap())
+        };
+        let names = ["featured", "videos", "streams", "posts", "search"];
+        let home = page("featured", &names);
+        for asked in ["@ann/shorts", "c/ann/shorts/"] {
+            assert_eq!(
+                said(&home, asked).unwrap(),
+                "this channel has no shorts. It has videos, streams"
+            );
+        }
+        assert_eq!(
+            said(&home, "@ann/streams").unwrap(),
+            "YouTube answered with another list of this channel than its streams. Ask again in a moment"
+        );
+        let bare = page("featured", &["featured", "posts"]);
+        assert_eq!(
+            said(&bare, "@ann/videos").unwrap(),
+            "this channel has no videos"
+        );
+        for (page, asked) in [
+            (page("streams", &names), "@ann/streams"),
+            (page("streams", &names), "c/ann/streams/"),
+            (page("search", &names), "@ann/search?query=a"),
+            // Neither of them says which list it is.
+            (page("", &names), "@ann/shorts"),
+            ("<body>Home</body>".to_string(), "@ann/shorts"),
+            // The tabs of a hashtag have the tag in their address.
+            (home.clone(), "hashtag/ann"),
+        ] {
+            assert_eq!(said(&page, asked), None, "{asked}: {page}");
+        }
+        let video = Url::parse("https://www.youtube.com/watch?v=a").unwrap();
+        let read = named("youtube", "video").unwrap();
+        assert_eq!(read.elsewhere(&home, &video), None);
+    }
+
+    /// The reader gives a coming video an exact start only on a page in UTC.
+    #[test]
+    fn the_lists_of_youtube_are_asked_for_in_utc() {
+        let mut lists = 0;
+        for one in all() {
+            if one.reader == Some(Reader::YoutubeVideos) {
+                let cookies = one.cookies.unwrap_or_default();
+                assert!(cookies.ends_with("; PREF=tz=UTC"), "{}", one.action);
+                lists += 1;
+            }
+        }
+        assert_eq!(lists, 5);
     }
 
     #[test]
@@ -572,37 +1284,120 @@ mod tests {
     }
 
     #[test]
-    fn a_list_of_records_is_written_as_text() {
+    fn a_limit_ends_a_list_page_after_whole_entries() {
+        for (name, page, two) in [
+            (
+                "github issues",
+                "# Issues\n* [[Pinned] a](https://github.com/o/r/issues/1)\n#1\n## Issues\n* ### [b](https://github.com/o/r/issues/2)\n\\#2 [ann](https://github.com/ann)\n* ### [c](https://github.com/o/r/issues/3)\n#3\n**ProTip!** [x](https://github.com/o/r/issues?q=x)",
+                "* ### [b](https://github.com/o/r/issues/2)\n\\#2 [ann](https://github.com/ann)",
+            ),
+            (
+                "github search",
+                "* ### Languages\n## 3 results\n###  [o/*r*](https://github.com/o/r)\nOne\n###  [o/s](https://github.com/o/s)\nTwo\n###  [o/t](https://github.com/o/t)\nThree\nProTip!",
+                "###  [o/s](https://github.com/o/s)\nTwo",
+            ),
+            (
+                // A video is linked by its picture and by its title.
+                "bilibili search",
+                "[a 01:00](https://www.bilibili.com/video/BV1/)\n[a](https://www.bilibili.com/video/BV1/)\n2h\n[b](https://www.bilibili.com/video/BV2/)\n3h\n[c](https://www.bilibili.com/video/BV3/)",
+                "[b](https://www.bilibili.com/video/BV2/)\n3h",
+            ),
+        ] {
+            let (channel, action) = name.split_once(' ').unwrap();
+            let action = named(channel, action).unwrap();
+            let cut = action.listed(page, 2);
+            assert!(page.starts_with(cut) && cut.ends_with(two), "{name}: {cut}");
+            assert_eq!(action.listed(page, 3), page, "{name}");
+            assert_eq!(action.listed(page, usize::MAX), page, "{name}");
+        }
+        // Without a mark for its entries, nothing is taken from a page.
+        assert_eq!(named("web", "read").unwrap().listed("a\nb", 1), "a\nb");
+    }
+
+    /// A search that matches nothing was answered. A page that did not load
+    /// was not.
+    #[test]
+    fn an_empty_list_is_an_answer_where_the_table_says_so() {
+        let search = named("hackernews", "search").unwrap();
         let replies = named("v2ex", "replies").unwrap();
-        let body = r#"[{"id":1,"content":"first\r\nline","member":{"username":"ann"}},{"content":"second","member":null}]"#;
-        assert_eq!(replies.listed(body).unwrap(), "ann\nfirst\nline\n\nsecond");
-        assert!(replies.listed("<html>").is_err());
-        let empty = replies.listed("[]").unwrap();
-        assert!(replies.wall(&empty).is_some());
+        assert!(search
+            .nothing(r#"{"hits":[]}"#)
+            .unwrap()
+            .contains("No story"));
+        assert!(replies.nothing("[]").unwrap().contains("no replies"));
+        for broken in ["", "<html>", "{}", r#"{"hits":null}"#, r#"{"hits":[{}]}"#] {
+            assert_eq!(search.nothing(broken), None, "{broken}");
+            assert_eq!(replies.nothing(broken), None, "{broken}");
+        }
+        // V2EX answers a topic that is not there the same way.
+        assert_eq!(named("v2ex", "topic").unwrap().nothing("[]"), None);
     }
 
     #[test]
-    fn a_link_to_the_newer_sites_picks_its_channel() {
-        for (address, want) in [
-            (
-                "https://www.bilibili.com/video/BV1NSUCzzEVg/",
-                "bilibili video",
-            ),
-            (
-                "https://search.bilibili.com/all?keyword=rust",
-                "bilibili search",
-            ),
-            ("https://xueqiu.com/S/SH600519", "xueqiu quote"),
-            (
-                "https://www.xiaoyuzhoufm.com/podcast/a1",
-                "xiaoyuzhou podcast",
-            ),
-            (
-                "https://www.xiaoyuzhoufm.com/episode/a1",
-                "xiaoyuzhou episode",
-            ),
+    fn a_sites_own_json_becomes_records() {
+        let read = |name: &str, body: &str, most: usize| {
+            let (channel, action) = name.split_once(' ').unwrap();
+            named(channel, action).unwrap().records(body, most)
+        };
+        let replies = r#"[{"id":1,"created":1798671600,"content":"first\r\nline","member":{"username":"ann"}},{"content":"second","member":null},{"id":3}]"#;
+        let found = read("v2ex replies", replies, usize::MAX);
+        assert_eq!(
+            readers::written(&found),
+            "author: ann\nposted: 2026-12-30T23:00:00Z\ntext: first\nline\n\ntext: second"
+        );
+        assert_eq!(read("v2ex replies", replies, 1).len(), 1);
+
+        // The list can sit inside the answer, and a link can be built from a
+        // number in it.
+        let hits = r#"{"hits":[{"title":"T","author":"ann","points":7,"num_comments":2,"created_at_i":1798671600,"objectID":"42","url":null}]}"#;
+        assert_eq!(
+            readers::written(&read("hackernews search", hits, 5)),
+            "title: T\nauthor: ann\nposted: 2026-12-30T23:00:00Z\npoints: 7\ncomments: 2\nurl: https://news.ycombinator.com/item?id=42"
+        );
+        let hot = r#"{"code":0,"data":{"list":[{"title":"T","bvid":"BV1","duration":249,"owner":{"name":"ann"},"stat":{"view":5}}]}}"#;
+        assert_eq!(
+            readers::written(&read("bilibili hot", hot, 5)),
+            "title: T\nauthor: ann\nlength: 4:09\nviews: 5\nurl: https://www.bilibili.com/video/BV1/"
+        );
+        // A person comes back on their own, and not in a list.
+        let member = r#"{"username":"ann","created":1798671600,"bio":""}"#;
+        assert_eq!(
+            readers::written(&read("v2ex profile", member, 5)),
+            "name: ann\njoined: 2026-12-30T23:00:00Z"
+        );
+        // A browser that opens JSON shows it in a page of its own.
+        let shown = r#"<html><head></head><body><pre>[{"title":"a &lt;b&gt; &amp;amp; c","url":"u"}]</pre><div></div></body></html>"#;
+        assert_eq!(
+            readers::written(&read("v2ex topic", shown, 5)),
+            "title: a <b> &amp; c\nurl: u"
+        );
+        for broken in [
+            "<html>",
+            "<pre>",
+            "<pre>x</pre>",
+            "[]",
+            "{}",
+            "",
+            r#"{"hits":null}"#,
         ] {
-            assert_eq!(pick(address), want, "{address}");
+            assert!(read("v2ex replies", broken, 5).is_empty(), "{broken}");
+            assert!(read("hackernews search", broken, 5).is_empty(), "{broken}");
         }
+    }
+
+    #[test]
+    fn only_an_entry_with_its_own_page_is_shortened() {
+        let long = "word ".repeat(400);
+        let topic =
+            format!(r#"{{"title":"T","url":"https://www.v2ex.com/t/1","content":"{long}"}}"#);
+        let size = |name: &str, body: &str| {
+            let (channel, action) = name.split_once(' ').unwrap();
+            let mut found = named(channel, action).unwrap().records(body, usize::MAX);
+            readers::shorten(&mut found);
+            readers::written(&found).len()
+        };
+        assert!(size("v2ex topic", &format!("[{topic}]")) > long.len() - 10);
+        assert!(size("v2ex node", &format!("[{topic},{topic}]")) < long.len());
+        assert!(size("v2ex replies", &format!("[{topic},{topic}]")) > long.len());
     }
 }

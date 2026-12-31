@@ -18,15 +18,15 @@
 //! a goal turn into a walk the caller did not have to spell out.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 use url::Url;
 
-use spider_cloud_agent::{Budget, Need};
+use spider_cloud_agent::Need;
 
 use crate::cli::{Format, Global, Goal, RunArgs};
-use crate::commands::{close_caps, finish, record};
+use crate::commands::{close_caps, finish, Caps};
 use crate::exit::{Code, Failure, Run};
 use crate::progress::Log;
 use crate::records::{self, Report};
@@ -55,6 +55,7 @@ pub async fn run(global: &Global, args: &RunArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
 
     let mut frontier: VecDeque<Url> = plan.urls.iter().cloned().collect();
@@ -70,27 +71,18 @@ pub async fn run(global: &Global, args: &RunArgs, log: Log) -> Run<Code> {
                 break;
             }
         }
-        if let Some(cap) = spider.run_budget() {
-            if cap.remaining() < spider_cloud_agent::policy::budget::ASSUMED_MINIMUM_COST {
-                stopped = Some("budget");
-                break;
-            }
-        }
-        if let Some(seconds) = global.wall {
-            if started.elapsed() >= Duration::from_secs(seconds) {
-                stopped = Some("time");
-                break;
-            }
+        if let Some(reason) = caps.spent() {
+            stopped = Some(reason);
+            break;
         }
 
-        let budget = remaining(global, started);
         log.note(format!("working {url}"));
 
         let mut call = pin!(
             spider
                 .scrape(url.clone())
                 .need(plan.need.clone())
-                .budget(budget),
+                .budget(caps.budget(global)),
             global
         );
         if plan.expand > 0 {
@@ -136,10 +128,8 @@ pub async fn run(global: &Global, args: &RunArgs, log: Log) -> Run<Code> {
             }
             Err(error) => {
                 let failure = super::failure(&mut report, error);
-                if failure.code == Code::Budget {
-                    stopped = Some("budget");
-                }
-                if record(&mut emitter, &mut report, &mut worst, Some(&url), failure)? {
+                let page = Some(&url);
+                if caps.record(&mut emitter, &mut report, &mut worst, page, failure)? {
                     break;
                 }
             }
@@ -149,16 +139,6 @@ pub async fn run(global: &Global, args: &RunArgs, log: Log) -> Run<Code> {
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     close_caps(&mut report, stopped, &mut worst);
     finish(&mut emitter, &report, &log, worst)
-}
-
-/// What one page may spend, out of what the run has left.
-fn remaining(global: &Global, started: Instant) -> Budget {
-    let mut budget = setup::budget(global);
-    if let Some(seconds) = global.wall {
-        let left = Duration::from_secs(seconds).saturating_sub(started.elapsed());
-        budget = budget.with_wall(left);
-    }
-    budget
 }
 
 /// Add the same-host links off one page to the frontier.

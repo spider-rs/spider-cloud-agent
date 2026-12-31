@@ -2,15 +2,26 @@
 
 use std::time::Instant;
 
+use serde_json::{json, Value};
+
+use crate::channels::{self, Action};
 use crate::cli::{Format, Global, SearchArgs};
-use crate::commands::{absorb, error_item, finish, worsen};
+use crate::commands::{absorb, finish, Caps};
 use crate::exit::{Code, Failure, Run};
 use crate::progress::Log;
 use crate::records::{self, Report};
 use crate::setup::{self, pin};
 
 /// Run a query, and read the pages behind the results when asked to.
-pub async fn search(global: &Global, args: &SearchArgs, log: Log) -> Run<Code> {
+///
+/// A search for one site keeps the results on it, because an engine is free to
+/// answer with others.
+pub async fn search(
+    global: &Global,
+    args: &SearchArgs,
+    site: Option<&Action>,
+    log: Log,
+) -> Run<Code> {
     let query = args.query.join(" ");
     if query.trim().is_empty() {
         return Err(Failure::usage("the query is empty."));
@@ -28,6 +39,7 @@ pub async fn search(global: &Global, args: &SearchArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
+    let caps = Caps::new(global, started, spider.run_budget());
     let mut worst = None;
 
     if args.fetch_pages {
@@ -41,8 +53,7 @@ pub async fn search(global: &Global, args: &SearchArgs, log: Log) -> Run<Code> {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
                 let failure = super::failure(&mut report, error);
-                emitter.write(error_item(None, &failure))?;
-                worsen(&mut worst, failure);
+                caps.record(&mut emitter, &mut report, &mut worst, None, failure)?;
             }
         }
     } else {
@@ -55,15 +66,34 @@ pub async fn search(global: &Global, args: &SearchArgs, log: Log) -> Run<Code> {
             Ok(outcome) => {
                 report.attempts += outcome.attempts.len();
                 report.cost += outcome.cost;
+                let hosts = site.map_or_else(Vec::new, |one| channels::hosts(&one.channel));
                 for entry in outcome.value.entries() {
+                    let url = entry.url();
+                    let host = url.as_ref().and_then(|url| url.host_str());
+                    let there = |known: &String| channels::on_host(host.unwrap_or_default(), known);
+                    if !hosts.is_empty() && !hosts.iter().any(there) {
+                        continue;
+                    }
+                    let mut item = records::result(entry);
+                    if let (Value::Object(fields), Some(site)) = (&mut item.value, site) {
+                        fields.insert("channel".into(), json!(site.channel));
+                        fields.insert("action".into(), json!(site.action));
+                    }
                     report.served += 1;
-                    emitter.write(records::result(entry))?;
+                    emitter.write(item)?;
+                }
+                if report.served == 0 && !hosts.is_empty() {
+                    let message = format!(
+                        "the search found no page on {}. Other words may.",
+                        hosts.join(" or ")
+                    );
+                    let failure = Failure::new(Code::Failed, message);
+                    caps.record(&mut emitter, &mut report, &mut worst, None, failure)?;
                 }
             }
             Err(error) => {
                 let failure = super::failure(&mut report, error);
-                emitter.write(error_item(None, &failure))?;
-                worsen(&mut worst, failure);
+                caps.record(&mut emitter, &mut report, &mut worst, None, failure)?;
             }
         }
     }

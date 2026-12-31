@@ -8,9 +8,9 @@ use serde_json::Value;
 use url::Url;
 
 use spider_cloud_agent::auth::router::{self, StoredRouter};
-use spider_cloud_agent::params::{Country, ProxyPool, RequestMode};
+use spider_cloud_agent::params::{Cache, CacheControl, Country, ProxyPool, RequestMode};
 use spider_cloud_agent::DeclaredNeed;
-use spider_cloud_agent::{Budget, Credits, Error, Need, Spider};
+use spider_cloud_agent::{Budget, Credits, Error, Need, Spider, SpiderBuilder};
 
 use crate::cli::{Format, Global, Goal, Mode, Pool, Targets};
 use crate::emit::{Emitter, FileRules};
@@ -222,23 +222,32 @@ pub fn budget(global: &Global) -> Budget {
 /// The stored router is not read here. It only ever reaches a page request, and
 /// a broken router file has no business failing a balance read.
 pub fn client(global: &Global) -> Run<Spider> {
-    build_client(global, global.budget, None, false)
+    build_client(global, global.budget, None, false, |builder| builder)
 }
 
-/// A client for `scrape`, the one command the service answers for a caller
-/// with no account. With no key on the machine it is built anyway and says so
+/// A client for `scrape` and for what `reach` reads, which the service answers
+/// for a caller with no account. With no key on the machine it is built anyway and says so
 /// once, unless this run turned that off.
 pub fn scrape_client(global: &Global, log: Log) -> Run<Spider> {
+    scrape_client_with(global, log, |builder| builder)
+}
+
+/// The same, with what the command sets on it itself.
+pub fn scrape_client_with(
+    global: &Global,
+    log: Log,
+    own: impl FnOnce(SpiderBuilder) -> SpiderBuilder,
+) -> Run<Spider> {
     let keyless = !keyless_refused() && !credentials_file_present();
-    let spider = build_client(global, global.budget, Some(log), keyless)?;
+    let spider = build_client(global, global.budget, Some(log), keyless, own)?;
     if !spider.raw().has_key() && !KEYLESS_NOTED.swap(true, Ordering::Relaxed) {
-        log.say("no key found, so this runs without one: scrape only, and rate limited. Run spider-agent login for anything more");
+        log.say("no key found, so this runs without an account, at a limited rate. Run spider-agent login for anything more");
     }
     Ok(spider)
 }
 
-/// The environment variable that makes `scrape` refuse without a key, set to
-/// any value.
+/// The environment variable that makes `scrape` and `reach` refuse without a
+/// key, set to any value.
 pub const NO_KEYLESS_ENV: &str = "SPIDER_AGENT_NO_KEYLESS";
 
 /// Whether this run refuses to send a call with no key.
@@ -265,12 +274,12 @@ static KEYLESS_NOTED: AtomicBool = AtomicBool::new(false);
 /// A client for a command that fetches pages, carrying the stored router
 /// unless this run skips it.
 pub fn fetching_client(global: &Global, log: Log) -> Run<Spider> {
-    build_client(global, global.budget, Some(log), false)
+    build_client(global, global.budget, Some(log), false, |builder| builder)
 }
 
 /// The same, with the shared run cap a plan supplied.
 pub fn client_with_credits(global: &Global, credits: Option<f64>, log: Log) -> Run<Spider> {
-    build_client(global, credits, Some(log), false)
+    build_client(global, credits, Some(log), false, |builder| builder)
 }
 
 /// The environment variable that skips the stored router, set to any value.
@@ -293,8 +302,9 @@ fn build_client(
     credits: Option<f64>,
     fetching: Option<Log>,
     keyless: bool,
+    own: impl FnOnce(SpiderBuilder) -> SpiderBuilder,
 ) -> Run<Spider> {
-    let mut builder = Spider::builder().budget(budget(global)).keyless(keyless);
+    let mut builder = own(Spider::builder().budget(budget(global)).keyless(keyless));
     // Inside the server every call shares one client, so the second call
     // reuses the connection the first one opened.
     if let Some(shared) = crate::session::http_client() {
@@ -408,6 +418,16 @@ pub fn country(global: &Global) -> Run<Option<Country>> {
     }
 }
 
+/// Take a stored copy of a page only when it is this young.
+pub fn no_older_than(seconds: u64) -> Cache {
+    Cache::Control(CacheControl {
+        max_age: Some(seconds.saturating_mul(1_000)),
+        // Without it the service never looks for a stored page.
+        skip_browser: Some(true),
+        ..CacheControl::default()
+    })
+}
+
 /// Apply the settings the caller fixed, and nothing else.
 ///
 /// One macro rather than one function per builder, because the curated surface
@@ -426,6 +446,9 @@ macro_rules! pin {
         }
         if let Some(seconds) = $global.timeout {
             builder = builder.timeout(std::time::Duration::from_secs(seconds));
+        }
+        if let Some(seconds) = $global.max_age {
+            builder.params_mut().cache = Some($crate::setup::no_older_than(seconds));
         }
         if $global.session {
             builder = builder.session(true);

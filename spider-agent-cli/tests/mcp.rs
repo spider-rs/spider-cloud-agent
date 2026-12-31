@@ -28,8 +28,7 @@ fn serve(lines: &[&str]) -> Output {
         .env("HOME", std::env::temp_dir())
         .env("USERPROFILE", std::env::temp_dir())
         .env("SPIDER_AGENT_NO_UPDATE", "1")
-        // And scrape, the one command that would go out without a key, is
-        // told not to.
+        // And the page reads that would go out without a key are told not to.
         .env("SPIDER_AGENT_NO_KEYLESS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

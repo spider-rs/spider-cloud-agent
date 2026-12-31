@@ -5,6 +5,93 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.10.0 (2026-12-31)
+
+- `reach` reads more of each site. New are posts, comments and communities on Reddit,
+  posts on X, Instagram, Facebook and LinkedIn, pages on Facebook, profiles on TikTok,
+  LinkedIn and Xiaohongshu, single jobs on LinkedIn, hashtags on TikTok, notes on
+  Xiaohongshu, YouTube playlists, Bilibili's popular videos, and V2EX nodes and members.
+  Every site but V2EX and Xiaoyuzhou can be searched. `reach channels` lists every
+  action and says which do not work yet.
+- `reach` returns what a page states as named facts. Under `--json` they are in
+  `records`, with names such as `title`, `author`, `posted`, `text` and `url`, and
+  `body` is null. Before, YouTube, LinkedIn, Instagram, Hacker News and V2EX pages
+  came back as text in `body`. A page that `reach` has no reader for still does.
+- `reach read`, and every action that answers with the text of a page, asks for all of
+  that text. Before, the service kept only what it took for the article, so a GitHub
+  issue came back without its description and comments. Pages are longer now, and
+  `--max-tokens` caps them. The MCP tool `spider_reach` cuts at 50,000 tokens when the
+  call sets no `max_tokens`. A repository still comes back as its README. The other
+  commands still ask for the article when they return markdown or text.
+- A line that is only a link stays in a page, with every command. Before, those lines
+  were dropped, which took the entries off index pages and the titles off lists.
+  `TrimSettings::drop_link_lines` turns the cut back on in a `Trimmer` you run
+  yourself.
+- Code keeps its spacing and nested lists keep their indent, with every command. Before,
+  every line lost the spaces it starts with. HTML still does outside `<pre>`.
+  `TrimSettings::keep_indent` sets it in a `Trimmer` you run yourself.
+- Text after a word such as `metadata:` is no longer taken for an inline file and left
+  out.
+- `--max-tokens` cuts at the end of a line as well as of a sentence, and at a word when
+  neither is near. Before, a list or a table could come back as its first few lines with
+  most of the cap unused.
+- `ThriftReport::trimmed` names every cut. Before, it named only the cut to a token cap.
+- When the content comes from another address of the site, `url` is the link you gave
+  and `read_from` is that address.
+- `reach youtube transcript` returns what is said in a video, with times. Before, most
+  videos returned none. It runs a short script in the remote browser, on a page of
+  YouTube's own.
+- `reach linkedin jobs "rust engineer, berlin"` looks in the place after the comma.
+- `reach` lists the videos under a YouTube hashtag, and a channel's shorts, streams,
+  playlists, podcasts, shows, courses and releases. It can also search in a channel. A
+  list the channel does not have is an error that names the ones it has, except in a
+  browser session. A stream or a premiere that is still to come has `starts`, which is a
+  time in UTC when YouTube gives one.
+- `reach` takes a stored copy of a page only when it is at most 10 minutes old. Before,
+  the service could answer with one of up to two days, so a front page could be
+  yesterday's. `--max-age SECONDS` sets the limit on any command that loads a page, and
+  0 always loads it.
+- `CacheControl` goes out with the names the service reads, such as `maxAge`. Before, the
+  service refused every call that set one.
+- `reach` asks for some pages with a plain request first, on YouTube, X, TikTok,
+  Facebook, Hacker News and Bilibili. When the site refuses that, the next attempt uses
+  a browser, which costs more. `--mode` makes every attempt the same way, except for a
+  transcript, which always takes a browser.
+- `reach` asks once more for a page that comes back blank, as a sign-in page or a check,
+  or as a YouTube list with nothing in it. It then takes no stored copy. That counts
+  toward `--attempts`, `--max-per-page` and `--budget`.
+- `reach` sends YouTube the cookie that declines its optional cookies, except when it
+  reads a transcript. A list sends one more, which asks for times in UTC.
+- `reach read` reads up to 8 links at a time and answers in their order. Under
+  `--budget`, or without a key, it reads them one by one. When an answer cannot be
+  written, it waits for the links on their way and says on stderr what they cost. When
+  the reader of a pipe goes away, as `head` does, it stops at once.
+- `--limit` caps a list as well as a search, in whole entries, and 0 is refused. It cannot
+  go with `--ip mine` or `--signed-in`, which read a page as text. `--max-tokens` drops
+  whole records from the end of a list, and `left_out` says how many.
+- `reach` refuses a link that the action you name does not read before it sends anything,
+  and says which links the action does read.
+- A `reach` search keeps only results on its site. When there are none it is an error. A
+  Hacker News search that matches nothing is an answer, with `records` empty and the
+  reason in `note`, and so is a V2EX topic without replies.
+- One page that is refused on every attempt, or that costs more than `--max-per-page`,
+  no longer ends a list of addresses. `scrape`, `crawl`, `extract`, `links`,
+  `screenshot`, `run` and `reach read` go on to the next one.
+- A page that is out of attempts leaves with code 5 when the site refused it, and 6 when
+  the call failed. Before, both left with 4, which now always means a cap: one you set,
+  or the 15 minutes a page may take. The report counts a refused page in `refused`, and
+  `stopped` is null unless a cap ended the run.
+- A site that refuses with status 412 or 999 counts as a block, so the call is tried
+  again another way, as it is after a 403. That can cost more attempts, up to
+  `--attempts`.
+- Control characters in a page no longer reach the terminal that shows it.
+- `spider-agent --json reach read URL` works. Before, a setting typed ahead of the
+  command made `reach` an address to scrape.
+- The MCP tool `spider_reach` takes an action together with a link. A call with an
+  argument its tool does not take, or with two that do not go together, gets back what
+  the tool does take.
+- `schema` describes the records, and the rows that `reach channels` writes.
+
 ## 0.9.3 (2026-12-30)
 
 - `reach` lists are shorter. Video and repository searches leave out picture

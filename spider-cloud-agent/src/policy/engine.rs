@@ -361,6 +361,12 @@ impl StopReason {
 impl std::fmt::Display for StopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StopReason::Rejected {
+                hint: Hint::Permanent,
+            } => f.write_str("asking again will not change the answer"),
+            StopReason::Rejected {
+                hint: Hint::NeedsSession,
+            } => f.write_str("the page is behind a login"),
             StopReason::Rejected { hint } => write!(f, "rejected, try {hint:?}"),
             StopReason::OutOfCredits => f.write_str("no credits left on the account"),
             StopReason::Budget(kind) => write!(f, "budget exceeded: {kind}"),

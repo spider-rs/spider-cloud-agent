@@ -6,13 +6,17 @@
 //! its navigation and its footer on every page, and a model pays for that
 //! repetition once per page.
 //!
-//! Five cuts, in this order:
+//! Four cuts, in this order:
 //!
 //! 1. blocks that repeat across the pages of one crawl
 //! 2. `data:` URIs past a size
-//! 3. lines that are nothing but a link
-//! 4. runs of blank lines and repeated spaces
-//! 5. a token ceiling, landing on a sentence end
+//! 3. runs of blank lines, and runs of spaces outside code
+//! 4. a token ceiling, landing on the end of a sentence or of a line when one
+//!    is near
+//!
+//! A caller can turn on one more, which drops lines that are nothing but a
+//! link. It is off because those lines are often the page: the headlines of a
+//! front page, a table of contents, a list of releases.
 //!
 //! Boilerplate goes first because it is the only cut that needs more than one
 //! page, and the ceiling goes last because it is the only one that has to know
@@ -116,11 +120,15 @@ impl Trimmed {
 pub struct TrimSettings {
     /// How long a `data:` URI may be before it goes.
     pub data_uri_limit: usize,
-    /// Whether a line that is only a link is dropped. Off when the links are
-    /// what was asked for.
+    /// Whether a line that is only a link is dropped. Off unless a caller
+    /// turns it on.
     pub drop_link_lines: bool,
     /// Whether runs of blank lines and repeated spaces are collapsed.
     pub collapse_blanks: bool,
+    /// Whether a line keeps the spaces it starts with. They nest a list in
+    /// markdown, and they are the structure of a Python or a YAML file. Off
+    /// for HTML, where they only lay out the source.
+    pub keep_indent: bool,
     /// How much of a crawl a block must appear in to count as furniture.
     pub boilerplate_share: f32,
     /// How many pages are needed before boilerplate removal runs.
@@ -131,8 +139,9 @@ impl Default for TrimSettings {
     fn default() -> TrimSettings {
         TrimSettings {
             data_uri_limit: DEFAULT_DATA_URI_LIMIT,
-            drop_link_lines: true,
+            drop_link_lines: false,
             collapse_blanks: true,
+            keep_indent: true,
             boilerplate_share: DEFAULT_BOILERPLATE_SHARE,
             min_pages_for_boilerplate: MIN_PAGES_FOR_BOILERPLATE,
         }
@@ -142,11 +151,11 @@ impl Default for TrimSettings {
 impl TrimSettings {
     /// Settings that fit a need.
     ///
-    /// The only thing the need changes is whether link lines survive, and
-    /// [`Need::Links`] is the one where they are the point.
+    /// The only thing the need changes is whether a line keeps the spaces it
+    /// starts with, and [`Need::Html`] is the one where they say nothing.
     pub fn for_need(need: &Need) -> TrimSettings {
         TrimSettings {
-            drop_link_lines: !matches!(need, Need::Links),
+            keep_indent: !matches!(need, Need::Html),
             ..TrimSettings::default()
         }
     }
@@ -157,6 +166,7 @@ impl TrimSettings {
             data_uri_limit: usize::MAX,
             drop_link_lines: false,
             collapse_blanks: false,
+            keep_indent: true,
             boilerplate_share: 1.1,
             min_pages_for_boilerplate: usize::MAX,
         }
@@ -286,7 +296,7 @@ impl Trimmer {
 
         if self.settings.collapse_blanks {
             let before = out.len();
-            let collapsed = collapse_whitespace(&out);
+            let collapsed = squeeze(&out, self.settings.keep_indent);
             if collapsed.len() < before {
                 reasons.push(TrimReason::Whitespace {
                     bytes: before - collapsed.len(),
@@ -391,15 +401,35 @@ fn mix(first: u64, second: u64) -> u64 {
 
 /// Collapse runs of blank lines to one, and repeated spaces to one.
 ///
+/// A line keeps the spaces it starts with, and a line of code keeps the ones
+/// between its words as well. Code is what stands between the fences of
+/// markdown or inside a `<pre>`.
+///
 /// Trailing spaces go as well, which markdown uses for a hard line break. That
 /// is a deliberate loss: nothing reading this text renders it.
 pub fn collapse_whitespace(text: &str) -> String {
+    squeeze(text, true)
+}
+
+/// [`collapse_whitespace`], with or without the spaces a line starts with.
+fn squeeze(text: &str, keep_indent: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut blank_run = 0usize;
     let mut wrote_anything = false;
+    let mut code = Code::default();
 
     for line in text.lines() {
-        let squeezed = normalize(line);
+        let squeezed = if code.holds(line) {
+            line.trim_end().to_string()
+        } else {
+            let words = normalize(line);
+            if keep_indent && !words.is_empty() {
+                let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t'));
+                indent.chain(words.chars()).collect()
+            } else {
+                words
+            }
+        };
         if squeezed.is_empty() {
             blank_run += 1;
             continue;
@@ -416,6 +446,79 @@ pub fn collapse_whitespace(text: &str) -> String {
     }
 
     out
+}
+
+/// Where the code on a page is, told line by line from the top.
+#[derive(Default)]
+struct Code {
+    /// The fence that is still open.
+    fence: Option<Fence>,
+    /// Whether a `<pre>` is still open.
+    pre: bool,
+    /// Whether the line before had text on it.
+    after_text: bool,
+}
+
+/// What opened a fence, which says what closes it.
+struct Fence {
+    mark: char,
+    long: usize,
+    /// Whether it stands in a quote.
+    quoted: bool,
+}
+
+impl Code {
+    /// Whether this line is code. The lines that open and close it count.
+    fn holds(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        let after_text = std::mem::replace(&mut self.after_text, !line.is_empty());
+        // A quote marks each of its lines, and a list the first one of an entry.
+        let open = self.fence.is_some();
+        let marks = |c: char| {
+            matches!(c, '>' | ' ') || !open && (c.is_ascii_digit() || "-*+.)".contains(c))
+        };
+        let body = line.trim_start_matches(marks);
+        let quoted = line
+            .strip_suffix(body)
+            .is_some_and(|marks| marks.contains('>'));
+        let mark = body.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let long = body.chars().take_while(|c| Some(*c) == mark).count();
+
+        if let Some(fence) = &self.fence {
+            // Code can show a quote with a fence in it.
+            let same = mark == Some(fence.mark) && (fence.quoted || !quoted);
+            if same && long >= fence.long && long == body.len() {
+                self.fence = None;
+            }
+            return true;
+        }
+        // Three backticks with another one further along are code in a sentence.
+        // Tildes right under a line of text underline it, or point at a part of
+        // it, as they do in an error message.
+        let other = match mark {
+            Some('`') => body.chars().skip(long).any(|c| c == '`'),
+            _ => after_text,
+        };
+        if long >= 3 && !other {
+            self.fence = mark.map(|mark| Fence { mark, long, quoted });
+            return true;
+        }
+
+        let was_open = self.pre;
+        let lower = line.to_ascii_lowercase();
+        let opens = lower.rmatch_indices("<pre").find(|(at, tag)| {
+            lower
+                .get(at + tag.len()..)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['>', ' ', '\t']))
+        });
+        match (opens, lower.rfind("</pre")) {
+            (Some((open, _)), Some(close)) => self.pre = open > close,
+            (Some(_), None) => self.pre = true,
+            (None, Some(_)) => self.pre = false,
+            (None, None) => {}
+        }
+        was_open || opens.is_some()
+    }
 }
 
 /// Drop `data:` URIs longer than `limit`, leaving a note of the size.
@@ -435,7 +538,7 @@ pub fn drop_data_uris(text: &str, limit: usize) -> (String, usize, usize) {
         let (uri, after) = from_start.split_at(end);
 
         out.push_str(before);
-        if uri.len() > limit {
+        if uri.len() > limit && is_file(uri) {
             count += 1;
             bytes += uri.len();
             out.push_str(&format!("data:[dropped {} bytes]", uri.len()));
@@ -447,6 +550,32 @@ pub fn drop_data_uris(text: &str, limit: usize) -> (String, usize, usize) {
     out.push_str(rest);
 
     (out, count, bytes)
+}
+
+/// Whether what begins with `data:` is a file written into the page.
+///
+/// A file says what it is before its first comma, or says nothing there. Text
+/// that follows a word such as "metadata:" does neither.
+fn is_file(uri: &str) -> bool {
+    const KINDS: [&str; 9] = [
+        "application",
+        "audio",
+        "font",
+        "image",
+        "message",
+        "model",
+        "multipart",
+        "text",
+        "video",
+    ];
+    let Some((head, _)) = uri.split_once(',') else {
+        return false;
+    };
+    let head = head.strip_prefix("data:").unwrap_or(head);
+    match head.split_once('/') {
+        Some((kind, _)) => KINDS.iter().any(|known| kind.eq_ignore_ascii_case(known)),
+        None => head.is_empty() || head.starts_with(';'),
+    }
 }
 
 /// Drop lines that carry a link and nothing else.
@@ -500,17 +629,19 @@ fn is_link_only(line: &str) -> bool {
     false
 }
 
-/// Cut text down to a token ceiling, landing on a sentence end.
+/// Cut text down to a token ceiling, landing where a sentence or a line ends.
 ///
 /// Returns the text and how many tokens were dropped. The marker that says so
 /// is counted against the ceiling, so what comes back fits the number that was
 /// asked for rather than that number plus an apology.
 ///
-/// With no sentence end inside the ceiling, the cut lands on a word boundary,
-/// and with neither, on the last character that fits. Minified markup has no
-/// whitespace in it at all, and handing that caller an empty string would cost
-/// them the page. A ceiling too small even for the marker returns nothing at
-/// all, because there is nothing honest to return.
+/// With neither in the second half of what fits, the cut lands on a word
+/// boundary, and with none of those, on the last character that fits. A list, a
+/// table or code has no sentences to end, and stopping far back would keep from
+/// the caller most of what they allowed. Minified markup has no whitespace in
+/// it at all, and handing that caller an empty string would cost them the page.
+/// A ceiling too small even for the marker returns nothing at all, because
+/// there is nothing honest to return.
 ///
 /// The ceiling is enforced in [`max_tokens`], not in
 /// [`approx_tokens`](crate::thrift::approx_tokens). A caller who sized a
@@ -644,13 +775,15 @@ fn is_regional_indicator(c: char) -> bool {
     matches!(c, '\u{1f1e6}'..='\u{1f1ff}')
 }
 
-/// The byte index of the last sentence end that fits inside `room` tokens.
+/// The byte index of the last sentence or line end that fits inside `room`
+/// tokens.
 ///
-/// Falls back to the last place a word or a character ends, and to zero when
-/// not even one of those fits.
+/// Falls back to the last place a word or a character ends when that would
+/// leave more than half of the room unused, and to zero when not even a
+/// character fits.
 fn last_boundary_within(text: &str, room: usize) -> usize {
     let mut spent = Ceiling::new();
-    let mut sentence_end = 0usize;
+    let mut whole_end = 0usize;
     let mut word_end = 0usize;
     let mut character_end = 0usize;
 
@@ -698,12 +831,19 @@ fn last_boundary_within(text: &str, room: usize) -> usize {
                     word_end = index;
                     character_end = index;
                 }
+                if c == '\n' {
+                    whole_end = word_end;
+                }
             } else {
                 character_end = next_index;
                 if ends_a_wide_sentence(c) || (ends_a_sentence(c) && followed_by_space) {
-                    sentence_end = next_index;
+                    whole_end = next_index;
                 }
-                if breaks_without_a_space(c) {
+                // A row of links has no space between one and the next. An
+                // address can hold a bracket too, and cut there it would be
+                // another one.
+                let closed = followed_by_space || matches!(next, Some('[' | '!'));
+                if breaks_without_a_space(c) || (c == ')' && closed) {
                     word_end = next_index;
                 }
             }
@@ -712,16 +852,13 @@ fn last_boundary_within(text: &str, room: usize) -> usize {
         after_a_space = c.is_whitespace();
     }
 
-    // A sentence end reads best, a word end next. Falling all the way through
-    // to the last character that fits is what keeps a page with no whitespace
-    // in it from coming back empty.
-    if sentence_end > 0 {
-        sentence_end
-    } else if word_end > 0 {
-        word_end
-    } else {
-        character_end
-    }
+    // A whole sentence or line reads best, a whole word next. Falling all the
+    // way through to the last character that fits is what keeps a page with no
+    // whitespace in it from coming back empty.
+    [whole_end, word_end]
+        .into_iter()
+        .find(|end| *end > 0 && end * 2 >= character_end)
+        .unwrap_or(character_end)
 }
 
 #[cfg(test)]
@@ -1103,6 +1240,78 @@ mod tests {
     }
 
     #[test]
+    fn a_line_keeps_the_spaces_it_starts_with() {
+        let text =
+            "def f(xs):\n    for x in  xs:\n\t\tyield x\n\n* one\n  * two   words\n   \nend\n";
+        let out = collapse_whitespace(text);
+        assert_eq!(
+            out,
+            "def f(xs):\n    for x in xs:\n\t\tyield x\n\n* one\n  * two words\n\nend"
+        );
+        assert_eq!(collapse_whitespace(&out), out);
+        for need in [Need::Markdown, Need::Text] {
+            let trimmed = Trimmer::for_need(&need).trim(text, None);
+            assert_eq!(trimmed.text, out, "{need:?}");
+        }
+    }
+
+    #[test]
+    fn a_fence_keeps_the_spacing_of_the_code_in_it() {
+        for (text, kept) in [
+            (
+                "Run  it:\n```sh\nNAME   STATUS  \n\n\n  web  up\n```\nTwo   words.",
+                "Run it:\n```sh\nNAME   STATUS\n\n  web  up\n```\nTwo words.",
+            ),
+            // A shorter fence inside a longer one is part of the code.
+            ("````\n```\na  b\n````\nc  d", "````\n```\na  b\n````\nc d"),
+            // Code in a sentence opens nothing.
+            ("```a  b``` or  so\nc  d", "```a b``` or so\nc d"),
+            // In a list, in a quote, and with the other mark.
+            (
+                "- ```sh\n  a  b\n  - ~~~\n  ```\nc  d\n```\ne  f\n```",
+                "- ```sh\n  a  b\n  - ~~~\n  ```\nc d\n```\ne  f\n```",
+            ),
+            (
+                "2. ```\n   a  b\n   ```\nc  d",
+                "2. ```\n   a  b\n   ```\nc d",
+            ),
+            ("> ```\n> a  b\n> ```\nc  d", "> ```\n> a  b\n> ```\nc d"),
+            (
+                "~~~\na  b\n```\nc  d\n~~~\ne  f",
+                "~~~\na  b\n```\nc  d\n~~~\ne f",
+            ),
+            // A quote in a list, and a quote that code shows.
+            (
+                "- > ```\n  > a  b\n  > ```\n  > c  d",
+                "- > ```\n  > a  b\n  > ```\n  > c d",
+            ),
+            (
+                "```md\n> ```\n> a  b\n> ```\n```\nc  d",
+                "```md\n> ```\n> a  b\n> ```\n```\nc d",
+            ),
+            // Tildes under a line of text are no fence.
+            ("Title\n~~~~~\nc  d", "Title\n~~~~~\nc d"),
+            ("  f(x)\n  ~~~~^^\nc  d", "  f(x)\n  ~~~~^^\nc d"),
+            // Within code a list mark is code, and what follows it closes nothing.
+            ("```\n- ```\na  b\n```\nc  d", "```\n- ```\na  b\n```\nc d"),
+        ] {
+            assert_eq!(collapse_whitespace(text), kept);
+            assert_eq!(collapse_whitespace(kept), kept);
+        }
+    }
+
+    #[test]
+    fn html_loses_its_layout_and_keeps_its_code() {
+        let text = "<ul>\n    <li>Two   words</li>\n<PRE class=\"py\">def f():\n    return  1\n</PRE>\n    <b>c  d</b>\n\
+                    <pre>a  b</pre>\n    <pre-order>c  d</pre-order>\n    e\n</ul>";
+        let kept = "<ul>\n<li>Two words</li>\n<PRE class=\"py\">def f():\n    return  1\n</PRE>\n<b>c d</b>\n\
+                    <pre>a  b</pre>\n<pre-order>c d</pre-order>\ne\n</ul>";
+        let trimmer = Trimmer::for_need(&Need::Html);
+        assert_eq!(trimmer.trim(text, None).text, kept);
+        assert_eq!(trimmer.trim(kept, None).text, kept);
+    }
+
+    #[test]
     fn a_long_data_uri_goes_and_a_short_one_stays() {
         let long = "x".repeat(400);
         let text = format!(
@@ -1114,6 +1323,23 @@ mod tests {
         assert!(out.contains("data:[dropped"));
         assert!(out.contains("data:image/gif;base64,AAAA"));
         assert!(out.len() < text.len() / 2);
+        // One is a file by what it says of itself, and not by what stands
+        // before it. A script writes a quote as an escape that ends in a digit.
+        for (before, head, file) in [
+            ("\\u0022", "data:image/svg+xml;base64,", true),
+            ("(", "data:;base64,", true),
+            ("(", "data:,", true),
+            ("", "data:Text/html,", true),
+            ("meta", "data:", false),
+            ("meta-", "data:", false),
+            ("\n", "data:a,", false),
+            ("user_", "data:src/a.rs,", false),
+        ] {
+            let text = format!("{before}{head}{}", "\u{6587}".repeat(200));
+            let (out, count, _) = drop_data_uris(&text, 256);
+            assert_eq!(count, usize::from(file), "{before}{head}");
+            assert_eq!(out == text, !file, "{before}{head}");
+        }
     }
 
     #[test]
@@ -1131,11 +1357,21 @@ mod tests {
     }
 
     #[test]
-    fn link_lines_survive_when_the_links_are_what_was_asked_for() {
-        let trimmer = Trimmer::for_need(&Need::Links);
-        let trimmed = trimmer.trim("https://example.com/a\nhttps://example.com/b\n", None);
-        assert!(trimmed.text.contains("https://example.com/b"));
-        assert!(!trimmer.settings().drop_link_lines);
+    fn a_list_of_links_survives_unless_the_cut_is_turned_on() {
+        let text = "# Contents\n\n* [One](https://example.com/1)\nhttps://example.com/2";
+        for need in [Need::Text, Need::Markdown, Need::Html, Need::Links] {
+            let trimmed = Trimmer::for_need(&need).trim(text, None);
+            assert_eq!(trimmed.text, text, "{}", need.label());
+        }
+        assert_eq!(with_link_cut().trim(text, None).text, "# Contents");
+    }
+
+    /// The default cuts, and the one for lines that are only a link.
+    fn with_link_cut() -> Trimmer {
+        Trimmer::new(TrimSettings {
+            drop_link_lines: true,
+            ..TrimSettings::default()
+        })
     }
 
     #[test]
@@ -1152,6 +1388,56 @@ mod tests {
         assert!(body.ends_with('.'), "cut mid sentence: {body:?}");
         assert!(text.starts_with(&body), "kept text is not a prefix");
         assert!(out.contains(&format!("truncated {dropped} tokens")));
+    }
+
+    #[test]
+    fn a_cut_uses_most_of_the_ceiling_on_a_page_without_sentences() {
+        let item = |n: usize| format!("* [Issue {n}](https://example.com/issues/{n}) by ann");
+        let list: Vec<String> = (0..80).map(item).collect();
+        let list = format!("Every open issue.\n{}", list.join("\n"));
+        // One line without a space in it.
+        let row: String = (0..80)
+            .map(|n| format!("[Docs](https://example.com/{n})"))
+            .collect();
+        let row = format!("Menu\n{row}");
+        // One word that never ends, which is what a data file can look like.
+        let word = format!("Start.\n{}", "a1b2".repeat(400));
+        for (text, end) in [(&list, "by ann"), (&row, ")"), (&word, "")] {
+            for ceiling in [200, 400, 600] {
+                let (out, dropped) = truncate_to_tokens(text, ceiling);
+                let kept = kept_part(&out);
+                assert!(dropped > 0 && text.starts_with(kept));
+                assert!(kept.ends_with(end), "{ceiling}: {kept:?}");
+                assert!(
+                    max_tokens(&out) <= ceiling && max_tokens(&out) * 5 > ceiling * 2,
+                    "{} of {ceiling}: {kept:?}",
+                    max_tokens(&out)
+                );
+            }
+        }
+        // An ending that is near enough still wins over the last word.
+        let near = format!("{} The end. And a bit more", "Some words here. ".repeat(8));
+        let (out, _) = truncate_to_tokens(&near, max_tokens(&near) - 1);
+        assert!(kept_part(&out).ends_with('.'), "{out:?}");
+    }
+
+    #[test]
+    fn a_cut_does_not_end_an_address_at_its_bracket() {
+        let link = "https://example.org/wiki/Mercury_(planet)#Orbit_and_rotation";
+        let text = format!(
+            "{} [Mercury]({link})[Venus]({link}) and more",
+            "Some words come before it here".repeat(4)
+        );
+        let (first, _) = text.split_once("[Venus]").expect("two links");
+        let mut whole = 0;
+        for ceiling in 0..=max_tokens(&text) {
+            let (out, _) = truncate_to_tokens(&text, ceiling);
+            let kept = kept_part(&out);
+            assert!(!kept.ends_with("(planet)"), "{ceiling}: {kept}");
+            whole += usize::from(kept == first);
+        }
+        // Between two links it may be cut.
+        assert!(whole > 0);
     }
 
     #[test]
@@ -1188,8 +1474,7 @@ mod tests {
         let text = format!(
             "One.\n\n\n\nhttps://example.com/a\n<img src=\"data:image/png;base64,{long}\">\n"
         );
-        let trimmer = Trimmer::new(TrimSettings::default());
-        let trimmed = trimmer.trim(&text, None);
+        let trimmed = with_link_cut().trim(&text, None);
         assert!(trimmed.removed_bytes() > 400);
         assert!(trimmed
             .reasons

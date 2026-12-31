@@ -20,6 +20,7 @@ mod exit;
 mod input;
 mod optimize;
 mod progress;
+mod readers;
 mod records;
 mod remote;
 mod session;
@@ -28,17 +29,19 @@ mod share;
 mod tunnel;
 mod update;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
 use crate::cli::{Cli, Command};
 use crate::exit::{Code, Failure};
 use crate::progress::Log;
 
 fn main() -> ExitCode {
-    let parsed = match Cli::try_parse() {
+    let words = command_first(std::env::args_os().collect());
+    let parsed = match Cli::try_parse_from(words) {
         Ok(parsed) => parsed,
         Err(error) => return from_clap(error),
     };
@@ -74,6 +77,34 @@ fn main() -> ExitCode {
     }
 }
 
+/// The words of a command line, with the command ahead of settings typed
+/// before it.
+///
+/// `spider-agent --json reach` says what `spider-agent reach --json` does, and
+/// the parser would take `reach` for an address. The words before a command are
+/// settings when they parse alone and name no address.
+fn command_first(mut words: Vec<OsString>) -> Vec<OsString> {
+    let setting = |word: &OsString| word.to_string_lossy().starts_with('-');
+    if !words.get(1).is_some_and(setting) {
+        return words;
+    }
+    let known = Cli::command();
+    let named = |word: &OsString| {
+        let word = word.to_str().unwrap_or_default();
+        known.find_subcommand(word).is_some()
+    };
+    // A command's name can also be the value of a setting, as in --goal links.
+    let settings = |at: usize| {
+        Cli::try_parse_from(words.iter().take(at))
+            .is_ok_and(|cli| cli.default.targets.urls.is_empty())
+    };
+    let command = (1..words.len()).find(|at| words.get(*at).is_some_and(named) && settings(*at));
+    if let Some(moved) = command.and_then(|at| words.get_mut(1..=at)) {
+        moved.rotate_right(1);
+    }
+    words
+}
+
 /// Run the command the caller named, or scrape when they named none.
 pub(crate) async fn dispatch(parsed: &Cli, log: Log) -> Result<Code, Failure> {
     let global = &parsed.global;
@@ -84,7 +115,7 @@ pub(crate) async fn dispatch(parsed: &Cli, log: Log) -> Result<Code, Failure> {
         Some(Command::Crawl(args)) => commands::pages::crawl(global, args, log).await,
         Some(Command::Extract(args)) => commands::pages::extract(global, args, log).await,
         Some(Command::Links(args)) => commands::pages::links(global, args, log).await,
-        Some(Command::Search(args)) => commands::query::search(global, args, log).await,
+        Some(Command::Search(args)) => commands::query::search(global, args, None, log).await,
         Some(Command::Reach(args)) => commands::reach::command(global, args, log).await,
         Some(Command::Watch(args)) => commands::watch::command(global, args, log).await,
         Some(Command::Screenshot(args)) => commands::pages::screenshot(global, args, log).await,

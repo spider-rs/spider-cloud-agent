@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use url::Url;
 
+use spider_cloud_agent::policy::budget::ASSUMED_MINIMUM_COST;
 use spider_cloud_agent::response::{Outcome, PageResult, Pages};
-use spider_cloud_agent::{Budget, RunBudget, Spider};
+use spider_cloud_agent::{Budget, BudgetKind, RunBudget};
 
 use crate::cli::{Format, Global};
 use crate::emit::{Emitter, Item};
@@ -30,20 +31,25 @@ use crate::setup;
 ///
 /// `--budget` and `--wall` are documented as the most the whole run may
 /// spend. The library owns credit admission and settlement. This helper keeps
-/// the run's wall and checks the shared credit balance between pages.
+/// the run's wall, checks the shared credit balance between pages, and tells a
+/// failure that ends the run from one that is about a single page.
 pub struct Caps {
     credits: Option<RunBudget>,
     /// In seconds, as the flag reads it.
     wall: Option<u64>,
+    /// Whether each page has a cap of its own as well.
+    per_page: bool,
     started: Instant,
 }
 
 impl Caps {
-    /// The caps the caller set, counting from now.
-    pub fn new(global: &Global, started: Instant, spider: &Spider) -> Caps {
+    /// The caps the caller set, counting from now. The credits are the
+    /// client's, which a browser session has none of.
+    pub fn new(global: &Global, started: Instant, credits: Option<&RunBudget>) -> Caps {
         Caps {
-            credits: spider.run_budget().cloned(),
+            credits: credits.cloned(),
             wall: global.wall,
+            per_page: global.max_per_page.is_some(),
             started,
         }
     }
@@ -51,11 +57,9 @@ impl Caps {
     /// Which cap is spent before the next page goes out, if one is.
     ///
     /// Credit admission also checks the estimate immediately before each send.
-    pub fn spent(&self, _report: &Report) -> Option<&'static str> {
-        if let Some(cap) = &self.credits {
-            if cap.remaining() < spider_cloud_agent::policy::budget::ASSUMED_MINIMUM_COST {
-                return Some("budget");
-            }
+    pub fn spent(&self) -> Option<&'static str> {
+        if self.out_of_credits() {
+            return Some("budget");
         }
         if let Some(seconds) = self.wall {
             if self.started.elapsed() >= Duration::from_secs(seconds) {
@@ -66,13 +70,70 @@ impl Caps {
     }
 
     /// What the next operation may spend, out of what the run has left.
-    pub fn budget(&self, global: &Global, _report: &Report) -> Budget {
+    pub fn budget(&self, global: &Global) -> Budget {
         let mut budget = setup::budget(global);
         if let Some(seconds) = self.wall {
             let left = Duration::from_secs(seconds).saturating_sub(self.started.elapsed());
             budget = budget.with_wall(left);
         }
         budget
+    }
+
+    /// Whether what is left would not pay for one more page.
+    fn out_of_credits(&self) -> bool {
+        self.credits
+            .as_ref()
+            .is_some_and(|cap| cap.remaining() < ASSUMED_MINIMUM_COST)
+    }
+
+    /// Whether every address after this failure would end the same way.
+    ///
+    /// A refused key, a destination that cannot be written and a spent cap on
+    /// the run all do. A site that refused says nothing about the next site,
+    /// and a page that cost more than one page may says nothing about the
+    /// next page.
+    fn ended_by(&self, failure: &Failure) -> bool {
+        match failure.cap {
+            Some(BudgetKind::Credits) if self.per_page => self.out_of_credits(),
+            Some(BudgetKind::Credits) => self.credits.is_some(),
+            Some(BudgetKind::Time) => self.wall.is_some(),
+            Some(_) => false,
+            None => matches!(failure.code, Code::Auth | Code::Output),
+        }
+    }
+
+    /// The cap on the run that this failure ran into, if it is one that ends
+    /// the run.
+    pub fn stopped_by(&self, failure: &Failure) -> Option<&'static str> {
+        match failure.cap.filter(|_| self.ended_by(failure))? {
+            BudgetKind::Time => Some("time"),
+            _ => Some("budget"),
+        }
+    }
+
+    /// Write a failure against one address, keep the worst, and say whether
+    /// the run should stop here.
+    ///
+    /// A run cap that ended one operation is the same stop as one found spent
+    /// between two, and the report says so either way.
+    pub fn record(
+        &self,
+        emitter: &mut Emitter,
+        report: &mut Report,
+        worst: &mut Option<Failure>,
+        url: Option<&Url>,
+        failure: Failure,
+    ) -> Run<bool> {
+        let ended = self.ended_by(&failure);
+        if let Some(reason) = self.stopped_by(&failure) {
+            report.stopped = Some(reason);
+        }
+        if failure.code == Code::Refused {
+            report.refused += 1;
+        }
+        emitter.write(error_item(url, &failure))?;
+        worsen(worst, failure);
+        Ok(ended)
     }
 }
 
@@ -101,27 +162,6 @@ pub fn close_caps(report: &mut Report, stopped: Option<&'static str>, worst: &mu
             ),
         );
     }
-}
-
-/// Write a failure against one address, keep the worst, and say whether the
-/// run should stop here.
-///
-/// A budget failure from inside one operation is the same stop as a cap
-/// spent between two, and the report says so either way.
-pub fn record(
-    emitter: &mut Emitter,
-    report: &mut Report,
-    worst: &mut Option<Failure>,
-    url: Option<&Url>,
-    failure: Failure,
-) -> Run<bool> {
-    if failure.code == Code::Budget {
-        report.stopped = Some("budget");
-    }
-    emitter.write(error_item(url, &failure))?;
-    let fatal = is_fatal(failure.code);
-    worsen(worst, failure);
-    Ok(fatal)
 }
 
 /// Take one operation's result apart into records and totals.
@@ -166,31 +206,34 @@ pub fn error_item(url: Option<&Url>, failure: &Failure) -> Item {
     }
 }
 
-/// Whether a failure against one address should stop the whole run.
-///
-/// A key the service refused and a cap that ran out both mean every address
-/// after this one fails the same way, and some of those attempts still cost
-/// money. A site that refused says nothing about the next site.
-pub const fn is_fatal(code: Code) -> bool {
-    matches!(code, Code::Auth | Code::Budget | Code::Output)
-}
-
 /// Close the run: write the report where it belongs, and say how to leave.
 ///
 /// Under text output the report is a stderr line, because stdout carries the
 /// payload. Under JSON and NDJSON it is the last record, so a caller that
-/// parses lines never has to read prose to learn what a run cost.
+/// parses lines never has to read prose to learn what a run cost. A
+/// destination that cannot take it does not hide the cost, so the line goes to
+/// stderr after all.
 pub fn finish(
     emitter: &mut Emitter,
     report: &Report,
     log: &crate::progress::Log,
     worst: Option<Failure>,
 ) -> Run<Code> {
-    match emitter.format() {
-        Format::Text => log.say(report.line()),
-        Format::Json | Format::Ndjson => emitter.write_report(report.item())?,
-    }
-    emitter.finish()?;
+    let written = match emitter.format() {
+        Format::Text => {
+            log.say(report.line());
+            emitter.finish()
+        }
+        Format::Json | Format::Ndjson => {
+            let written = emitter.write_report(report.item());
+            let written = written.and_then(|()| emitter.finish());
+            if written.as_ref().is_err_and(|failure| !failure.is_silent()) {
+                log.say(report.line());
+            }
+            written
+        }
+    };
+    written?;
     match worst {
         Some(failure) => {
             if !failure.is_silent() {

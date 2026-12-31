@@ -56,7 +56,7 @@ Exit codes:
 | 1 | failed, and none of the others describes it |
 | 2 | usage, or an input that could not be read |
 | 3 | auth: no key, a refused key, or a balance of zero |
-| 4 | budget: a cap stopped the run |
+| 4 | budget: a cap stopped the run or one page of it, such as `--budget` or `--wall` |
 | 5 | the site refused every attempt |
 | 6 | transport: the call never reached the service, or it failed |
 | 7 | output: a destination could not be written |
@@ -64,6 +64,8 @@ Exit codes:
 A site that refused is code 5 and a key that was refused is code 3, which is
 the same split the library makes between the two status planes. Retrying the
 first from another address can work. Retrying the second buys the same refusal.
+A list goes on past a page that fails, and the run leaves with the code of the
+worst one.
 `transform` uses code 1 when conversion attempts produce no usable document,
 because it works on supplied markup and fetches no site.
 
@@ -101,6 +103,8 @@ spider-agent <url>            scrape, which is what you get with no command
   extract    named fields, and no page bytes
   links      the links on a page
   search     a query
+  reach      a known site, by link or by channel and action
+  watch      a remote browser drawn in the terminal
   screenshot a picture, into a file
   transform  convert markup you already hold, fetching nothing
   run        work a goal over addresses until a cap stops it
@@ -110,6 +114,7 @@ spider-agent <url>            scrape, which is what you get with no command
   keys       the API keys on the account, as metadata
   profile    the account: plan limits, totals and billing caps
   login      sign in through a browser and store the key
+  setup      add these commands to the agent clients on this computer
   router     store, show or clear a provider fallback every page request carries
   optimize   store, show or clear how the parameter optimizer runs
   route      what transport would be chosen. Local, no call, no spend
@@ -125,6 +130,16 @@ to pull, whether the page needs a browser, what to wait for. The first fetch on
 a path nobody has asked for yet goes away and works one out, which is slow and
 can fail while it tries, and the query string is not part of the target. Reach
 for scrape unless you want the stored config.
+
+The service can answer with a copy of a page it stored up to two days ago.
+`--max-age SECONDS` sets the limit on any command that loads a page, and 0
+always loads it. `reach` asks for a copy of at most 10 minutes unless you set
+another limit.
+
+`reach read` returns all of a page's text, so use it for a discussion, a package
+page or a list. From a site it has a reader for it returns named facts, and from a
+repository the README. Every other command that loads a page and returns markdown
+or text keeps what the service takes for the article. `--max-tokens` caps either one.
 
 ## Provider fallback
 
@@ -343,8 +358,8 @@ alone.
 
 Set `SPIDER_AGENT_NO_UPDATE` to any non-empty value, or pass `--no-update`,
 to turn all of it off. Then no check runs, nothing downloads, a file staged
-earlier stays uninstalled, and `update` exits 2. Put `--no-update` after the
-command name, like every other flag. Debug builds never update themselves.
+earlier stays uninstalled, and `update` exits 2. Debug builds never update
+themselves.
 
 When `CI` is set to a non-empty value, as most CI services set it, runs start
 no check and leave a staged update uninstalled, so a pipeline never swaps its

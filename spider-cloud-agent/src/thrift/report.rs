@@ -168,7 +168,9 @@ impl Pages {
                 // keeps its heading and nothing under it.
                 let ceiling = (!budget.is_unlimited()).then_some(ceiling);
                 let body = trimmer.trim(first_pass, ceiling).text;
-                let body = body.trim_end();
+                // The spaces its first line starts with would break the sum
+                // the frame was costed by.
+                let body = body.trim();
                 if !body.is_empty() {
                     out.push_str(body);
                     out.push('\n');

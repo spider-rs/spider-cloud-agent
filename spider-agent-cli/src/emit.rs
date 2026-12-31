@@ -11,8 +11,9 @@
 //! `a-z0-9-` replaced, so it carries no separator and cannot climb out of the
 //! directory it was given.
 
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -85,6 +86,8 @@ pub struct FileRules {
 pub struct Emitter {
     format: Format,
     dest: Dest,
+    /// Whether a terminal shows what is written.
+    screen: bool,
     rules: FileRules,
     buffered: Vec<Value>,
     report: Option<Value>,
@@ -104,6 +107,8 @@ impl Emitter {
         output_dir: Option<&str>,
         rules: FileRules,
     ) -> Run<Emitter> {
+        let screen = matches!((output, output_dir), (Some("-"), _) | (None, None))
+            && std::io::stdout().is_terminal();
         let dest = match (output, output_dir) {
             // A dash names stdin on every flag that reads, so on the flag
             // that writes it names stdout. Read as a file name it would
@@ -132,6 +137,7 @@ impl Emitter {
         Ok(Emitter {
             format,
             dest,
+            screen,
             rules,
             buffered: Vec::new(),
             report: None,
@@ -145,6 +151,7 @@ impl Emitter {
         Emitter {
             format,
             dest: Dest::Stream(stream),
+            screen: false,
             rules: FileRules {
                 force: false,
                 mkdir: false,
@@ -176,7 +183,7 @@ impl Emitter {
                         ..self.rules
                     },
                 )?;
-                write_payload(&mut file, &item, format)?;
+                write_payload(&mut file, &item, format, false)?;
                 file.flush().map_err(Failure::from)
             }
             (Dest::Stream(stream), Format::Json) => {
@@ -185,7 +192,7 @@ impl Emitter {
                 Ok(())
             }
             (Dest::Stream(stream), format) => {
-                write_payload(stream, &item, format)?;
+                write_payload(stream, &item, format, self.screen)?;
                 // Flushed per item on purpose. A caller reading the pipe is
                 // meant to have this page before the next one is fetched.
                 stream.flush().map_err(Failure::from)
@@ -236,10 +243,7 @@ impl Emitter {
                 }
                 Value::Object(document)
             };
-            let encoded = serde_json::to_string(&document)
-                .map_err(|e| Failure::new(Code::Failed, format!("could not encode: {e}")))?;
-            stream.write_all(encoded.as_bytes())?;
-            stream.write_all(b"\n")?;
+            write_line(stream, &document, self.screen)?;
         }
         if let Dest::Stream(stream) = &mut self.dest {
             stream.flush()?;
@@ -248,12 +252,43 @@ impl Emitter {
     }
 }
 
+/// Text without the characters that drive a terminal.
+///
+/// A page can hold the codes that move the cursor, set the title or fill the
+/// clipboard, and whoever wrote the page picks them.
+pub fn harmless(text: &str) -> Cow<'_, str> {
+    let drives = |letter: char| letter.is_control() && !matches!(letter, '\n' | '\t');
+    if text.contains(drives) {
+        Cow::Owned(text.replace(drives, ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// What to write of a text: all of it, or what a terminal may be given.
+fn shown(text: &str, screen: bool) -> Cow<'_, str> {
+    if screen {
+        harmless(text)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Write one value on a line of its own.
+fn write_line(out: &mut dyn Write, value: &Value, screen: bool) -> Run<()> {
+    let encoded = serde_json::to_string(value)
+        .map_err(|e| Failure::new(Code::Failed, format!("could not encode: {e}")))?;
+    out.write_all(shown(&encoded, screen).as_bytes())?;
+    out.write_all(b"\n").map_err(Failure::from)
+}
+
 /// Write one item to one stream, in the shape asked for.
-fn write_payload(out: &mut dyn Write, item: &Item, format: Format) -> Run<()> {
+fn write_payload(out: &mut dyn Write, item: &Item, format: Format, screen: bool) -> Run<()> {
     match format {
         Format::Text => match (&item.bytes, &item.text) {
             (Some(bytes), _) => out.write_all(bytes).map_err(Failure::from),
             (None, Some(text)) => {
+                let text = shown(text, screen);
                 out.write_all(text.as_bytes())?;
                 if !text.ends_with('\n') {
                     out.write_all(b"\n")?;
@@ -264,12 +299,7 @@ fn write_payload(out: &mut dyn Write, item: &Item, format: Format) -> Run<()> {
             // body on purpose.
             (None, None) => Ok(()),
         },
-        Format::Json | Format::Ndjson => {
-            let encoded = serde_json::to_string(&item.value)
-                .map_err(|e| Failure::new(Code::Failed, format!("could not encode: {e}")))?;
-            out.write_all(encoded.as_bytes())?;
-            out.write_all(b"\n").map_err(Failure::from)
-        }
+        Format::Json | Format::Ndjson => write_line(out, &item.value, screen),
     }
 }
 
@@ -417,6 +447,29 @@ mod tests {
     fn the_extension_follows_the_format() {
         let json = file_name(Some(&url("https://example.com/")), 1, Format::Ndjson, "md");
         assert!(json.ends_with(".json"), "{json}");
+    }
+
+    /// A page picks its own words, so it must not also get to drive the
+    /// terminal they are shown in. A file or a pipe gets the page as it is.
+    #[test]
+    fn a_page_cannot_drive_the_terminal_that_shows_it() {
+        let page = "a\u{1b}]0;title\u{7}b\u{9b}2Jc\r\n\td \u{7f8e}";
+        assert_eq!(harmless(page), "a]0;titleb2Jc\n\td \u{7f8e}");
+        let item =
+            Item::structured(serde_json::json!({ "body": page })).with_text(page.to_string(), "md");
+        let written = |format: Format, screen: bool| {
+            let mut out = Vec::new();
+            assert!(write_payload(&mut out, &item, format, screen).is_ok());
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(written(Format::Text, false), format!("{page}\n"));
+        let line = written(Format::Ndjson, false);
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), item.value);
+        for format in [Format::Text, Format::Ndjson] {
+            let out = written(format, true);
+            let bad = |letter: char| letter.is_control() && letter != '\n' && letter != '\t';
+            assert!(!out.contains(bad), "{out:?}");
+        }
     }
 
     #[test]

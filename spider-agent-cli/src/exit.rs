@@ -8,7 +8,7 @@
 use std::fmt;
 use std::process::ExitCode;
 
-use spider_cloud_agent::{AuthCause, Error};
+use spider_cloud_agent::{Attempt, AuthCause, BudgetKind, Error};
 
 // Declare the variants and their enumeration together so a new variant cannot
 // compile without also appearing in the schema and its coverage tests.
@@ -90,6 +90,8 @@ pub struct Failure {
     pub code: Code,
     /// What to print on stderr, in one line.
     pub message: String,
+    /// The cap that stopped the call, when one did.
+    pub cap: Option<BudgetKind>,
 }
 
 impl Failure {
@@ -98,6 +100,7 @@ impl Failure {
         Failure {
             code,
             message: message.into(),
+            cap: None,
         }
     }
 
@@ -153,6 +156,14 @@ impl From<std::io::Error> for Failure {
 /// key.
 impl From<Error> for Failure {
     fn from(error: Error) -> Failure {
+        let cap = match &error {
+            Error::BudgetExceeded {
+                kind: BudgetKind::Attempts,
+                attempts,
+            } if !attempts.is_empty() => return out_of_attempts(attempts),
+            Error::BudgetExceeded { kind, .. } => Some(*kind),
+            _ => None,
+        };
         let code = match &error {
             Error::Auth { .. } => Code::Auth,
             Error::InsufficientCredits => Code::Auth,
@@ -180,8 +191,35 @@ impl From<Error> for Failure {
             },
             _ => error.to_string(),
         };
-        Failure::new(code, message)
+        Failure {
+            cap,
+            ..Failure::new(code, message)
+        }
     }
+}
+
+/// A page that was asked for as often as it may be, and never came back whole.
+///
+/// Nothing the caller wanted to save ran out, so this reads the way any other
+/// walk that ended without a page does: refused when the site answered, and a
+/// failed call when it never did.
+fn out_of_attempts(attempts: &[Attempt]) -> Failure {
+    let times = match attempts.len() {
+        1 => "1 attempt".to_string(),
+        many => format!("{many} attempts"),
+    };
+    let page = attempts
+        .iter()
+        .rev()
+        .filter_map(|attempt| attempt.page)
+        .find(|page| !page.is_unknown());
+    let call = attempts.last().map(|attempt| attempt.api);
+    let (code, status) = match (page, call) {
+        (Some(page), _) => (Code::Refused, format!(", {page}")),
+        (None, Some(call)) if call.code() != 0 => (Code::Transport, format!(", {call}")),
+        (None, _) => (Code::Transport, String::new()),
+    };
+    Failure::new(code, format!("no usable page after {times}{status}"))
 }
 
 /// The one thing to do about a key that did not work, so the stderr line
@@ -231,7 +269,7 @@ mod tests {
 
     use spider_cloud_agent::policy::{Observed, Reached, StopReason};
     use spider_cloud_agent::response::Hint;
-    use spider_cloud_agent::{ApiStatus, BudgetKind};
+    use spider_cloud_agent::ApiStatus;
     use std::time::Duration;
 
     /// A status the way the crate mints one, through the documented replay
@@ -430,11 +468,12 @@ mod tests {
     #[test]
     fn a_budget_stop_has_its_own_code() {
         let stopped: Failure = Error::BudgetExceeded {
-            kind: spider_cloud_agent::BudgetKind::Credits,
+            kind: BudgetKind::Credits,
             attempts: Vec::new(),
         }
         .into();
         assert_eq!(stopped.code, Code::Budget);
         assert_eq!(stopped.code.number(), 4);
+        assert_eq!(stopped.cap, Some(BudgetKind::Credits));
     }
 }

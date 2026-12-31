@@ -50,8 +50,14 @@ pub enum Error {
     /// [`Error::Api`], [`Error::Auth`] or [`Error::Transport`], because what
     /// stopped it is a fact about the call rather than about a page.
     #[error(
-        "no usable page after {} attempts: {reason}{}",
+        "no usable page after {} {}: {reason}{}{}",
         .attempts.len(),
+        if .attempts.len() == 1 { "attempt" } else { "attempts" },
+        .last
+            .as_deref()
+            .filter(|page| !page.status.is_unknown())
+            .map(|page| format!(", {}", page.status))
+            .unwrap_or_default(),
         .source.as_deref().map(|s| format!(", {s}")).unwrap_or_default()
     )]
     Exhausted {
