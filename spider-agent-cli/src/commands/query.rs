@@ -33,6 +33,8 @@ pub async fn search(
     } else {
         setup::client(global)?
     };
+    // The search has a country of its own, next to the one its pages load from.
+    let country = setup::country(global)?;
     let mut emitter = setup::emitter(global, Format::Ndjson)?;
     let mut report = Report {
         targets: 1,
@@ -44,8 +46,8 @@ pub async fn search(
 
     if args.fetch_pages {
         log.note(format!("searching for {query} and reading every result"));
-        let call = pin!(spider.search(&query), global, links);
-        let mut call = call;
+        let mut call = pin!(spider.search(&query), global, links);
+        call.search_mut().country = country;
         if let Some(limit) = args.limit {
             call = call.limit(limit);
         }
@@ -59,6 +61,7 @@ pub async fn search(
     } else {
         log.note(format!("searching for {query}"));
         let mut call = spider.search(&query);
+        call.search_mut().country = country;
         if let Some(limit) = args.limit {
             call = call.limit(limit);
         }
@@ -80,6 +83,7 @@ pub async fn search(
                         fields.insert("action".into(), json!(site.action));
                     }
                     report.served += 1;
+                    report.add_thrift(&records::weight(entry));
                     emitter.write(item)?;
                 }
                 if report.served == 0 && !hosts.is_empty() {

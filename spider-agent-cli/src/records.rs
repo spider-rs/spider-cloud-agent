@@ -13,7 +13,7 @@ use url::Url;
 // drift out of step with another.
 use spider_cloud_agent::auth::router::StoredRouter;
 use spider_cloud_agent::response::{Body, FailedPage, Hint, Page, SearchEntry};
-use spider_cloud_agent::thrift::ThriftReport;
+use spider_cloud_agent::thrift::{approx_tokens, ThriftReport};
 use spider_cloud_agent::{Credits, RouteDecision};
 
 use crate::emit::Item;
@@ -276,6 +276,18 @@ pub fn result(entry: &SearchEntry) -> Item {
         Some(url) => item.with_url(url),
         None => item,
     }
+}
+
+/// What a search result weighs: its title, its address and its description.
+pub fn weight(entry: &SearchEntry) -> ThriftReport {
+    let parts = [
+        entry.title.as_deref(),
+        Some(entry.url.as_str()),
+        entry.description.as_deref(),
+    ];
+    let said: Vec<&str> = parts.into_iter().flatten().collect();
+    let said = said.join("\n");
+    ThriftReport::untrimmed(said.len(), approx_tokens(&said))
 }
 
 /// One row off the account.

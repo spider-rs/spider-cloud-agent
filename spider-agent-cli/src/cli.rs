@@ -238,8 +238,9 @@ call."
     Route(RouteArgs),
     /// The command tree and the record schema, as JSON.
     Schema,
-    /// Add the MCP server to the agent clients on this machine.
-    #[command(long_about = "Add the MCP server to the agent clients on this machine.
+    /// Add the MCP server and the skill to the agent clients on this machine.
+    #[command(
+        long_about = "Add the MCP server and the skill to the agent clients on this machine.
 
 Looks for Claude Code, Codex, Cursor, Windsurf, Claude Desktop and VS Code, and \
 registers spider-agent mcp with each one it finds, under the name spider. \
@@ -247,8 +248,15 @@ Claude Code, Codex and VS Code are asked through their own commands. The \
 others keep a JSON file, and one entry is added to it. Every other server a \
 client has is left alone, and a second run changes nothing.
 
+The skill is one text file that tells an agent which command to run. It goes \
+where each client reads skills: ~/.claude/skills for Claude Code, ~/.agents/skills \
+for Codex, Cursor and Windsurf, and ~/.copilot/skills for VS Code. Claude Desktop \
+gets the server only. A skill that is there stays as it is, and a client with the \
+spider-reach plugin gets no second copy.
+
 --dry-run says what would change and writes nothing. --client names the \
-clients to set up, instead of every one found.")]
+clients to set up, instead of every one found."
+    )]
     Setup(SetupArgs),
     /// Serve these commands as tools over the Model Context Protocol, on
     /// stdin and stdout.

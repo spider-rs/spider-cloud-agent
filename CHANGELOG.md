@@ -5,6 +5,22 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.10.1 (2027-01-01)
+
+- `setup` also adds a skill, one text file that tells an agent which command to run. It
+  goes where Claude Code, Codex, Cursor, Windsurf and VS Code read skills. A skill that
+  is there stays as it is, and a client with the `spider-reach` plugin gets no second
+  copy. Each copy has a `skill` record. When it added something, it says that an open
+  client needs a restart.
+- `--country` sets where a search is made from, with `search` and with a `reach` search.
+  Before, it set only where the pages load from under `--fetch-pages`. Without that
+  option it did nothing, and a code that is not two letters was not refused.
+- `reach reddit subreddit` takes a link that ends in `/best`, `/hot`, `/new`, `/rising`
+  or `/top`. The posts come in the order of the subreddit's front page, and `note` says
+  so.
+- The report after a `search` gives the size of the results in bytes and tokens. Before,
+  both were 0.
+
 ## 0.10.0 (2026-12-31)
 
 - `reach` reads more of each site. New are posts, comments and communities on Reddit,

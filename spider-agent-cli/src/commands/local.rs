@@ -91,7 +91,7 @@ fn document() -> serde_json::Value {
             "optimize": "store how the parameter optimizer runs (mode and weights file) in ~/.spider/optimize.json. The optimizer scores the valid edits to a request after the router has picked the mode, the pool and the wait, and writes at most one set on the first attempt: shadow scores and changes nothing, apply writes the pick onto the fields the caller left unset, off sends the request as it is. It never edits a field the caller set, and a request that fixes the mode, the pool or the country is not passed to it. Without weights the scorer abstains, so apply edits nothing. Every command that fetches pages reads the file; --optimize and --optimize-model override it for one run, and --no-optimize or SPIDER_AGENT_NO_OPTIMIZE leaves it out. show writes an optimize record. Local, no call.",
             "route": "what transport would be chosen. Local, no call, no spend.",
             "schema": "this document.",
-            "setup": "add the server in mcp to the agent clients on this machine: Claude Code, Codex, Cursor, Windsurf, Claude Desktop and VS Code, whichever are found. Writes one setup record per client. --dry-run changes nothing. Local, no call.",
+            "setup": "add the server in mcp to the agent clients on this machine: Claude Code, Codex, Cursor, Windsurf, Claude Desktop and VS Code, whichever are found, and the skill that tells an agent which command to run. Writes one setup record per client and one skill record per copy. --dry-run changes nothing. Local, no call.",
             "update": "install the newest release now. Reports on stderr. Exit 0 installed or current, 1 refused or failed, 2 turned off, 6 unreachable, 7 not this tool's to replace."
         },
         "goals": ["text", "markdown", "html", "links", "metadata", "fields", "screenshot", "raw"],
@@ -200,6 +200,13 @@ fn document() -> serde_json::Value {
                 "status": "added|already|would_add|not_found|failed",
                 "how": "string, the file written or the command run",
                 "detail": "string or null, the reason when it failed"
+            },
+            "skill": {
+                "type": "skill",
+                "clients": "array of the clients that read this copy",
+                "status": "added|already|would_add|failed",
+                "how": "string, the file, or the plugin that already brings the skill",
+                "detail": "string or null, the reason when it failed or was left as it is"
             },
             "router": {
                 "type": "router",

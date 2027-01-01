@@ -62,7 +62,10 @@ spider-agent setup
 ```
 
 For Codex alone, run `spider-agent setup --client codex` instead. Setup preserves
-other MCP servers. Once connected, try asking your agent to find a source.
+other MCP servers. It also adds a skill, one text file that tells your agent which
+command to run. A skill that is already there stays as it is.
+
+Once connected, try asking your agent to find a source.
 
 > Use Spider to find the Tokio 1.0 release announcement. Read the original post,
 > summarize its stability guarantees in three lines, and include the source URL.

@@ -39,9 +39,11 @@ pub const ALLOWED_ENV_VARS: &[&str] = &[
     // The opt out that leaves the optimizer out of one run.
     "SPIDER_AGENT_NO_OPTIMIZE",
     // Read by `spider-agent setup` to find the agent clients on the machine:
-    // the search path for their commands, and where Windows keeps app config.
+    // the search path for their commands, where Windows keeps app config, and
+    // where Claude Code reads skills when a person has moved its folder.
     "PATH",
     "APPDATA",
+    "CLAUDE_CONFIG_DIR",
 ];
 
 /// Bytes at the front of a model artifact that may hold printable ASCII, for a magic

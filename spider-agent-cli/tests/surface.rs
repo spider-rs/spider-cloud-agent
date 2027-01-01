@@ -2577,6 +2577,48 @@ fn reach_says_when_a_search_matched_nothing() {
     assert_eq!(page["note"], "No story matches these words.");
 }
 
+/// A country goes to the search itself, whichever command makes it. Without
+/// one the service picks.
+#[test]
+fn a_search_is_made_from_the_country_it_names() {
+    let base = stub_each(|call, _| {
+        let asked = call["country"].as_str().unwrap_or("none");
+        let url = format!("https://www.reddit.com/r/{asked}/");
+        serde_json::json!({ "content": [{ "url": url, "title": "T", "description": "D" }] })
+    });
+    let from = |args: &[&str]| {
+        let output = run_against(&base, args);
+        let found = document(&output);
+        assert_eq!(code(&output), 0, "{found}");
+        found["items"][0]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    for words in [&["search", "a"][..], &["reach", "reddit", "search", "a"]] {
+        let named = from(&[words, &["--json", "--country", "de"]].concat()).to_lowercase();
+        assert_eq!(named, "https://www.reddit.com/r/de/", "{words:?}");
+        let bare = from(&[words, &["--json"]].concat());
+        assert_eq!(bare, "https://www.reddit.com/r/none/", "{words:?}");
+    }
+    let output = run_against(&base, &["search", "a", "--country", "germany"]);
+    assert_eq!(code(&output), 2);
+}
+
+/// The closing report says what the results weigh, as it does for pages.
+#[test]
+fn a_search_reports_the_size_of_its_results() {
+    let url = "https://example.com/a";
+    let base = stub_each(
+        move |_, _| serde_json::json!({ "content": [{ "url": url, "title": "T", "description": "D" }] }),
+    );
+    let report = &document(&run_against(&base, &["search", "a", "--json"]))["report"];
+    let bytes = format!("T\n{url}\nD").len();
+    assert_eq!(report["wire_bytes"], bytes, "{report}");
+    assert_eq!(report["returned_bytes"], bytes, "{report}");
+    assert_ne!(report["approx_tokens_out"], 0, "{report}");
+}
+
 /// A list that comes as markdown keeps whole entries under a limit, and a cap
 /// on tokens is on what is left of it.
 #[test]
@@ -2826,4 +2868,58 @@ fn reach_keeps_a_site_search_on_its_site() {
         message.contains("no page on ") && message.contains("reddit.com"),
         "{found_}"
     );
+}
+
+/// `setup` on a machine with one client: the server goes in the client's own
+/// file, the skill in the folder it reads, and a second run changes neither.
+#[test]
+fn setup_adds_the_server_and_the_skill_once() {
+    let home = std::env::temp_dir().join(format!("spider-agent-setup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".cursor")).expect("a home with one client");
+    // Each record's type and status, and whether it asked for a restart.
+    let setup = |words: &[&str]| -> (Vec<(String, String)>, bool) {
+        let output = Command::new(env!("CARGO_BIN_EXE_spider-agent"))
+            .args(["setup", "--ndjson"])
+            .args(words)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &home)
+            // No client's own command is on the path, so none is run.
+            .env("PATH", "")
+            .env("SPIDER_AGENT_NO_UPDATE", "1")
+            .output()
+            .expect("the binary runs");
+        assert_eq!(code(&output), 0, "{output:?}");
+        let records = stdout(&output)
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).expect("a record");
+                let word = |name: &str| record[name].as_str().unwrap_or_default().to_string();
+                (word("type"), word("status"))
+            })
+            .collect();
+        (records, stderr(&output).contains("needs a restart"))
+    };
+    let both = |status: &str| {
+        let records = ["setup", "skill"].map(|kind| (kind.to_string(), status.to_string()));
+        (records.to_vec(), status == "added")
+    };
+    let server = home.join(".cursor/mcp.json");
+    let skill = home.join(".agents/skills/spider-reach/SKILL.md");
+
+    assert_eq!(setup(&["--dry-run"]), both("would_add"));
+    assert!(!server.exists() && !skill.exists());
+
+    assert_eq!(setup(&[]), both("added"));
+    let written = std::fs::read_to_string(&skill).expect("the skill");
+    assert!(
+        written.starts_with("---\nname: spider-reach\n"),
+        "{written}"
+    );
+    assert!(server.exists());
+
+    assert_eq!(setup(&[]), both("already"));
+    assert_eq!(std::fs::read_to_string(&skill).expect("the skill"), written);
+    let _ = std::fs::remove_dir_all(&home);
 }

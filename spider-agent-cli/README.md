@@ -114,7 +114,7 @@ spider-agent <url>            scrape, which is what you get with no command
   keys       the API keys on the account, as metadata
   profile    the account: plan limits, totals and billing caps
   login      sign in through a browser and store the key
-  setup      add these commands to the agent clients on this computer
+  setup      add these commands, and a skill for them, to the agent clients on this computer
   router     store, show or clear a provider fallback every page request carries
   optimize   store, show or clear how the parameter optimizer runs
   route      what transport would be chosen. Local, no call, no spend
