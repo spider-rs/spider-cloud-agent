@@ -199,7 +199,7 @@ fn document() -> serde_json::Value {
                 "client": "claude-code|codex|cursor|windsurf|claude-desktop|vscode",
                 "status": "added|already|would_add|not_found|failed",
                 "how": "string, the file written or the command run",
-                "detail": "string or null, the reason when it failed"
+                "detail": "string or null, the reason when it failed or was left as it is"
             },
             "skill": {
                 "type": "skill",

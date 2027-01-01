@@ -278,8 +278,9 @@ pub fn result(entry: &SearchEntry) -> Item {
     }
 }
 
-/// What a search result weighs: its title, its address and its description.
-pub fn weight(entry: &SearchEntry) -> ThriftReport {
+/// What a search result weighs, in bytes and tokens: its title, its address and
+/// its description.
+pub fn weight(entry: &SearchEntry) -> (usize, usize) {
     let parts = [
         entry.title.as_deref(),
         Some(entry.url.as_str()),
@@ -287,7 +288,7 @@ pub fn weight(entry: &SearchEntry) -> ThriftReport {
     ];
     let said: Vec<&str> = parts.into_iter().flatten().collect();
     let said = said.join("\n");
-    ThriftReport::untrimmed(said.len(), approx_tokens(&said))
+    (said.len(), approx_tokens(&said))
 }
 
 /// One row off the account.

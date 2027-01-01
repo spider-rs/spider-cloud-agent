@@ -134,7 +134,8 @@ for scrape unless you want the stored config.
 The service can answer with a copy of a page it stored up to two days ago.
 `--max-age SECONDS` sets the limit on any command that loads a page, and 0
 always loads it. `reach` asks for a copy of at most 10 minutes unless you set
-another limit.
+another limit. With `search`, the limit is on the list of results as well. The
+tools `spider_reach` and `spider_scrape` take it as `max_age`.
 
 `reach read` returns all of a page's text, so use it for a discussion, a package
 page or a list. From a site it has a reader for it returns named facts, and from a

@@ -455,8 +455,9 @@ fn plan(name: &str, arguments: &Map<String, Value>) -> Result<Plan, String> {
         "spider_scrape" => {
             words.push("scrape".to_string());
             goal(arguments, &mut words, &mut input)?;
+            max_age(arguments, &mut words)?;
             tail.push(required(arguments, "url")?);
-            &["url", "goal", "selectors"]
+            &["url", "goal", "selectors", "max_age"]
         }
         "spider_crawl" => {
             words.push("crawl".to_string());
@@ -495,10 +496,19 @@ fn plan(name: &str, arguments: &Map<String, Value>) -> Result<Plan, String> {
             if flag(arguments, "signed_in")? {
                 words.push("--signed-in".to_string());
             }
+            max_age(arguments, &mut words)?;
             let (url, input) = (text(arguments, "url")?, text(arguments, "input")?);
             let (channel, action) = (text(arguments, "channel")?, text(arguments, "action")?);
             tail.extend(reach(url, channel, action, input)?);
-            &["url", "channel", "action", "input", "limit", "signed_in"]
+            &[
+                "url",
+                "channel",
+                "action",
+                "input",
+                "limit",
+                "signed_in",
+                "max_age",
+            ]
         }
         "spider_links" => {
             words.push("links".to_string());
@@ -658,6 +668,15 @@ fn caps(arguments: &Map<String, Value>, words: &mut Vec<String>) -> Result<(), S
     Ok(())
 }
 
+/// Write how old a stored copy may be. Only the tools that read one page take
+/// it, because every agent session pays for each argument in the list.
+fn max_age(arguments: &Map<String, Value>, words: &mut Vec<String>) -> Result<(), String> {
+    if let Some(seconds) = whole(arguments, "max_age")? {
+        words.extend(["--max-age".to_string(), seconds.to_string()]);
+    }
+    Ok(())
+}
+
 /// Write what the call wants back: a goal, or named fields.
 ///
 /// Selectors travel as the call's input and are read through `--selectors -`,
@@ -792,11 +811,12 @@ fn tools() -> Value {
     let goal = json!({ "type": "string", "enum": GOALS, "description": "What to return. markdown is the default. links and metadata skip the page content and cost less." });
     let selectors = json!({ "type": "object", "minProperties": 1, "additionalProperties": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }, "description": "Named fields to pull out, as field name to CSS selector, or to a list of selectors tried in order. A selector that starts with a slash is XPath. With selectors only the fields come back, never the page." });
     let url = json!({ "type": "string", "description": "The address, with its scheme." });
+    let max_age = |default: &str| json!({ "type": "integer", "minimum": 0, "description": format!("The oldest stored copy to accept, in seconds. {default} when left out. 0 loads the page now.") });
     json!([
         tool(
             "spider_scrape",
             "Read one web page and return it as markdown, text, HTML, links, metadata or named fields.",
-            json!({ "url": url, "goal": goal, "selectors": selectors }),
+            json!({ "url": url, "goal": goal, "selectors": selectors, "max_age": max_age("Two days") }),
             &["url"],
             Some(&caps),
         ),
@@ -831,7 +851,8 @@ fn tools() -> Value {
                 "action": { "type": "string", "description": "What to do there, such as issues, or transcript for the url of a video." },
                 "input": { "type": "string", "description": "The name, link or query the action takes." },
                 "signed_in": { "type": "boolean", "description": "Read as the person, in the browser they signed in to and share. Only when they asked for it." },
-                "limit": { "type": "integer", "minimum": 1, "description": "How many results a search or a list returns." }
+                "limit": { "type": "integer", "minimum": 1, "description": "How many results a search or a list returns." },
+                "max_age": max_age("600 for a page")
             }),
             &[],
             Some(&caps),
@@ -1157,6 +1178,20 @@ mod tests {
         assert!(capped("spider_scrape", json!({ "url": url })).is_empty());
         let listed = tools().to_string();
         assert!(listed.contains(&format!("cut at {all} tokens")));
+    }
+
+    /// A price read from a stored page is a wrong answer that looks right, so a
+    /// call can say how old its page may be.
+    #[test]
+    fn a_read_says_how_old_its_page_may_be() {
+        for tool in ["spider_reach", "spider_scrape"] {
+            let call = json!({ "url": "https://example.com", "max_age": 0 });
+            let words = plan(tool, &arguments(call)).unwrap().words;
+            let parsed = Cli::try_parse_from(&words).unwrap();
+            assert_eq!(parsed.global.max_age, Some(0), "{tool}");
+            let call = json!({ "url": "https://example.com", "max_age": "now" });
+            assert!(plan(tool, &arguments(call)).is_err(), "{tool}");
+        }
     }
 
     #[test]

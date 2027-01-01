@@ -1707,6 +1707,24 @@ async fn the_report_counts_the_links_it_handed_back() {
     );
 }
 
+/// A list of results is handed over whole, so what arrived is what the caller
+/// gets. The report had no size for it at all.
+#[tokio::test]
+async fn the_report_counts_a_list_of_results() {
+    let answer = r#"{"content":[{"url":"https://example.com/a","title":"A"}]}"#;
+    let stub = serve(&[answer]);
+    let outcome = client(&stub)
+        .search("example")
+        .send()
+        .await
+        .expect("a list");
+    let report = outcome.thrift;
+    assert_eq!(report.wire_bytes, answer.len());
+    assert_eq!(report.returned_bytes, answer.len());
+    assert_ne!(report.approx_tokens_in, 0);
+    assert_eq!(report.approx_tokens_out, report.approx_tokens_in);
+}
+
 /// The report names every cut, and a token ceiling does not hide the others.
 #[tokio::test]
 async fn the_report_names_what_was_cut() {

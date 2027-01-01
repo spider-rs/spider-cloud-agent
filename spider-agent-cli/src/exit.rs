@@ -189,6 +189,7 @@ impl From<Error> for Failure {
                 Some(step) => format!("{error}. {step}"),
                 None => error.to_string(),
             },
+            Error::Transport(call) if call.is_connect() => format!("{error}. {NO_NETWORK}"),
             _ => error.to_string(),
         };
         Failure {
@@ -213,14 +214,21 @@ fn out_of_attempts(attempts: &[Attempt]) -> Failure {
         .rev()
         .filter_map(|attempt| attempt.page)
         .find(|page| !page.is_unknown());
-    let call = attempts.last().map(|attempt| attempt.api);
-    let (code, status) = match (page, call) {
+    let (code, status) = match (page, attempts.last()) {
         (Some(page), _) => (Code::Refused, format!(", {page}")),
-        (None, Some(call)) if call.code() != 0 => (Code::Transport, format!(", {call}")),
-        (None, _) => (Code::Transport, String::new()),
+        (None, Some(last)) if last.api.code() != 0 => (Code::Transport, format!(", {}", last.api)),
+        (None, _) => (
+            Code::Transport,
+            format!(", no answer from the service. {NO_NETWORK}"),
+        ),
     };
     Failure::new(code, format!("no usable page after {times}{status}"))
 }
+
+/// What to look at when no answer came back. An agent often runs its commands
+/// where the network is off, and the bare error does not say so.
+const NO_NETWORK: &str =
+    "Check the network connection. A command in a sandbox has none until it is allowed";
 
 /// The one thing to do about a key that did not work, so the stderr line
 /// names the next step and not only what went wrong.

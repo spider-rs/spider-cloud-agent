@@ -1445,14 +1445,20 @@ fn an_unreachable_service_leaves_with_six() {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 1), 0)).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let output = run_against(&base, &["credits"]);
-    assert_eq!(
-        code(&output),
-        6,
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("transport"));
+    for (words, what) in [
+        (&["credits"][..], "transport"),
+        (&["search", "rust"][..], "transport"),
+        (
+            &["scrape", "https://example.com/"][..],
+            "no answer from the service",
+        ),
+    ] {
+        let output = run_against(&base, words);
+        let said = stderr(&output);
+        assert_eq!(code(&output), 6, "{words:?}: {said}");
+        assert!(said.contains(what), "{words:?}: {said}");
+        assert!(said.contains("Check the network"), "{words:?}: {said}");
+    }
 }
 
 #[test]
@@ -2601,22 +2607,56 @@ fn a_search_is_made_from_the_country_it_names() {
         let bare = from(&[words, &["--json"]].concat());
         assert_eq!(bare, "https://www.reddit.com/r/none/", "{words:?}");
     }
-    let output = run_against(&base, &["search", "a", "--country", "germany"]);
-    assert_eq!(code(&output), 2);
+    for (code_given, says) in [("germany", "germany is not"), ("", "the country is empty")] {
+        let output = run_against(&base, &["search", "a", "--country", code_given]);
+        assert_eq!(code(&output), 2);
+        assert!(stderr(&output).contains(says), "{output:?}");
+    }
 }
 
-/// The closing report says what the results weigh, as it does for pages.
+/// The closing report says what arrived and what was handed over, as it does
+/// for pages. A search of one site leaves out the results from others.
 #[test]
 fn a_search_reports_the_size_of_its_results() {
     let url = "https://example.com/a";
-    let base = stub_each(
-        move |_, _| serde_json::json!({ "content": [{ "url": url, "title": "T", "description": "D" }] }),
-    );
-    let report = &document(&run_against(&base, &["search", "a", "--json"]))["report"];
-    let bytes = format!("T\n{url}\nD").len();
-    assert_eq!(report["wire_bytes"], bytes, "{report}");
-    assert_eq!(report["returned_bytes"], bytes, "{report}");
-    assert_ne!(report["approx_tokens_out"], 0, "{report}");
+    let answer =
+        serde_json::json!({ "content": [{ "url": url, "title": "T", "description": "D" }] });
+    let arrived = answer.to_string().len();
+    let base = stub_each(move |_, _| answer.clone());
+    let handed = format!("T\n{url}\nD").len();
+    for (words, exit, bytes) in [
+        (&["search", "a", "--json"][..], 0, handed),
+        (&["reach", "reddit", "search", "a", "--json"], 1, 0),
+    ] {
+        let output = run_against(&base, words);
+        assert_eq!(code(&output), exit, "{output:?}");
+        let report = &document(&output)["report"];
+        assert_eq!(report["wire_bytes"], arrived, "{report}");
+        assert_eq!(report["returned_bytes"], bytes, "{report}");
+        assert_ne!(report["approx_tokens_in"], 0, "{report}");
+        assert_eq!(report["approx_tokens_out"] == 0, bytes == 0, "{report}");
+    }
+}
+
+/// The service keeps lists of results too. An age that was given and not sent
+/// would pass an older list off as the one from now.
+#[test]
+fn a_search_sends_the_age_its_results_may_have() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let _ = sender.send(call["cache"]["maxAge"].clone());
+        serde_json::json!({ "content": [{ "url": "https://www.reddit.com/r/a/", "title": "T" }] })
+    });
+    for words in [&["search", "a"][..], &["reach", "reddit", "search", "a"]] {
+        for (more, age) in [
+            (&[][..], serde_json::Value::Null),
+            (&["--max-age", "0"], serde_json::json!(0)),
+            (&["--max-age", "60"], serde_json::json!(60_000)),
+        ] {
+            assert_eq!(code(&run_against(&base, &[words, more].concat())), 0);
+            assert_eq!(seen.recv().expect("a call"), age, "{words:?} {more:?}");
+        }
+    }
 }
 
 /// A list that comes as markdown keeps whole entries under a limit, and a cap
@@ -2868,6 +2908,193 @@ fn reach_keeps_a_site_search_on_its_site() {
         message.contains("no page on ") && message.contains("reddit.com"),
         "{found_}"
     );
+}
+
+/// Put a stand-in for a client's own program in `folder`.
+#[cfg(unix)]
+fn stand_in(folder: &std::path::Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = folder.join(name);
+    std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("the stand-in");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("a mode");
+}
+
+/// VS Code cannot be asked which servers it has, so `setup` reads the file that
+/// its command writes, and runs the command when the server is not in it. The
+/// command writes an entry new and drops comments, so it is not run when the
+/// file has either.
+#[cfg(unix)]
+#[test]
+fn setup_adds_the_server_to_vs_code_once() {
+    let root = std::env::temp_dir().join(format!("spider-agent-code-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let kept = if cfg!(target_os = "macos") {
+        "Library/Application Support/Code/User"
+    } else {
+        ".config/Code/User"
+    };
+    for folder in ["bin", kept] {
+        std::fs::create_dir_all(root.join(folder)).expect("a folder");
+    }
+    stand_in(&root.join("bin"), "code", "echo \"$2\" >> \"$HOME/asked\"");
+    let setup = |ends: i32| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spider-agent"))
+            .args(["setup", "--client", "vscode", "--ndjson"])
+            .env("HOME", &root)
+            .env("PATH", root.join("bin"))
+            .env("SPIDER_AGENT_NO_UPDATE", "1")
+            .output()
+            .expect("the binary runs");
+        assert_eq!(code(&output), ends, "{output:?}");
+        let first = stdout(&output)
+            .lines()
+            .next()
+            .expect("a record")
+            .to_string();
+        let record: serde_json::Value = serde_json::from_str(&first).expect("JSON");
+        record["status"].as_str().unwrap_or_default().to_string()
+    };
+    let asked = || std::fs::read_to_string(root.join("asked")).expect("what it was asked");
+
+    assert_eq!(setup(0), "added");
+    let server: serde_json::Value = serde_json::from_str(&asked()).expect("one server");
+    assert_eq!(server["name"], "spider");
+
+    let file = root.join(kept).join("mcp.json");
+    let read = || std::fs::read_to_string(&file).expect("its file");
+    let mut mine = serde_json::json!({ "servers": { "spider": {
+        "type": "stdio", "command": server["command"], "args": server["args"],
+        "env": { "TZ": "UTC" },
+    } } });
+    std::fs::write(&file, mine.to_string()).expect("its file");
+    assert_eq!(setup(0), "already");
+
+    let right = mine.clone();
+    mine["servers"]["spider"]["command"] = "/old/spider-agent".into();
+    std::fs::write(&file, mine.to_string()).expect("its file");
+    assert_eq!(setup(0), "added");
+    let written: serde_json::Value = serde_json::from_str(&read()).expect("JSON");
+    assert_eq!(written, right);
+
+    let servers = right["servers"].to_string();
+    for (servers, ends, status) in [("{}", 7, "failed"), (servers.as_str(), 0, "already")] {
+        let commented = format!("{{ // mine\n \"servers\": {servers} }}");
+        std::fs::write(&file, &commented).expect("its file");
+        assert_eq!(setup(ends), status);
+        assert_eq!(read(), commented);
+    }
+    assert_eq!(asked().lines().count(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Claude Code and Codex also name a server that only the folder has in which
+/// they are asked, and one whose program is gone or that is turned off.
+#[cfg(unix)]
+#[test]
+fn setup_asks_about_every_folder_and_says_what_it_leaves() {
+    let root = std::env::temp_dir().join(format!("spider-agent-asks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("project");
+    for folder in ["bin", "project"] {
+        std::fs::create_dir_all(root.join(folder)).expect("a folder");
+    }
+    let setup = |client: &str, program: &str, everywhere: &str| {
+        let script = format!(
+            "[ \"$1 $2\" = 'mcp get' ] || exit 0
+if [ . -ef / ]; then {everywhere}; else echo 'Command: /this/folder/has'; fi"
+        );
+        stand_in(&root.join("bin"), program, &script);
+        let output = Command::new(env!("CARGO_BIN_EXE_spider-agent"))
+            .args(["setup", "--client", client, "--ndjson"])
+            .env("HOME", &root)
+            .env("PATH", root.join("bin"))
+            .env("SPIDER_AGENT_NO_UPDATE", "1")
+            .env("CLAUDE_CONFIG_DIR", "")
+            .current_dir(&project)
+            .output()
+            .expect("the binary runs");
+        assert_eq!(code(&output), 0, "{output:?}");
+        let said = stdout(&output);
+        let first = said.lines().next().expect("a record");
+        let record: serde_json::Value = serde_json::from_str(first).expect("JSON");
+        let word = |name: &str| record[name].as_str().unwrap_or_default().to_string();
+        (word("status"), word("detail"))
+    };
+
+    let scope = |scope: &str| {
+        format!("echo '  Scope: {scope}'; echo '  Command: /gone/spider-agent'; echo '  Args: mcp'")
+    };
+    let only_here = scope("Local config (private to you in this project)");
+    for nothing in ["exit 1", only_here.as_str()] {
+        let (status, _) = setup("claude-code", "claude", nothing);
+        assert_eq!(status, "added");
+    }
+
+    let gone = scope("User config (available in all your projects)");
+    let (status, detail) = setup("claude-code", "claude", &gone);
+    assert_eq!(status, "already");
+    for words in [
+        "starts /gone/spider-agent",
+        "run claude mcp remove spider -s user and",
+    ] {
+        assert!(detail.contains(words), "{detail}");
+    }
+
+    let (status, detail) = setup("codex", "codex", "echo '{\"enabled\":false}'");
+    assert_eq!(status, "already");
+    assert!(detail.contains("marked as disabled"), "{detail}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `setup` with a stand-in for Claude Code that answers every question with
+/// yes. Nothing is read or written outside the folder this makes.
+#[cfg(unix)]
+#[test]
+fn setup_with_claude_code_writes_where_it_reads_or_nowhere() {
+    let root = std::env::temp_dir().join(format!("spider-agent-claude-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let here = root.join("here");
+    for folder in ["bin", "here"] {
+        std::fs::create_dir_all(root.join(folder)).expect("a folder");
+    }
+    stand_in(&root.join("bin"), "claude", "exit 0");
+    let setup = |home: &str, words: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_spider-agent"))
+            .args(["setup", "--client", "claude-code", "--ndjson"])
+            .args(words)
+            .env("HOME", root.join(home))
+            .env("PATH", root.join("bin"))
+            .env("SPIDER_AGENT_NO_UPDATE", "1")
+            // Set and empty is how a shell script hands over what it has not.
+            .env("CLAUDE_CONFIG_DIR", "")
+            .current_dir(&here)
+            .output()
+            .expect("the binary runs")
+    };
+    let skill = |home: &str| root.join(home).join(".claude/skills/spider-reach/SKILL.md");
+
+    // An answer that has nowhere to go stops the run before it changes anything.
+    std::fs::write(here.join("taken"), "mine").expect("a file");
+    let output = setup("one", &["--output", "taken"]);
+    assert_eq!(code(&output), 7, "{output:?}");
+    assert!(!skill("one").exists());
+
+    // Named twice, set up once.
+    let output = setup("one", &["--client", "claude-code"]);
+    assert_eq!(code(&output), 0, "{output:?}");
+    assert_eq!(stdout(&output).lines().count(), 2, "{output:?}");
+    assert!(skill("one").exists());
+    assert!(!here.join("skills").exists());
+
+    // What failed is on stderr when the answer itself goes to a file.
+    std::fs::create_dir_all(root.join("two")).expect("a folder");
+    std::fs::write(root.join("two/.claude"), "a file in the way").expect("a file");
+    let output = setup("two", &["--quiet", "--output", "answer"]);
+    assert_eq!(code(&output), 7, "{output:?}");
+    let said = stderr(&output);
+    assert!(said.contains("the skill for claude-code"), "{said}");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// `setup` on a machine with one client: the server goes in the client's own

@@ -6,15 +6,16 @@ description: Read the live web through a remote browser. Use when the person ask
 # Spider Reach
 
 Start each command with `spider-agent`. If the answer is `command not found`, start it with
-`~/.local/bin/spider-agent`. If that file does not exist either, the program is not installed.
-Show the person this line and ask them to run it in their own terminal, on macOS or Linux:
+`~/.local/bin/spider-agent`. If that file does not exist either, use the tools with `spider_` in
+their names. Without those, the program is not installed. Show the person this line and ask them
+to run it in their own terminal, on macOS or Linux:
 
 ```bash
 curl -fsSL https://spider.cloud/install/spider-agent.sh | sh
 ```
 
-The program runs in a shell on their computer. In a chat that has no shell there, say that this
-skill does not work in it.
+The program runs in a shell on their computer. In a chat with no shell there and no `spider_`
+tools, say that this skill does not work in it.
 
 ## Pick the command
 
@@ -30,18 +31,23 @@ skill does not work in it.
 | To see the browser | tell them to run `spider-agent watch URL` in their own terminal |
 
 With the MCP server connected, `spider_reach`, `spider_search`, `spider_scrape` and
-`spider_crawl` do the same.
+`spider_crawl` do the same. Use them where your commands have no network, which is how Codex
+starts. Without the server, ask the person to allow the network for the command. Some Spider
+servers have no `spider_reach`. Ask their `spider_scrape` for the `return_format` markdown.
 
 Posts, profiles, videos and lists come back as named facts, such as author, time, link and
 text. A `note` says what is missing, such as the comments on a Reddit post. Tell the person
 when their question needs that part.
 
-A page can be a stored copy from the last 10 minutes. Add `--max-age 0` when the answer has to
-be true now, such as a price or a score.
+`reach` can answer from a stored copy of a page that is up to 10 minutes old, and `crawl` from
+one that is up to two days old. Add `--max-age 0` when the answer has to be true now, such as a
+price or a score. `spider_reach` and `spider_scrape` take it as `max_age`. A `spider_scrape` with
+no `max_age` takes `cache` as `{"maxAge": 0}`.
 
-You get all of a page's text, and some pages are long. Add `--max-tokens 8000` when the first
-part is enough, or `--limit 10` for the first entries of a list. The cap is a ceiling: plain
-English comes to about a third of it. `[truncated N tokens]` at the end means there is more.
+`reach` gives you all of a page's text, and some pages are long. Add `--max-tokens 8000` when the
+first part is enough, or `--limit 10` for the first entries of a list. The cap is a ceiling:
+plain English comes to about a third of it. `[truncated N tokens]` or `[N more left out]` at the
+end means there is more.
 
 ## Rules
 

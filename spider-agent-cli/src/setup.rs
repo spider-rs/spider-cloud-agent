@@ -409,6 +409,7 @@ pub fn pool(global: &Global) -> Option<ProxyPool> {
 pub fn country(global: &Global) -> Run<Option<Country>> {
     match &global.country {
         None => Ok(None),
+        Some(code) if code.trim().is_empty() => Err(Failure::usage("the country is empty.")),
         Some(code) => match Country::new(code) {
             Some(country) => Ok(Some(country)),
             None => Err(Failure::usage(format!(
