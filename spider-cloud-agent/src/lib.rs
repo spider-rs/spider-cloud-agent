@@ -50,6 +50,7 @@ pub use spider_route::{
 };
 pub use status::{ApiClass, ApiStatus, PageClass, PageStatus};
 pub use thrift::{Need, ThriftReport, TokenBudget};
+pub use transport::RateLimit;
 
 /// Result alias used across the crate.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -94,6 +94,12 @@ read_from names it and url stays the link you gave. A list printed as text gives
 the start of a long entry, and the entry's own link the rest. --json gives all \
 of it.
 
+A link that an app makes when a person shares something, such as \
+https://vm.tiktok.com/CODE, does not say which page it is for. It is opened \
+first to see where it leads, and that page is read. leads_to names it. A Reddit \
+thread behind one can take a minute, so that one is asked for again only after a \
+quick answer.
+
 Up to 8 links are read at a time, and the answers come in the order of the \
 links. When a cap or a failure ends the run, the ones already on their way are \
 waited for and counted in the report. When what reads the output goes away, as \

@@ -313,6 +313,18 @@ impl Spider {
         self.policy.as_ref()
     }
 
+    /// This client with another policy, for the calls of a run that should
+    /// stop or climb differently from the rest.
+    ///
+    /// The two share everything else: the connection, the key, the run budget
+    /// and what is known about each site.
+    pub fn with_policy(&self, policy: Policy) -> Spider {
+        Spider {
+            policy: Some(policy),
+            ..self.clone()
+        }
+    }
+
     /// What picks the settings for a first attempt.
     ///
     /// The shipped rules unless a caller named their own. Every operation
@@ -916,6 +928,25 @@ mod tests {
 
         let raw = format!("{:?}", spider.raw());
         assert!(!raw.contains(SECRET), "{raw}");
+    }
+
+    /// Two budgets for one run would let it spend twice what it may.
+    #[test]
+    fn a_client_with_another_policy_shares_the_run() {
+        let spider = SpiderBuilder::new()
+            .key(SECRET)
+            .run_budget(RunBudget::new(Credits(1.0)))
+            .build()
+            .expect("a client");
+        let other = spider.with_policy(Policy::standard().with_max_attempts(1));
+        assert!(spider.policy().is_none());
+        assert_eq!(other.policy().map(|policy| policy.max_attempts), Some(1));
+        assert!(Arc::ptr_eq(&spider.transport, &other.transport));
+        assert!(Arc::ptr_eq(&spider.memory, &other.memory));
+        let reserve = |one: &Spider| one.run_budget().and_then(|run| run.reserve(Credits(0.75)));
+        let held = reserve(&other);
+        assert!(held.is_some());
+        assert!(reserve(&spider).is_none());
     }
 
     #[test]

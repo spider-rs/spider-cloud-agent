@@ -55,9 +55,10 @@ end means there is more.
 2. Give the source link for each fact that you take from a page.
 3. Exit code 5 means the site refused: a sign-in page, a human check, or a site that does not
    load yet. Say which. Do not retry in a loop, and do not guess what the page says.
-4. Exit code 3 means an account is needed. Single pages can work without one. Run
-   `spider-agent login --device --no-wait`, give the person the link and the code, then run
-   `spider-agent login --device --resume`.
+4. Exit code 3 needs the person, and the message says why. When it asks for an account, run
+   `spider-agent login --device --no-wait`, give them the link and the code, then run
+   `spider-agent login --device --resume`. When the credits are used up, give them the link in
+   the message. Single pages can work without an account.
 5. Reads cost credits. For more than 50 pages, tell the person the count first and set
    `--budget`.
 6. Never ask for a password or a key in the chat.

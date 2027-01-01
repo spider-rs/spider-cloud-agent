@@ -32,7 +32,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use url::Url;
 
-use crate::error::{AuthCause, Error};
+use crate::error::{spoken, AuthCause, Error};
 use crate::params::ReturnFormat;
 use crate::response::content::MultiBody;
 use crate::response::costs::Costs;
@@ -44,6 +44,9 @@ use crate::response::Body;
 /// `free` or `free-*` token, rate limited by the caller's address, and answers
 /// a call with no Authorization header with a payment challenge.
 const FREE_BEARER: &str = "Bearer free-agent";
+
+/// The longest wait that the limit for a minute can ask for.
+const MINUTE: Duration = Duration::from_secs(60);
 use crate::status::{ApiStatus, PageStatus};
 use crate::Result;
 
@@ -797,7 +800,15 @@ impl Reply {
         if self.asks_for_an_account() {
             return Some(Error::Auth {
                 cause: AuthCause::SignInRequired,
-                message: message.unwrap_or_else(|| "this call needs an account".to_string()),
+                message: match self.wait().filter(|_| self.status.code() == 429) {
+                    // The service tells everyone to slow down. That is right
+                    // for the minute and no help once the day's reads are gone.
+                    Some(wait) => format!(
+                        "the free reads without an account are used up, and the next one is in {}",
+                        spoken(wait)
+                    ),
+                    None => message.unwrap_or_else(|| "this call needs an account".to_string()),
+                },
             });
         }
         Some(match self.status.code() {
@@ -809,7 +820,7 @@ impl Reply {
             _ => Error::Api {
                 status: self.status,
                 message,
-                retry_after: self.retry_after.or(self.rate_limit.reset),
+                retry_after: self.wait(),
             },
         })
     }
@@ -822,14 +833,25 @@ impl Reply {
         }
     }
 
+    /// How long the service asked to wait before the next call.
+    pub(crate) fn wait(&self) -> Option<Duration> {
+        self.retry_after.or(self.rate_limit.reset)
+    }
+
     /// Whether the service turned away a call that carried no key.
     ///
     /// It marks those answers with a `code` of its own, so this reads the code
     /// and never guesses from the status: a 402 with no such code is still a
     /// balance that ran out.
+    ///
+    /// Calls with no key have a limit for a minute and one for a day, and both
+    /// carry the same code. The wait tells them apart. What lasts a minute at
+    /// most is waited out, and anything longer is the end of the day's reads.
     fn asks_for_an_account(&self) -> bool {
-        if !matches!(self.status.code(), 401 | 402) {
-            return false;
+        match self.status.code() {
+            401 | 402 => {}
+            429 if self.wait().is_some_and(|wait| wait > MINUTE) => {}
+            _ => return false,
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.body) else {
             return false;
@@ -1427,6 +1449,39 @@ mod tests {
         .as_error()
         .expect("an error");
         assert!(matches!(limited, Error::Api { .. }), "{limited:?}");
+    }
+
+    /// Calls with no key have a limit for a minute and one for a day, and the
+    /// service marks both with the same code. Only the wait tells them apart.
+    #[test]
+    fn the_end_of_the_free_reads_asks_to_sign_in_and_a_minute_s_pause_does_not() {
+        const FREE: &str = r#"{"error":"Free tier rate limit reached. Slow down.","code":"free_tier_rate_limited"}"#;
+        const PAID: &str = r#"{"error":"Rate limit exceeded","status":429}"#;
+        let limited = |body: &str, seconds: u64| {
+            let mut reply = reply(429, body);
+            reply.retry_after = Some(Duration::from_secs(seconds));
+            reply.as_error().expect("an error")
+        };
+        let pause = limited(FREE, 60);
+        assert!(matches!(pause, Error::Api { .. }), "{pause:?}");
+        for (seconds, when) in [(61, "about 2 minutes"), (44_324, "about 13 hours")] {
+            match limited(FREE, seconds) {
+                Error::Auth { cause, message } => {
+                    assert_eq!(cause, AuthCause::SignInRequired);
+                    assert!(message.contains("used up"), "{message}");
+                    assert!(message.ends_with(when), "{message}");
+                }
+                other => panic!("{seconds} seconds became {other:?}"),
+            }
+        }
+        // The same wait in the other header.
+        let mut reset = reply(429, FREE);
+        reset.rate_limit.reset = Some(Duration::from_secs(3_600));
+        let reset = reset.as_error().expect("an error");
+        assert!(matches!(reset, Error::Auth { .. }), "{reset:?}");
+        // An account that has to wait is not asked to sign in.
+        let paid = limited(PAID, 44_324);
+        assert!(matches!(paid, Error::Api { .. }), "{paid:?}");
     }
 
     #[test]

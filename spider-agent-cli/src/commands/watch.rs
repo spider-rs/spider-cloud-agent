@@ -137,10 +137,13 @@ async fn watch(session: &mut Session, opened: &url::Url, mut door: Option<&mut D
         // A password typed into a session the service has not promised to keep
         // to itself could end up where others read it, and one typed before
         // the site is known could go to anyone.
-        let hands_on = typed.is_some() && session.private() && !page.url.is_empty();
+        let able = typed.is_some() && session.private();
+        let known = !page.url.is_empty();
+        let hands_on = able && known;
         let lending = door.is_some().then_some(lent);
         let line = page.line(&hint(
-            hands_on,
+            able,
+            known,
             lending,
             errand.as_ref().map(|one| &one.url),
         ));
@@ -235,7 +238,7 @@ async fn watch(session: &mut Session, opened: &url::Url, mut door: Option<&mut D
             if input == Input::Leave {
                 return Ok(Code::Ok);
             }
-            if !hands_on {
+            if !hands_on && errand.is_none() {
                 continue;
             }
             if input == Input::Lend {
@@ -313,19 +316,21 @@ fn refusal(lent: bool, opened: &url::Url, asked: &url::Url) -> Option<String> {
     })
 }
 
-/// What the person can do now.
-fn hint(hands_on: bool, lent: Option<bool>, reading: Option<&url::Url>) -> String {
-    match (reading, hands_on, lent) {
-        (Some(url), _, _) => format!("an agent is reading {}, any key stops it", url.path()),
-        (None, false, _) => "view only, Ctrl-C leaves".to_string(),
-        (None, true, Some(true)) => {
-            "agents may read, Ctrl-G keeps them out, Ctrl-C leaves".to_string()
-        }
-        (None, true, Some(false)) => {
-            "sign in, then Ctrl-G lets agents read, Ctrl-C leaves".to_string()
-        }
-        (None, true, None) => "click and type, Ctrl-C leaves".to_string(),
+/// What the person can do now: `able` is whether this terminal can pass on what
+/// they do, and `known` whether the browser has said which page it shows. A busy
+/// page can keep it from saying so for a while.
+fn hint(able: bool, known: bool, lent: Option<bool>, reading: Option<&url::Url>) -> String {
+    if let Some(url) = reading {
+        return format!("an agent is reading {}, any key stops it", url.path());
     }
+    let words = match (able, known, lent) {
+        (false, _, _) => "view only, Ctrl-C leaves",
+        (true, false, _) => "the page is loading, Ctrl-C leaves",
+        (true, true, Some(true)) => "agents may read, Ctrl-G keeps them out, Ctrl-C leaves",
+        (true, true, Some(false)) => "sign in, then Ctrl-G lets agents read, Ctrl-C leaves",
+        (true, true, None) => "click and type, Ctrl-C leaves",
+    };
+    words.to_string()
 }
 
 /// A page an agent asked for, while it loads.
@@ -725,8 +730,10 @@ mod tests {
         assert!(refusal(false, &opened, &page).unwrap().contains("Ctrl-G"));
         assert!(refusal(true, &opened, &page).is_none());
         assert!(refusal(true, &opened, &away).is_some());
-        assert!(hint(true, Some(false), None).contains("Ctrl-G lets agents read"));
-        assert!(hint(false, Some(false), None).contains("view only"));
+        assert!(hint(true, true, Some(false), None).contains("Ctrl-G lets agents read"));
+        assert!(hint(true, false, Some(false), None).contains("the page is loading"));
+        assert!(hint(false, true, Some(false), None).contains("view only"));
+        assert!(hint(true, false, Some(true), Some(&page)).contains("any key stops it"));
     }
 
     fn errand(url: &str) -> (Errand, oneshot::Receiver<Result<Seen, String>>) {

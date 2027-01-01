@@ -12,19 +12,19 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 ## Credentials
 
 1. **A key never reaches a log line, an error message, a `Debug` output, a fixture or a commit.**
-   The bearer header is the only place the key is written (`spider-cloud-agent/src/transport.rs:718`
-   (`fn bearer(`)), `REDACTED` stands in everywhere else (`spider-cloud-agent/src/transport.rs:64`
+   The bearer header is the only place the key is written (`spider-cloud-agent/src/transport.rs:721`
+   (`fn bearer(`)), `REDACTED` stands in everywhere else (`spider-cloud-agent/src/transport.rs:67`
    (`const REDACTED:`), `spider-cloud-agent/src/client.rs:61` (`const REDACTED:`)), and `Debug` is
    hand written rather than derived on every type that holds one: `Spider` at
    `spider-cloud-agent/src/client.rs:122` (`impl fmt::Debug for Spider {`), `SpiderBuilder` at
-   `spider-cloud-agent/src/client.rs:561` (`impl fmt::Debug for SpiderBuilder`), `Credentials` at
+   `spider-cloud-agent/src/client.rs:573` (`impl fmt::Debug for SpiderBuilder`), `Credentials` at
    `spider-cloud-agent/src/auth/store.rs:108` (`impl fmt::Debug for Credentials`). The OAuth
    authorization code gets its own newtype for this and nothing else, `Code` at
    `spider-cloud-agent/src/auth/oauth.rs:181` (`struct Code(`), whose `Debug` prints
    `Code(<redacted>)` at `spider-cloud-agent/src/auth/oauth.rs:191` (`Code(<redacted>)`). A
    `#[derive(Debug)]` on a struct that later gains a key field is the ordinary way a credential gets
    out, and where it goes is a log the caller ships somewhere else. The tests that hold this are
-   `spider-cloud-agent/src/client.rs:1059` (`fn no_error_the_crate_makes_carries_the_key`) and
+   `spider-cloud-agent/src/client.rs:1090` (`fn no_error_the_crate_makes_carries_the_key`) and
    `spider-cloud-agent/src/auth/oauth.rs:821` (`fn a_code_never_prints_itself`).
 
 2. **A recorded response becomes a fixture only by way of `cargo run -p xtask -- redact`.** It
@@ -191,7 +191,7 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 17. **A new knob on the curated surface needs an argument, not a use case.** The curated set is
     request mode, proxy pool, country, wait condition, profile, timeout, session, budget, need and
     max tokens, plus `page_links` on page operations. `params_mut()` reaches the full parameter set.
-    The exact method membership is checked at `spider-cloud-agent/src/ops/mod.rs:1366`
+    The exact method membership is checked at `spider-cloud-agent/src/ops/mod.rs:1400`
     (`fn curated_surface_membership_is_explicit`), and each method has a reason in
     `docs/action-vocabulary.md`. Every promotion is a label the router has to learn and a column the
     trainer has to carry, and a new routing action lands in `spider-route` first

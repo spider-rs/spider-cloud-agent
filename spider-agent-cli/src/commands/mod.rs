@@ -12,6 +12,7 @@ pub mod router;
 pub mod run;
 pub mod watch;
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -23,7 +24,7 @@ use spider_cloud_agent::{Budget, BudgetKind, RunBudget};
 
 use crate::cli::{Format, Global};
 use crate::emit::{Emitter, Item};
-use crate::exit::{Code, Failure, Run};
+use crate::exit::{sign_in, Code, Failure, Run, MORE_WAYS};
 use crate::records::{self, Report};
 use crate::setup;
 
@@ -40,6 +41,8 @@ pub struct Caps {
     /// Whether each page has a cap of its own as well.
     per_page: bool,
     started: Instant,
+    /// Whether to say what an account adds. Once in a run is enough.
+    invite: Cell<bool>,
 }
 
 impl Caps {
@@ -51,7 +54,15 @@ impl Caps {
             wall: global.wall,
             per_page: global.max_per_page.is_some(),
             started,
+            invite: Cell::new(false),
         }
+    }
+
+    /// The same for a run with no account, when it is one. The first page a
+    /// site turns away then says what an account adds.
+    pub fn keyless(self, keyless: bool) -> Caps {
+        self.invite.set(keyless);
+        self
     }
 
     /// Which cap is spent before the next page goes out, if one is.
@@ -88,17 +99,17 @@ impl Caps {
 
     /// Whether every address after this failure would end the same way.
     ///
-    /// A refused key, a destination that cannot be written and a spent cap on
-    /// the run all do. A site that refused says nothing about the next site,
-    /// and a page that cost more than one page may says nothing about the
-    /// next page.
+    /// A refused key, a destination that cannot be written, a service that
+    /// takes no more calls for now and a spent cap on the run all do. A site
+    /// that refused says nothing about the next site, and a page that cost
+    /// more than one page may says nothing about the next page.
     fn ended_by(&self, failure: &Failure) -> bool {
         match failure.cap {
             Some(BudgetKind::Credits) if self.per_page => self.out_of_credits(),
             Some(BudgetKind::Credits) => self.credits.is_some(),
             Some(BudgetKind::Time) => self.wall.is_some(),
             Some(_) => false,
-            None => matches!(failure.code, Code::Auth | Code::Output),
+            None => failure.closed || matches!(failure.code, Code::Auth | Code::Output),
         }
     }
 
@@ -124,6 +135,11 @@ impl Caps {
         url: Option<&Url>,
         failure: Failure,
     ) -> Run<bool> {
+        let failure = if failure.blocked && self.invite.replace(false) {
+            failure.and(MORE_WAYS).and(sign_in())
+        } else {
+            failure
+        };
         let ended = self.ended_by(&failure);
         if let Some(reason) = self.stopped_by(&failure) {
             report.stopped = Some(reason);

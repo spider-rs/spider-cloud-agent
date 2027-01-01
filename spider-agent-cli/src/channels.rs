@@ -22,7 +22,7 @@ const TABLE: &str = include_str!("channels.json");
 /// Checked on short bodies, on a page that has one of them for its title, and
 /// on a page that held none of what its reader looks for. An article that
 /// quotes one of these lines is longer than most of the walls that carry it.
-const WALLS: [&str; 17] = [
+const WALLS: [&str; 21] = [
     "Prove your humanity",
     "blocked by network security",
     "JavaScript is not available",
@@ -40,14 +40,80 @@ const WALLS: [&str; 17] = [
     "rel=\"canonical\" href=\"https://www.instagram.com/accounts/login/\"",
     "Sign Up | LinkedIn",
     "LinkedIn Login, Sign in | LinkedIn",
+    // LinkedIn's check, which goes on to its front page whatever was asked for.
+    "http-equiv=\"refresh\" content=\"1;url=https://www.linkedin.com\"",
     "Sign in to search code on GitHub",
+    // Facebook's sign-in page, in any language.
+    ".facebook.com/login\" />",
+    "Log in | TikTok",
+    // TikTok's page that asks for a moment.
+    "_wafchallengeid",
 ];
 
+/// All that some of these pages say once their markup is gone. An ordinary page
+/// can have the same words in it, so only a page with no others counts.
+const BARE_WALLS: [&str; 3] = ["Log into Facebook", "Log in to Facebook", "Please wait..."];
+
 /// What to say about each of them.
-const WALLED: &str = "the site answered with a sign-in page or a check instead of the page";
+pub const WALLED: &str = "the site answered with a sign-in page or a check instead of the page";
 
 /// What asks YouTube for a video's transcript.
 const YOUTUBE_TRANSCRIPT: &str = include_str!("youtube_transcript.js");
+
+/// Where a site sends a visitor that it asks for something first: to sign in,
+/// to join, to state an age or to pass a check. Each is what the address of
+/// such a page begins with on that site, and it can be any page on another.
+const DOORS: [(&str, &[&str]); 14] = [
+    ("bilibili.com", &["login"]),
+    (
+        "facebook.com",
+        &[
+            "checkpoint",
+            "cookie/consent",
+            "login",
+            "login.php",
+            "privacy/consent",
+            "reg",
+        ],
+    ),
+    ("github.com", &["login"]),
+    ("instagram.com", &["accounts", "challenge", "consent"]),
+    (
+        "linkedin.com",
+        &["authwall", "checkpoint", "login", "reg", "signup", "uas"],
+    ),
+    ("news.ycombinator.com", &["login"]),
+    (
+        "reddit.com",
+        &["account", "login", "over18", "quarantine", "register"],
+    ),
+    ("rednote.com", &["login", "website-login"]),
+    ("tiktok.com", &["login", "signup"]),
+    ("twitter.com", &["account", "i/flow", "login"]),
+    ("v2ex.com", &["signin", "signup"]),
+    ("x.com", &["account", "i/flow", "login"]),
+    ("xiaohongshu.com", &["login", "website-login"]),
+    ("youtube.com", &["signin"]),
+];
+
+/// The same for a page that stands in for a shared link's, on the site that
+/// the link is for. Nothing at all is the front page.
+const STAND_INS: [&str; 3] = ["", "404", "error"];
+
+/// What sites call the page that they go on to after one of these.
+const AFTER: [&str; 11] = [
+    "next",
+    "continue",
+    "dest",
+    "goto",
+    "gourl",
+    "return_to",
+    "sessionRedirect",
+    "session_redirect",
+    "redirect_url",
+    "redirectPath",
+    "redirect_after_login",
+];
 
 /// The longest body a wall is looked for in, in bytes.
 const WALL_BYTES: usize = 3_000;
@@ -65,6 +131,11 @@ pub struct Action {
     /// query's field.
     #[serde(default)]
     pub links: Vec<String>,
+    /// The shapes of the links that its site's app makes when a person shares
+    /// such a page. They do not say which page it is, so one is opened first
+    /// to see where it leads.
+    #[serde(default)]
+    pub shared: Vec<String>,
     /// How the page's address is built from what the caller typed. `{}` is a
     /// name, `{q}` is a query, and `{place}` is what follows the first comma of
     /// one, as in "nurse, Austin, TX".
@@ -133,10 +204,11 @@ pub struct Action {
     pub argument: bool,
     /// Whether it loads when the browser leaves from Spider's addresses.
     pub spider_ip: bool,
-    /// Whether the rest of the site loads when this does not, so a link that no
-    /// row knows is still sent out.
+    /// Whether the pages of its site that no row describes load too, where that
+    /// is not the same as for this one. A link to a page that does not is not
+    /// sent out to be paid for and refused.
     #[serde(default)]
-    pub alone: bool,
+    pub others: Option<bool>,
     /// What it does, for a person.
     pub about: String,
     /// What the answer leaves out, when a reader would not expect it.
@@ -259,8 +331,14 @@ pub fn channel_name(typed: &str) -> String {
 
 /// Whether a link is on one of a channel's sites, whatever page it is.
 pub fn on_channel(channel: &str, url: &Url) -> bool {
+    own(&all(), channel, url)
+}
+
+/// The same, with the caller's table.
+fn own(table: &[Action], channel: &str, url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
-    hosts(channel).iter().any(|known| on_host(host, known))
+    let mut rows = table.iter().filter(|one| one.channel == channel);
+    rows.any(|one| one.has(host))
 }
 
 /// The action a channel and a name stand for.
@@ -276,10 +354,104 @@ pub fn named(channel: &str, action: &str) -> Option<Action> {
 pub fn for_url(table: &[Action], url: &Url) -> Option<Action> {
     table
         .iter()
-        .find(|one| one.links.iter().any(|shape| fit(shape, url).is_some()))
+        .find(|one| one.reads(url) || one.shares(url))
         .cloned()
         .or_else(|| site(table, url.host_str().unwrap_or_default()))
         .or_else(|| web(table, url))
+}
+
+/// The page a shared link leads to and the action that reads it, from what
+/// came back when the link was opened.
+///
+/// A page of the link's own site can send its visitor on by itself. Otherwise
+/// the site has done so, and where nothing says that, the page can still name
+/// the address. A site that does not show the page leads to its front page or
+/// to a place that asks for something first, and neither is where the link
+/// leads. The address of such a place can say which page comes after it.
+pub fn lead(
+    table: &[Action],
+    shared: &Action,
+    asked: &Url,
+    answered: &Url,
+    page: &str,
+) -> Option<(Action, Url)> {
+    let detour = |url: &Url| stands_in(table, shared, url) || asks_first(table, url);
+    let absolute = |link: String| answered.join(&link).ok();
+    // The site can answer at another form of the link, such as the one for a
+    // computer, and then the page says more than its address.
+    let at_link = same(answered, asked) || shared.shares(answered);
+    // Another site has its own reasons to send a visitor on, and so has a check.
+    let sent = if own(table, &shared.channel, answered) && !walled(page) {
+        readers::sent_on(page, at_link).and_then(absolute)
+    } else {
+        None
+    };
+    let named = if at_link {
+        readers::addresses(page)
+    } else {
+        Vec::new()
+    };
+    let page = sent
+        .into_iter()
+        .filter(|url| !same(url, answered))
+        .chain(named.into_iter().filter_map(absolute))
+        .chain([answered.clone()])
+        .filter_map(|url| {
+            if detour(&url) {
+                after(table, &url)
+            } else {
+                Some(url)
+            }
+        })
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .find(|url| !same(url, asked) && !detour(url))?;
+    Some((for_url(table, &page)?, page))
+}
+
+/// Whether two addresses are one page, which can be written with or without
+/// its `www` and a slash at the end.
+pub fn same(one: &Url, other: &Url) -> bool {
+    let bare = |url: &Url| {
+        let host = url.host_str().unwrap_or_default();
+        let host = host.strip_prefix("www.").unwrap_or(host).to_string();
+        (host, url.path().trim_end_matches('/').to_string())
+    };
+    bare(one) == bare(other)
+}
+
+/// Whether the path of an address is one of these, or a page below it.
+fn begins_with(url: &Url, paths: &[&str]) -> bool {
+    let path = url.path().trim_start_matches('/');
+    paths.iter().any(|one| {
+        let below = path.strip_prefix(one);
+        below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    })
+}
+
+/// Whether an address is one that a site shows in place of the page a shared
+/// link was for.
+pub fn stands_in(table: &[Action], shared: &Action, url: &Url) -> bool {
+    begins_with(url, &STAND_INS) && own(table, &shared.channel, url)
+}
+
+/// Whether an address is where one of the sites asks its visitor for something
+/// before it shows a page. Some ask about cookies on a host of its own.
+pub fn asks_first(table: &[Action], url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let mut doors = DOORS.iter().filter(|(site, _)| on_host(host, site));
+    doors.any(|(_, paths)| begins_with(url, paths))
+        || (host.starts_with("consent.") && table.iter().any(|one| one.has(host)))
+}
+
+/// The page of the same site that comes after this one, when its address says
+/// so.
+fn after(table: &[Action], url: &Url) -> Option<Url> {
+    let mut query = url.query_pairs();
+    let (_, to) = query.find(|(name, _)| AFTER.contains(&name.as_ref()))?;
+    let to = url.join(&to).ok()?;
+    let (here, there) = (url.host_str()?, to.host_str()?);
+    let one_site = |one: &Action| one.has(here) && one.has(there);
+    table.iter().any(one_site).then_some(to)
 }
 
 /// Any page as it is, asked for the way its site takes it.
@@ -304,12 +476,17 @@ pub fn web(table: &[Action], url: &Url) -> Option<Action> {
 /// Spider's addresses is not sent out to be paid for and refused.
 fn site(table: &[Action], host: &str) -> Option<Action> {
     let known = table.iter().find(|one| {
-        let closed = !one.spider_ip && !one.alone;
-        closed && one.links.iter().any(|shape| on_host(host, host_of(shape)))
+        let closed = !one.others.unwrap_or(one.spider_ip);
+        closed && one.has(host)
     })?;
     Some(Action {
         action: "read".to_string(),
         url: Some("{}".to_string()),
+        from: None,
+        reader: None,
+        mode: None,
+        note: None,
+        spider_ip: false,
         ..known.clone()
     })
 }
@@ -396,6 +573,28 @@ fn matches(shape: &str, path: &str) -> Option<std::ops::Range<usize>> {
 }
 
 impl Action {
+    /// Whether a host is one of its site, or one of a short name for it.
+    fn has(&self, host: &str) -> bool {
+        let mut shapes = self.links.iter().chain(&self.shared);
+        shapes.any(|shape| on_host(host, host_of(shape)))
+    }
+
+    /// Whether it is the action for a link to a page.
+    pub fn reads(&self, url: &Url) -> bool {
+        self.links.iter().any(|shape| fit(shape, url).is_some())
+    }
+
+    /// Whether a link is one that the site's app makes to share such a page.
+    ///
+    /// A short host is for links alone, and another under it need not be:
+    /// Reddit keeps pictures on i.redd.it.
+    pub fn shares(&self, url: &Url) -> bool {
+        let here =
+            |shape: &str| shape.matches('/').count() > 1 || url.host_str() == Some(host_of(shape));
+        let mut shapes = self.shared.iter().filter(|shape| here(shape));
+        shapes.any(|shape| fit(shape, url).is_some())
+    }
+
     /// The page this action is about, for what the caller typed.
     ///
     /// A whole address is taken as it is, as long as it is one this action
@@ -403,8 +602,11 @@ impl Action {
     /// escaped, so nothing typed can move the request to another host.
     pub fn address(&self, typed: &str) -> Result<Url, String> {
         let typed = typed.trim();
-        let hosts = hosts(&self.channel);
-        let ours = |host: &str| hosts.iter().any(|known| on_host(host, known));
+        let table = all();
+        let ours = |host: &str| {
+            let mut rows = table.iter().filter(|one| one.channel == self.channel);
+            rows.any(|one| one.has(host))
+        };
         // A person leaves the scheme off, and a name has no host in front.
         let host = typed.split(['/', '?']).next().unwrap_or_default();
         let link = if ours(&host.to_ascii_lowercase()) {
@@ -418,7 +620,7 @@ impl Action {
                     Ok(url)
                 } else if !ours(url.host_str().unwrap_or_default()) {
                     Err(format!("{url} is not on {}", self.channel))
-                } else if self.links.iter().any(|shape| fit(shape, &url).is_some()) {
+                } else if self.reads(&url) || self.shares(&url) {
                     Ok(url)
                 } else {
                     Err(self.other(&url))
@@ -495,7 +697,7 @@ impl Action {
     /// Only the parts of the link that its shape describes cross over, and the
     /// host is the table's, so a link cannot send the request anywhere else.
     pub fn source(&self, page: &Url) -> Result<Url, String> {
-        let Some(from) = &self.from else {
+        let Some(from) = self.from.as_ref().filter(|_| !self.shares(page)) else {
             return Ok(page.clone());
         };
         let mut address = from.clone();
@@ -627,11 +829,18 @@ impl Action {
             .collect()
     }
 
-    /// Why a page has another list on it than the one that was asked for.
+    /// Why a page has something else on it than what was asked for.
     ///
     /// YouTube answers for a list that a channel does not have with the
-    /// channel's home page, which shows videos too.
+    /// channel's home page, which shows videos too. Facebook can answer for a
+    /// post with the group it is in.
     pub fn elsewhere(&self, page: &str, asked: &Url) -> Option<String> {
+        if self.reader == Some(Reader::FacebookGroup) {
+            // A link to one post names it after the group.
+            let post = asked.path().trim_end_matches('/').split('/').count() > 4;
+            let said = "Facebook answered with the group and not with this post. It may be removed or mistyped";
+            return (post && readers::facebook_is_group(page)).then(|| said.to_string());
+        }
         let youtube = self.reader == Some(Reader::YoutubeVideos);
         if !youtube || asked.path().starts_with("/hashtag/") {
             return None;
@@ -705,6 +914,9 @@ impl Action {
         if text.is_empty() {
             return Some("the page came back empty");
         }
+        if BARE_WALLS.contains(&text) {
+            return Some(WALLED);
+        }
         let title = text.lines().next().unwrap_or_default().trim();
         if text.len() > WALL_BYTES && !WALLS.contains(&title) {
             return None;
@@ -733,10 +945,15 @@ impl Action {
     /// Why a page that stated nothing is not an answer. All of it is looked
     /// at, because a page of markup is long whatever it says.
     pub fn missing(&self, page: &str) -> &'static str {
-        if page.trim().is_empty() || readers::blank(page) {
-            "the page came back empty"
+        // TikTok's page for a video that it does not show has no words in it
+        // and a number that says so.
+        let refused = page.contains("\"statusCode\":102");
+        if self.reader == Some(Reader::TiktokVideo) && refused {
+            "TikTok shows no video at this link. It may be private, removed or not open to the country it was read from"
         } else if walled(page) {
             WALLED
+        } else if page.trim().is_empty() || readers::blank(page) {
+            "the page came back empty"
         } else {
             match self.reader.and_then(|reader| reader.answered(page)) {
                 Some(true) => "YouTube shows no transcript for this video. It may have no captions, or be private or removed",
@@ -758,6 +975,11 @@ impl Action {
     }
 }
 
+/// Whether a page with this title is a wall.
+pub fn walls_off(title: &str) -> bool {
+    WALLS.contains(&title.trim())
+}
+
 /// Whether a page carries a line that only a wall has.
 fn walled(page: &str) -> bool {
     WALLS.iter().any(|line| page.contains(line))
@@ -768,7 +990,7 @@ fn dig<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     name.split('.').try_fold(value, |at, key| at.get(key))
 }
 
-/// Every host a channel reads.
+/// Every host a channel reads pages of.
 pub fn hosts(channel: &str) -> Vec<String> {
     let mut found: Vec<String> = all()
         .into_iter()
@@ -846,9 +1068,9 @@ mod tests {
             ("reddit comment", "www.reddit.com/r/rust/comments/a1/b/c1/ www.reddit.com/r/rust/comments/a1/comment/c1/?context=3"),
             ("reddit post", "old.reddit.com/r/rust/comments/a1/b/ www.reddit.com/r/rust/comments/a1"),
             ("reddit subreddit", "www.reddit.com/r/rust/ www.reddit.com/r/rust/new/ old.reddit.com/r/rust/hot www.reddit.com/r/rust/top/?t=week"),
-            ("reddit thread", "redd.it/a1"),
-            ("reddit read", "www.reddit.com/user/someone www.reddit.com/r/rust/s/a1 www.reddit.com/r/rust/new/a1 www.reddit.com/r/rust/wiki"),
-            ("x post", "x.com/jack/status/20 twitter.com/jack/status/20/photo/1 x.com/i/web/status/20"),
+            ("reddit thread", "redd.it/a1 v.redd.it/a1 www.reddit.com/r/rust/s/a1 www.reddit.com/u/ann/s/a1/ www.reddit.com/comments/a1/"),
+            ("reddit read", "www.reddit.com/user/someone www.reddit.com/r/rust/new/a1 www.reddit.com/r/rust/wiki i.redd.it/a1.jpg"),
+            ("x post", "x.com/jack/status/20 twitter.com/jack/status/20/photo/1 x.com/i/web/status/20 t.co/a1"),
             ("x profile", "x.com/NASA"),
             ("x read", "x.com/NASA/likes"),
             ("linkedin job", "www.linkedin.com/jobs/view/1 uk.linkedin.com/jobs/view/a-at-b-1"),
@@ -856,22 +1078,23 @@ mod tests {
             ("linkedin company", "www.linkedin.com/company/github/ www.linkedin.com/company/github/posts/?x=1"),
             ("linkedin school", "www.linkedin.com/school/mit/ www.linkedin.com/school/mit/people/"),
             ("linkedin profile", "www.linkedin.com/in/ann/"),
-            ("linkedin post", "www.linkedin.com/posts/ann_a www.linkedin.com/feed/update/urn:li:activity:1/"),
-            ("instagram post", "www.instagram.com/p/Ab1/ www.instagram.com/reel/Ab1/ www.instagram.com/nasa/p/Ab1/"),
+            ("linkedin post", "www.linkedin.com/posts/ann_a www.linkedin.com/feed/update/urn:li:activity:1/ lnkd.in/a1"),
+            ("instagram post", "www.instagram.com/p/Ab1/ www.instagram.com/reel/Ab1/ www.instagram.com/nasa/p/Ab1/ www.instagram.com/share/reel/a1 www.instagram.com/share/a1/"),
             ("instagram profile", "www.instagram.com/nasa/"),
-            ("instagram tag", "www.instagram.com/explore/tags/a/"),
+            ("instagram tag", "www.instagram.com/explore/tags/a/ www.instagram.com/popular/a-b/?utm_source=x"),
             ("instagram read", "www.instagram.com/stories/nasa/1/"),
             ("tiktok profile", "www.tiktok.com/@nasa"),
             ("tiktok tag", "www.tiktok.com/tag/space"),
-            ("tiktok video", "www.tiktok.com/@nasa/video/1"),
+            ("tiktok video", "www.tiktok.com/@nasa/video/1 m.tiktok.com/@nasa/video/1?lang=en www.tiktok.com/@nasa/photo/1 www.tiktok.com/@/video/1 vm.tiktok.com/a1/ vt.tiktok.com/a1 www.tiktok.com/t/a1/"),
+            ("tiktok read", "www.tiktok.com/music/a-1 www.tiktok.com/discover/a"),
             ("facebook page", "www.facebook.com/NASA www.facebook.com/profile.php?id=1"),
-            ("facebook post", "www.facebook.com/NASA/posts/1 www.facebook.com/NASA/videos/a/1/ www.facebook.com/watch/?v=1 www.facebook.com/reel/1 m.facebook.com/story.php?story_fbid=1&id=2"),
-            ("facebook group", "www.facebook.com/groups/a"),
+            ("facebook post", "www.facebook.com/NASA/posts/1 www.facebook.com/NASA/videos/a/1/ www.facebook.com/watch/?v=1 www.facebook.com/reel/1 m.facebook.com/story.php?story_fbid=1&id=2 www.facebook.com/share/a1/ www.facebook.com/share/p/a1/?mibextid=b fb.watch/a1/ fb.me/NASA"),
+            ("facebook group", "www.facebook.com/groups/a www.facebook.com/groups/a/posts/1/ www.facebook.com/groups/a/permalink/1/?x=2"),
             ("facebook read", "www.facebook.com/events/1/2"),
             ("hackernews item", "news.ycombinator.com/item?id=1"),
             ("hackernews front", "news.ycombinator.com/ news.ycombinator.com/?p=2 news.ycombinator.com/newest news.ycombinator.com/from?site=e.org"),
             ("hackernews search", "hn.algolia.com/?q=rust"),
-            ("bilibili video", "www.bilibili.com/video/BV1NSUCzzEVg/"),
+            ("bilibili video", "www.bilibili.com/video/BV1NSUCzzEVg/ b23.tv/a1"),
             ("bilibili hot", "www.bilibili.com/v/popular/all"),
             ("bilibili search", "search.bilibili.com/all?keyword=rust"),
             ("v2ex topic", "www.v2ex.com/t/1000000?p=2#reply3"),
@@ -880,7 +1103,7 @@ mod tests {
             ("xueqiu quote", "xueqiu.com/S/SH600519"),
             ("xiaoyuzhou podcast", "www.xiaoyuzhoufm.com/podcast/a1"),
             ("xiaoyuzhou episode", "www.xiaoyuzhoufm.com/episode/a1"),
-            ("xiaohongshu note", "www.xiaohongshu.com/explore/a1?xsec_token=b www.xiaohongshu.com/discovery/item/a1 www.rednote.com/explore/a1"),
+            ("xiaohongshu note", "www.xiaohongshu.com/explore/a1?xsec_token=b www.xiaohongshu.com/discovery/item/a1 www.rednote.com/explore/a1 xhslink.com/a/a1"),
             ("xiaohongshu profile", "www.xiaohongshu.com/user/profile/a1"),
             ("boss jobs", "www.zhipin.com/job_detail/a1.html"),
             ("web read", "news.ycombinator.com/user?id=a example.com/a/b notx.com/NASA github.com.example.com/a/b www.linkedin.com/pulse/a www.youtube.com/ www.youtube.com/@name/posts"),
@@ -888,6 +1111,355 @@ mod tests {
             for link in links.split(' ') {
                 assert_eq!(pick(&format!("https://{link}")), want, "{link}");
             }
+        }
+    }
+
+    /// What a shared link's page says about where it leads: the link, the
+    /// address it was opened to, a piece of that page, and what reads it.
+    #[test]
+    fn a_shared_link_leads_to_the_page_it_stands_for() {
+        let check = "<title>Prove your humanity</title>";
+        let refresh = r#"<META http-equiv="refresh" content="0;URL=https://twitter.com/ann/status/20/photo/1">"#;
+        let button = r#"<link rel="canonical" href="https://www.linkedin.com"><a data-tracking-control-name="external_url_click" href="https://github.com/ann/b">Go</a>"#;
+        let own = |path: &str| {
+            format!(r#"<link rel="canonical" href="https://www.facebook.com{path}" />"#)
+        };
+        let post = own("/ann/posts/a/1/");
+        let reload = r#"<meta http-equiv="refresh" content="0; URL=/reel/1/?_fb_noscript=1">"#;
+        let video = r#"<meta http-equiv="refresh" content="0;url=https://www.facebook.com/ann/videos/1/?a=b&amp;c=d" />"#;
+        let moved = r#"<meta http-equiv="refresh" content="0;url=https://example.org/b">"#;
+        let consent =
+            r#"<noscript><meta http-equiv="refresh" content="0;url=/consent/a/"></noscript>"#;
+        let front = r#"<meta http-equiv="refresh" content="1;url=https://www.linkedin.com">"#;
+        let both = format!(r#"{consent}<link rel="canonical" href="https://example.org/b">"#);
+        for (asked, answered, page, want) in [
+            (
+                "vm.tiktok.com/a1",
+                "www.tiktok.com/@/video/1?_r=1",
+                "",
+                "tiktok video https://www.tiktok.com/@/video/1?_r=1",
+            ),
+            (
+                "www.reddit.com/r/rust/s/a1",
+                "www.reddit.com/r/rust/comments/b1/t/?share_id=c",
+                check,
+                "reddit post https://www.reddit.com/r/rust/comments/b1/t/?share_id=c",
+            ),
+            (
+                "www.reddit.com/r/rust/s/a1",
+                "www.reddit.com/r/rust/comments/b1/comment/c1/",
+                check,
+                "reddit comment https://www.reddit.com/r/rust/comments/b1/comment/c1/",
+            ),
+            (
+                "redd.it/a1",
+                "www.reddit.com/comments/a1",
+                "",
+                "reddit thread https://www.reddit.com/comments/a1",
+            ),
+            (
+                "t.co/a1",
+                "t.co/a1",
+                refresh,
+                "x post https://twitter.com/ann/status/20/photo/1",
+            ),
+            (
+                "t.co/a1",
+                "example.org/",
+                "",
+                "web read https://example.org/",
+            ),
+            (
+                "t.co/a1",
+                "t.co/a1",
+                r#"<link rel="canonical" href="https://example.org/b">"#,
+                "web read https://example.org/b",
+            ),
+            ("t.co/a1", "x.com/NASA", "", "x profile https://x.com/NASA"),
+            (
+                "lnkd.in/a1",
+                "lnkd.in/a1",
+                button,
+                "github repo https://github.com/ann/b",
+            ),
+            (
+                "lnkd.in/a1",
+                "www.linkedin.com/company/a/",
+                "",
+                "linkedin company https://www.linkedin.com/company/a/",
+            ),
+            (
+                "www.facebook.com/share/a1/",
+                "www.facebook.com/share/a1",
+                &post,
+                "facebook post https://www.facebook.com/ann/posts/a/1/",
+            ),
+            (
+                "www.facebook.com/share/p/a1",
+                "www.facebook.com/groups/a/permalink/1/",
+                "",
+                "facebook group https://www.facebook.com/groups/a/permalink/1/",
+            ),
+            // Another form of the same link, whose page can say more.
+            (
+                "m.facebook.com/share/a1",
+                "www.facebook.com/share/a1/",
+                &post,
+                "facebook post https://www.facebook.com/ann/posts/a/1/",
+            ),
+            (
+                "vm.tiktok.com/a1",
+                "www.tiktok.com/t/a1/",
+                "",
+                "tiktok video https://www.tiktok.com/t/a1/",
+            ),
+            (
+                "facebook.com/share/a1",
+                "www.facebook.com/share/a1/",
+                "",
+                "",
+            ),
+            (
+                "www.facebook.com/share/v/a1",
+                "www.facebook.com/reel/1/",
+                reload,
+                "facebook post https://www.facebook.com/reel/1/",
+            ),
+            (
+                "fb.watch/a1",
+                "www.facebook.com/watch/?v=1",
+                video,
+                "facebook post https://www.facebook.com/ann/videos/1/?a=b&c=d",
+            ),
+            (
+                "www.instagram.com/share/reel/a1",
+                "www.instagram.com/reel/b1/?igsh=c",
+                "",
+                "instagram post https://www.instagram.com/reel/b1/?igsh=c",
+            ),
+            (
+                "b23.tv/a1",
+                "www.bilibili.com/video/BV1?p=1",
+                "",
+                "bilibili video https://www.bilibili.com/video/BV1?p=1",
+            ),
+            (
+                "fb.me/NASA",
+                "www.facebook.com/NASA",
+                "",
+                "facebook page https://www.facebook.com/NASA",
+            ),
+            (
+                "lnkd.in/a1",
+                "www.linkedin.com/posts/ann_a",
+                button,
+                "linkedin post https://www.linkedin.com/posts/ann_a",
+            ),
+            (
+                "lnkd.in/p/a1",
+                "www.linkedin.com/posts/ann_a",
+                "",
+                "linkedin post https://www.linkedin.com/posts/ann_a",
+            ),
+            (
+                "www.reddit.com/r/rust/s/a1",
+                "www.reddit.com/r/rust/",
+                "",
+                "reddit subreddit https://www.reddit.com/r/rust/",
+            ),
+            // Where another page would send its visitor is that page's affair,
+            // and a browser with scripts passes over what is there for others.
+            (
+                "t.co/a1",
+                "example.com/a",
+                moved,
+                "web read https://example.com/a",
+            ),
+            (
+                "www.facebook.com/share/p/a1",
+                "www.facebook.com/ann/posts/b1",
+                consent,
+                "facebook post https://www.facebook.com/ann/posts/b1",
+            ),
+            (
+                "t.co/a1",
+                "t.co/a1",
+                &both,
+                "web read https://example.org/b",
+            ),
+            // A place to sign in can say which page comes after it.
+            (
+                "t.co/a1",
+                "www.instagram.com/accounts/login/?next=%2Freel%2Fb1%2F",
+                "",
+                "instagram post https://www.instagram.com/reel/b1/",
+            ),
+            (
+                "t.co/a1",
+                "x.com/i/flow/login?redirect_after_login=%2Fann%2Fstatus%2F20",
+                "",
+                "x post https://x.com/ann/status/20",
+            ),
+            (
+                "lnkd.in/a1",
+                "www.linkedin.com/authwall?a=b&sessionRedirect=https%3A%2F%2Fwww.linkedin.com%2Fposts%2Fann_a",
+                "",
+                "linkedin post https://www.linkedin.com/posts/ann_a",
+            ),
+            (
+                "t.co/a1",
+                "consent.youtube.com/ml?continue=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Db1&gl=DE",
+                "",
+                "youtube video https://www.youtube.com/watch?v=b1",
+            ),
+            (
+                "t.co/a1",
+                "example.org/login",
+                "",
+                "web read https://example.org/login",
+            ),
+            (
+                "t.co/a1",
+                "www.instagram.com/accounts/login/?next=https%3A%2F%2Fexample.org%2F",
+                "",
+                "",
+            ),
+            (
+                "t.co/a1",
+                "www.instagram.com/accounts/login/?next=%2Faccounts%2Flogin%2F",
+                "",
+                "",
+            ),
+            ("t.co/a1", "www.tiktok.com/login", "", ""),
+            (
+                "www.instagram.com/share/a1",
+                "www.instagram.com/challenge/?next=/reel/b1/",
+                "",
+                "instagram post https://www.instagram.com/reel/b1/",
+            ),
+            (
+                "b23.tv/a1",
+                "passport.bilibili.com/login?gourl=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV1",
+                "",
+                "bilibili video https://www.bilibili.com/video/BV1",
+            ),
+            (
+                "t.co/a1",
+                "news.ycombinator.com/login?goto=item%3Fid%3D1",
+                "",
+                "hackernews item https://news.ycombinator.com/item?id=1",
+            ),
+            (
+                "t.co/a1",
+                "github.com/login?return_to=%2Fann%2Fb",
+                "",
+                "github repo https://github.com/ann/b",
+            ),
+            ("t.co/a1", "www.linkedin.com/reg/join", "", ""),
+            (
+                "fb.watch/a1/",
+                "www.facebook.com/privacy/consent/?flow=x&next=%2Freel%2F5",
+                "",
+                "facebook post https://www.facebook.com/reel/5",
+            ),
+            (
+                "fb.watch/a1/",
+                "www.facebook.com/cookie/consent/?next=https%3A%2F%2Fwww.facebook.com%2Freel%2F5",
+                "",
+                "facebook post https://www.facebook.com/reel/5",
+            ),
+            (
+                "t.co/a1",
+                "www.reddit.com/quarantine?dest=https%3A%2F%2Fwww.reddit.com%2Fr%2Frust%2F",
+                "",
+                "reddit subreddit https://www.reddit.com/r/rust/",
+            ),
+            (
+                "t.co/a1",
+                "consent.example.org/a",
+                "",
+                "web read https://consent.example.org/a",
+            ),
+            // The same word is a name on another site.
+            (
+                "t.co/a1",
+                "github.com/accounts/b",
+                "",
+                "github repo https://github.com/accounts/b",
+            ),
+            // A check says where it goes next, whatever was asked for.
+            ("t.co/a1", "t.co/a1", front, ""),
+            // What a site shows instead is not where a link leads.
+            (
+                "vm.tiktok.com/a1",
+                "www.tiktok.com/?_r=1",
+                r#"<link rel="canonical" href="https://www.tiktok.com/explore">"#,
+                "",
+            ),
+            (
+                "www.facebook.com/share/a1",
+                "www.facebook.com/login/?next=a",
+                "",
+                "",
+            ),
+            (
+                "www.instagram.com/share/a1",
+                "www.instagram.com/accounts/login/",
+                "",
+                "",
+            ),
+            (
+                "www.facebook.com/share/a1",
+                "www.facebook.com/share/a1/",
+                &own("/share/a1/"),
+                "",
+            ),
+            (
+                "lnkd.in/a1",
+                "lnkd.in/a1",
+                r#"<link rel="canonical" href="https://www.linkedin.com">"#,
+                "",
+            ),
+            (
+                "t.co/a1",
+                "t.co/a1",
+                r#"<meta http-equiv="refresh" content="0;URL=javascript:go()">"#,
+                "",
+            ),
+        ] {
+            let (table, link) = (all(), |link: &str| {
+                Url::parse(&format!("https://{link}")).unwrap()
+            });
+            let (asked, answered) = (link(asked), link(answered));
+            let shared = for_url(&table, &asked).unwrap();
+            assert!(shared.shares(&asked), "{asked}");
+            assert_eq!(shared.source(&asked).unwrap(), asked);
+            assert_eq!(shared.address(asked.as_str()).unwrap(), asked);
+            let found = lead(&table, &shared, &asked, &answered, page);
+            let found = found.map(|(one, to)| format!("{} {} {to}", one.channel, one.action));
+            assert_eq!(found.unwrap_or_default(), want, "{asked}");
+        }
+    }
+
+    /// A door on a site that is not in the table would never be looked at, and
+    /// one that a row reads would close that row.
+    #[test]
+    fn a_place_to_sign_in_is_on_a_site_of_the_table_and_is_no_page_of_it() {
+        let table = all();
+        for (site, paths) in DOORS {
+            assert!(table.iter().any(|one| one.has(site)), "{site}");
+            for path in paths {
+                let door = Url::parse(&format!("https://{site}/{path}?a=b")).unwrap();
+                assert!(asks_first(&table, &door), "{door}");
+                let read = table.iter().find(|one| one.reads(&door));
+                assert!(read.is_none_or(|one| one.action == "profile" || one.action == "page"));
+            }
+        }
+        for row in &table {
+            let Ok(page) = row.address(&row.example) else {
+                continue;
+            };
+            assert!(!asks_first(&table, &page), "{page}");
         }
     }
 
@@ -903,6 +1475,10 @@ mod tests {
             ("youtube channel", "youtube.com/channel/UC1", "https://youtube.com/channel/UC1", "https://www.youtube.com/channel/UC1/videos"),
             ("youtube channel", "youtube.com/c/ann", "https://youtube.com/c/ann", "https://www.youtube.com/c/ann/videos"),
             ("youtube tag", "rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
+            ("tiktok video", "www.tiktok.com/@ann/photo/12?lang=en", "https://www.tiktok.com/@ann/photo/12?lang=en", "https://www.tiktok.com/@_/video/12"),
+            ("tiktok video", "12", "https://www.tiktok.com/@_/video/12", "https://www.tiktok.com/@_/video/12"),
+            ("instagram tag", "#rust", "https://www.instagram.com/explore/tags/rust/", "https://www.instagram.com/explore/tags/rust/"),
+            ("facebook group", "ann.b", "https://www.facebook.com/groups/ann.b", "https://www.facebook.com/groups/ann.b"),
             ("youtube tag", "#rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
             ("youtube list", "https://www.youtube.com/@ann/streams", "https://www.youtube.com/@ann/streams", "https://www.youtube.com/@ann/streams"),
             ("reddit post", "https://old.reddit.com/r/rust/comments/a1/t/?utm=1#c", "https://old.reddit.com/r/rust/comments/a1/t/?utm=1#c", "https://embed.reddit.com/r/rust/comments/a1/"),
@@ -1055,6 +1631,12 @@ mod tests {
             .is_some());
         assert!(thread.wall("  ").is_some());
         assert!(thread.wall("A post about tokio").is_none());
+        // These words are a wall when a page has no others.
+        assert_eq!(thread.wall("Log into Facebook\n"), Some(WALLED));
+        assert_eq!(thread.wall("Please wait..."), Some(WALLED));
+        assert!(thread
+            .wall("How to log in\n\nLog into Facebook first")
+            .is_none());
         let article = format!("Prove your humanity {}", "word ".repeat(1_000));
         assert!(thread.wall(&article).is_none());
     }
@@ -1070,6 +1652,11 @@ mod tests {
         let elsewhere = "<title>Iniciar sesi\u{f3}n \u{2022} Instagram</title>\
             <link rel=\"canonical\" href=\"https://www.instagram.com/accounts/login/\" />";
         assert_eq!(profile.missing(elsewhere), WALLED);
+        // A site can draw its sign-in page with a script.
+        assert_eq!(
+            profile.missing(&format!("{elsewhere}<body><script>b</script></body>")),
+            WALLED
+        );
         let blank = "<html><head><title>a</title><script>b</script></head><body>\n<script>c</script></body></html>";
         for page in [" \n", blank] {
             assert_eq!(profile.missing(page), "the page came back empty");
@@ -1111,6 +1698,11 @@ mod tests {
         assert!(profile
             .missing("<p>Sorry, this page is not here.</p>")
             .contains("private"));
+        let video = named("tiktok", "video").unwrap();
+        let gone =
+            format!(r#"<script>{{"webapp.video-detail":{{"statusCode":10204}}}}</script>{blank}"#);
+        assert!(video.turned_away(&gone) && video.missing(&gone).contains("no video"));
+        assert_eq!(video.missing(blank), "the page came back empty");
         let consent = "Before you continue to YouTube\nWe use cookies and data";
         for action in ["channel", "search", "video", "playlist"] {
             let action = named("youtube", action).unwrap();
@@ -1259,6 +1851,23 @@ mod tests {
         let video = Url::parse("https://www.youtube.com/watch?v=a").unwrap();
         let read = named("youtube", "video").unwrap();
         assert_eq!(read.elsewhere(&home, &video), None);
+    }
+
+    /// A group can stand in for a post in it that does not open.
+    #[test]
+    fn a_group_is_not_the_post_that_was_asked_for() {
+        let group = named("facebook", "group").unwrap();
+        let whole = r#"{"profile_header_renderer":{"group":{"name":"Ann"}}}"#;
+        let said = |page: &str, asked: &str| {
+            let asked = format!("https://www.facebook.com/groups/{asked}");
+            group.elsewhere(page, &Url::parse(&asked).unwrap())
+        };
+        for asked in ["a/posts/1/", "a/permalink/1"] {
+            assert!(said(whole, asked).unwrap().contains("not with this post"));
+            assert_eq!(said(r#"{"creation_time":1}"#, asked), None);
+        }
+        assert_eq!(said(whole, "a"), None);
+        assert_eq!(said(whole, "a/"), None);
     }
 
     /// The reader gives a coming video an exact start only on a page in UTC.

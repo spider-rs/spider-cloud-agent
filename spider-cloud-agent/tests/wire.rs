@@ -1075,7 +1075,122 @@ async fn a_reset_header_on_one_answer_does_not_set_the_wait_for_a_later_one() {
     assert_eq!(stub.sent().len(), 3);
 }
 
-/// A server wait that cannot fit the wall stops the walk without retrying early.
+/// What the service answers a call with no key once the day's are gone.
+const FREE_USED_UP: &str = r#"{"error":"Free tier rate limit reached. Slow down, or create an account.","code":"free_tier_rate_limited"}"#;
+
+/// A page the site turned away, which is worth another call.
+const TURNED_AWAY: &str =
+    r#"[{"url":"https://example.com/","status":403,"content":"no","costs":{"total_cost":0.0001}}]"#;
+
+/// Whether an error asks for an account, and how many calls came before it.
+fn asked_for_an_account(error: &Error) -> Option<(String, usize)> {
+    match error.cause() {
+        Error::Auth {
+            cause: AuthCause::SignInRequired,
+            message,
+        } => Some((message.clone(), error.attempts().len())),
+        _ => None,
+    }
+}
+
+/// The bug this pins: the last free call of a day answers with a wait of hours,
+/// and the walk said "budget exceeded: time" about a cap nobody had set. Close
+/// to the end of the day the wait fits under the wall, and the walk slept
+/// through it. Both now end at once and say that an account is the way on.
+#[tokio::test]
+async fn the_end_of_the_free_reads_ends_the_walk_at_once_and_asks_for_an_account() {
+    for wait in ["retry-after: 44324\r\n", "retry-after: 600\r\n"] {
+        let stub = serve_answers(&[
+            Answer::with(429, wait, FREE_USED_UP),
+            Answer::ok(PAGE_ANSWER),
+        ]);
+        let spider = client(&stub);
+        let sent = spider.scrape("https://example.com").send();
+        let error = tokio::time::timeout(Duration::from_secs(3), sent)
+            .await
+            .expect("the walk sat out a wait that an account skips")
+            .unwrap_err();
+        let (message, calls) = asked_for_an_account(&error).expect("an account is asked for");
+        assert!(message.contains("used up"), "{message}");
+        assert_eq!(calls, 1);
+        assert_eq!(stub.sent().len(), 1);
+    }
+}
+
+/// The same after a page that the site turned away. The walk goes on once the
+/// person has signed in, so the refusal is not what it ends on.
+#[tokio::test]
+async fn the_free_reads_running_out_after_a_refused_page_still_asks_for_an_account() {
+    let stub = serve_answers(&[
+        Answer::ok(TURNED_AWAY),
+        Answer::with(429, "retry-after: 44324\r\n", FREE_USED_UP),
+    ]);
+    let sent = client(&stub).scrape("https://example.com").send().await;
+    let error = sent.unwrap_err();
+    let (_, calls) = asked_for_an_account(&error).expect("an account is asked for");
+    assert_eq!(calls, 2);
+    assert!(
+        error.spent() > Credits::ZERO,
+        "the refused page was paid for"
+    );
+}
+
+/// The pause between free reads is a pause. It is waited out, and the page comes.
+#[tokio::test]
+async fn a_short_pause_between_free_reads_is_waited_out() {
+    let stub = serve_answers(&[
+        Answer::with(429, "retry-after: 1\r\n", FREE_USED_UP),
+        Answer::ok(PAGE_ANSWER),
+    ]);
+    let page = client(&stub).scrape("https://example.com").send().await;
+    assert_eq!(page.expect("the page").attempts.len(), 2);
+}
+
+/// The bug this pins: a 402 reads as an empty balance, so a call with no key
+/// from a shared proxy was told that its account had no credits left.
+#[tokio::test]
+async fn a_402_for_a_call_with_no_key_is_not_an_empty_balance() {
+    let refused =
+        r#"{"error":"Create an account to use proxies.","code":"free_tier_proxy_ip_blocked"}"#;
+    let stub = serve_answers(&[Answer::with(402, "", refused)]);
+    let sent = client(&stub).scrape("https://example.com").send().await;
+    let error = sent.unwrap_err();
+    let (message, calls) = asked_for_an_account(&error).expect("an account is asked for");
+    assert_eq!(
+        (message.as_str(), calls),
+        ("Create an account to use proxies.", 1)
+    );
+    assert_eq!(stub.sent().len(), 1);
+}
+
+/// A wait that the caller's own wall has no room for is the caller's cap. More
+/// time is the way on, and the error says so.
+#[tokio::test]
+async fn a_short_wall_that_cannot_hold_a_wait_is_still_the_cap() {
+    let limited = Answer::with(429, "retry-after: 30\r\n", r#"{"error":"slow down"}"#);
+    let stub = serve_answers(&[limited, Answer::ok(PAGE_ANSWER)]);
+    let spider = Spider::builder()
+        .key("not-a-real-key")
+        .base_url(stub.base.clone())
+        .budget(Budget::default().with_wall(Duration::from_secs(5)))
+        .build()
+        .expect("a client");
+    let error = spider.scrape("https://example.com").send().await;
+    assert!(
+        matches!(
+            error,
+            Err(Error::BudgetExceeded {
+                kind: BudgetKind::Time,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(stub.sent().len(), 1);
+}
+
+/// A server wait that is longer than any run stops the walk without retrying
+/// early, and the error is the service's answer with the wait in it.
 #[tokio::test]
 async fn a_huge_retry_after_stops_at_the_wall_without_retrying_early() {
     use spider_cloud_agent::policy::Backoff;
@@ -1103,14 +1218,26 @@ async fn a_huge_retry_after_stops_at_the_wall_without_retrying_early() {
     .expect("the policy must refuse the wait immediately")
     .unwrap_err();
 
-    assert!(matches!(
-        outcome,
-        Error::BudgetExceeded {
-            kind: BudgetKind::Time,
-            ..
-        }
-    ));
+    let asked = Duration::from_secs(999_999);
+    assert_eq!(outcome.recovery(), Recovery::Wait(Some(asked)));
+    assert_eq!(outcome.attempts().len(), 1);
+    assert!(outcome.to_string().contains("hours"), "{outcome}");
     assert_eq!(stub.sent().len(), 1);
+}
+
+/// The same after a page. The run reached the site, so it stays a walk that
+/// ended without a page, and the wait is part of what it says.
+#[tokio::test]
+async fn a_huge_retry_after_behind_a_refused_page_keeps_the_page_and_the_wait() {
+    let stub = serve_answers(&[
+        Answer::ok(TURNED_AWAY),
+        Answer::with(429, "retry-after: 999999\r\n", r#"{"error":"slow down"}"#),
+    ]);
+    let sent = client(&stub).scrape("https://example.com").send().await;
+    let error = sent.unwrap_err();
+    assert!(matches!(error, Error::Exhausted { .. }), "{error:?}");
+    let said = error.to_string();
+    assert!(said.contains("403") && said.contains("hours"), "{said}");
 }
 
 /// Read one request and hand back its request line and its body.

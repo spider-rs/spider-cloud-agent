@@ -8,6 +8,8 @@
 use std::fmt;
 use std::process::ExitCode;
 
+use spider_cloud_agent::policy::{budget::DEFAULT_WALL, StopReason};
+use spider_cloud_agent::response::Hint;
 use spider_cloud_agent::{Attempt, AuthCause, BudgetKind, Error};
 
 // Declare the variants and their enumeration together so a new variant cannot
@@ -34,7 +36,8 @@ codes! {
     Failed,
     /// The command line was wrong, or an input file could not be read.
     Usage,
-    /// No key, a key the service refused, or a balance of zero.
+    /// No key, a key the service refused, a balance of zero, or no free reads
+    /// left for a run without an account.
     Auth,
     /// A cap this run was given stopped it.
     Budget,
@@ -92,6 +95,11 @@ pub struct Failure {
     pub message: String,
     /// The cap that stopped the call, when one did.
     pub cap: Option<BudgetKind>,
+    /// Whether the service takes no call for longer than a run lasts.
+    pub closed: bool,
+    /// Whether the site turned the page away in a way that another try, made
+    /// differently, can get past. A page that is not there is not this.
+    pub blocked: bool,
 }
 
 impl Failure {
@@ -101,7 +109,15 @@ impl Failure {
             code,
             message: message.into(),
             cap: None,
+            closed: false,
+            blocked: false,
         }
+    }
+
+    /// The same failure with one more thing to do about it.
+    pub fn and(mut self, step: &str) -> Failure {
+        self.message = sentence(&self.message, step);
+        self
     }
 
     /// The command line was wrong, or an input could not be read.
@@ -185,18 +201,43 @@ impl From<Error> for Failure {
             _ => Code::Failed,
         };
         let message = match &error {
+            // What the service asks for is said as it is. Nothing went wrong
+            // with a key that was never there.
+            Error::Auth {
+                cause: AuthCause::SignInRequired,
+                message,
+            } => sentence(message, sign_in()),
             Error::Auth { cause, .. } => match next_step(*cause) {
-                Some(step) => format!("{error}. {step}"),
+                Some(step) => sentence(&error.to_string(), &step),
                 None => error.to_string(),
             },
-            Error::Transport(call) if call.is_connect() => format!("{error}. {NO_NETWORK}"),
+            Error::InsufficientCredits => sentence(&error.to_string(), ADD_CREDITS),
+            Error::Transport(call) if call.is_connect() => sentence(&error.to_string(), NO_NETWORK),
             _ => error.to_string(),
+        };
+        let blocked = match &error {
+            Error::Exhausted {
+                last: Some(page), ..
+            } => page.status.class().is_retryable(),
+            _ => false,
+        };
+        let closed = match &error {
+            Error::Api { retry_after, .. } => retry_after.is_some_and(|wait| wait > DEFAULT_WALL),
+            _ => false,
         };
         Failure {
             cap,
+            closed,
+            blocked,
             ..Failure::new(code, message)
         }
     }
+}
+
+/// What went wrong and what to do about it, as two sentences. The service ends
+/// some of its messages with a period and some without one.
+fn sentence(said: &str, step: &str) -> String {
+    format!("{}. {step}", said.trim_end_matches('.'))
 }
 
 /// A page that was asked for as often as it may be, and never came back whole.
@@ -204,7 +245,7 @@ impl From<Error> for Failure {
 /// Nothing the caller wanted to save ran out, so this reads the way any other
 /// walk that ended without a page does: refused when the site answered, and a
 /// failed call when it never did.
-fn out_of_attempts(attempts: &[Attempt]) -> Failure {
+pub fn out_of_attempts(attempts: &[Attempt]) -> Failure {
     let times = match attempts.len() {
         1 => "1 attempt".to_string(),
         many => format!("{many} attempts"),
@@ -215,14 +256,25 @@ fn out_of_attempts(attempts: &[Attempt]) -> Failure {
         .filter_map(|attempt| attempt.page)
         .find(|page| !page.is_unknown());
     let (code, status) = match (page, attempts.last()) {
-        (Some(page), _) => (Code::Refused, format!(", {page}")),
+        (Some(page), _) => {
+            let hint = Hint::for_class(page.class());
+            let why = if matches!(hint, Hint::NeedsSession | Hint::Permanent) {
+                format!(": {}", StopReason::Rejected { hint })
+            } else {
+                String::new()
+            };
+            (Code::Refused, format!("{why}, {page}"))
+        }
         (None, Some(last)) if last.api.code() != 0 => (Code::Transport, format!(", {}", last.api)),
         (None, _) => (
             Code::Transport,
             format!(", no answer from the service. {NO_NETWORK}"),
         ),
     };
-    Failure::new(code, format!("no usable page after {times}{status}"))
+    Failure {
+        blocked: page.is_some_and(|page| page.class().is_retryable()),
+        ..Failure::new(code, format!("no usable page after {times}{status}"))
+    }
 }
 
 /// What to look at when no answer came back. An agent often runs its commands
@@ -235,26 +287,45 @@ const NO_NETWORK: &str =
 ///
 /// A missing key already says where it looked, so it gets the command that
 /// puts one there.
-fn next_step(cause: AuthCause) -> Option<&'static str> {
-    match cause {
-        AuthCause::NoKey => Some(SIGN_IN),
-        AuthCause::SignInRequired => Some(SIGN_IN),
-        AuthCause::EmptyKey => Some("The key that was found is blank, so set a real one"),
-        AuthCause::Refused => Some(
-            "The service refused the key. Sign in again with spider-agent login, or set a different key",
-        ),
-        AuthCause::SignInFailed => Some("Run spider-agent login again"),
-        AuthCause::Local => Some(
-            "Signing in again will not fix this. Check the home directory and the credentials file",
-        ),
+fn next_step(cause: AuthCause) -> Option<String> {
+    let step = match cause {
+        AuthCause::NoKey | AuthCause::SignInRequired => sign_in(),
+        AuthCause::EmptyKey => "The key that was found is blank, so set a real one",
+        AuthCause::Refused => {
+            return Some(sentence(
+                "The service refused the key. Set a different one, or sign in again",
+                sign_in(),
+            ))
+        }
+        AuthCause::SignInFailed if crate::session::active() => "Call spider_login again",
+        AuthCause::SignInFailed => "Run spider-agent login again",
+        AuthCause::Local => {
+            "Signing in again will not fix this. Check the home directory and the credentials file"
+        }
         // The causes grow with the crate, and a cause this build does not know
         // still lands on the auth code with the crate's own message.
-        _ => None,
+        _ => return None,
+    };
+    Some(step.to_string())
+}
+
+/// How to sign in, for a person at a desk and for everything else. For the
+/// tool server it is a tool, because its caller may have no shell.
+pub fn sign_in() -> &'static str {
+    if crate::session::active() {
+        "To sign in, call spider_login"
+    } else {
+        "To sign in, run spider-agent login, or spider-agent login --device on a machine with no browser"
     }
 }
 
-/// How to sign in, for a person at a desk and for everything else.
-const SIGN_IN: &str = "To sign in, run spider-agent login, or spider-agent login --device on a machine with no browser";
+/// What to do about an empty balance. It leaves with the code a missing key
+/// has, and an agent that signs the person in again has helped nobody.
+pub const ADD_CREDITS: &str =
+    "Add credits at https://spider.cloud/credits/new. Signing in again does not add any";
+
+/// What an account adds for a page that a site turned away.
+pub const MORE_WAYS: &str = "An account gives Spider more ways to load it";
 
 /// The result every command returns.
 pub type Run<T> = std::result::Result<T, Failure>;
@@ -445,14 +516,16 @@ mod tests {
             let failure: Failure = auth(cause).into();
             assert_eq!(failure.code, Code::Auth, "{cause:?}");
             assert_eq!(failure.code.number(), 3);
-            assert!(
+            // No key was wrong when there was none.
+            assert_eq!(
                 failure.message.starts_with("authentication: "),
+                cause != AuthCause::SignInRequired,
                 "{cause:?}: {}",
                 failure.message
             );
             if let Some(step) = next_step(cause) {
                 assert!(
-                    failure.message.ends_with(step),
+                    failure.message.ends_with(&step),
                     "{cause:?}: {}",
                     failure.message
                 );
@@ -460,6 +533,45 @@ mod tests {
         }
         let refused: Failure = auth(AuthCause::Refused).into();
         assert!(refused.message.contains("login"), "{}", refused.message);
+    }
+
+    /// The service ends some of its messages with a period, and the step after
+    /// one reads as a sentence of its own either way.
+    #[test]
+    fn a_step_follows_one_period() {
+        for said in ["Create an account", "Create an account."] {
+            let asked: Failure = Error::Auth {
+                cause: AuthCause::SignInRequired,
+                message: said.to_string(),
+            }
+            .into();
+            let wanted = format!("Create an account. {}", sign_in());
+            assert_eq!(asked.message, wanted);
+        }
+    }
+
+    /// The bug this pins: an empty balance leaves with the code of a missing
+    /// key, and its message had no way on, so an agent sent the person to sign
+    /// in to the account they were signed in to.
+    #[test]
+    fn an_empty_balance_says_where_to_add_credits() {
+        let empty: Failure = Error::InsufficientCredits.into();
+        assert_eq!(empty.code, Code::Auth);
+        assert!(empty.message.ends_with(ADD_CREDITS), "{}", empty.message);
+        assert!(!empty.message.contains(sign_in()), "{}", empty.message);
+    }
+
+    #[test]
+    fn a_wait_longer_than_a_run_closes_the_service_for_it() {
+        for (seconds, closed) in [(1, false), (900, false), (901, true)] {
+            let limited: Failure = Error::Api {
+                status: api_status(429),
+                message: None,
+                retry_after: Some(Duration::from_secs(seconds)),
+            }
+            .into();
+            assert_eq!(limited.closed, closed, "{seconds}");
+        }
     }
 
     #[test]

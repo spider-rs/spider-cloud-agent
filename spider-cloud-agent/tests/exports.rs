@@ -14,8 +14,8 @@
 
 use spider_cloud_agent::client::route;
 use spider_cloud_agent::{
-    Action, CallerPins, DeclaredNeed, RequestMode, RouteDecision, RouteInput, RouteSource, Router,
-    RouterVersion, SiteMemory, StatusClass, Transport, Wait,
+    Action, CallerPins, DeclaredNeed, RateLimit, RequestMode, RouteDecision, RouteInput,
+    RouteSource, Router, RouterVersion, SiteMemory, StatusClass, Transport, Wait,
 };
 
 /// The escape hatch is only an escape hatch if it can be passed around.
@@ -35,6 +35,17 @@ fn the_raw_transport_can_be_named() {
         transport: spider.raw(),
     };
     assert_eq!(base_of(holder.transport), base_of(spider.raw()));
+}
+
+/// What the service last said about its limits, handed to a function that
+/// decides whether to go on.
+#[test]
+fn the_rate_limit_can_be_named() {
+    fn calls_left(limit: RateLimit) -> Option<u32> {
+        limit.remaining
+    }
+    let spider = spider_cloud_agent::Spider::with_key("not-a-key").expect("a client");
+    assert_eq!(calls_left(spider.rate_limit()), None);
 }
 
 #[test]
@@ -201,6 +212,7 @@ const EXPORTS: &[&str] = &[
     "Need",
     "ThriftReport",
     "TokenBudget",
+    "RateLimit",
 ];
 
 #[cfg(not(feature = "optimize"))]

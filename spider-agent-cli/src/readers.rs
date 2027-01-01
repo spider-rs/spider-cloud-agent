@@ -60,6 +60,12 @@ impl Record {
         self
     }
 
+    /// The address it states for the thing it is about.
+    pub fn url(&self) -> Option<Url> {
+        let (_, url) = self.facts.iter().find(|(name, _)| name == "url")?;
+        url.as_str()?.parse().ok()
+    }
+
     /// Whether the page stated nothing.
     pub fn is_empty(&self) -> bool {
         self.facts.is_empty()
@@ -163,11 +169,13 @@ pub fn fact(name: &str, value: &Value) -> Option<Value> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reader {
+    FacebookGroup,
     FacebookPage,
     FacebookPost,
     Hackernews,
     InstagramPost,
     InstagramProfile,
+    InstagramTag,
     LinkedinCompany,
     LinkedinJob,
     LinkedinJobs,
@@ -176,7 +184,9 @@ pub enum Reader {
     RedditComment,
     RedditPost,
     RedditPosts,
+    RedditThread,
     Tiktok,
+    TiktokVideo,
     XPost,
     XiaohongshuNote,
     XiaohongshuProfile,
@@ -190,11 +200,13 @@ impl Reader {
     /// record that says whose list it is.
     pub fn read(self, page: &str, most: usize) -> Vec<Record> {
         let found = match self {
+            Reader::FacebookGroup => Some(facebook_group(page, most)),
             Reader::FacebookPage => facebook_page(page, most),
             Reader::FacebookPost => facebook_post(page).map(|one| vec![one]),
             Reader::Hackernews => Some(hackernews(page, most)),
             Reader::InstagramPost => instagram_post(page).map(|one| vec![one]),
             Reader::InstagramProfile => instagram_profile(page, most),
+            Reader::InstagramTag => instagram_tag(page, most),
             Reader::LinkedinCompany => linkedin_owner(page, "Organization", most),
             Reader::LinkedinJob => linkedin_job(page).map(|one| vec![one]),
             Reader::LinkedinJobs => linkedin_jobs(page, most),
@@ -203,7 +215,9 @@ impl Reader {
             Reader::RedditComment => reddit_comment(page).map(|one| vec![one]),
             Reader::RedditPost => reddit_post(page).map(|one| vec![one]),
             Reader::RedditPosts => Some(reddit_posts(page, most)),
+            Reader::RedditThread => reddit_thread(page, most),
             Reader::Tiktok => tiktok(page, most),
+            Reader::TiktokVideo => tiktok_video(page).map(|one| vec![one]),
             Reader::XPost => x_post(page).map(|one| vec![one]),
             Reader::XiaohongshuNote => xiaohongshu_note(page).map(|one| vec![one]),
             Reader::XiaohongshuProfile => xiaohongshu_profile(page, most),
@@ -222,6 +236,50 @@ impl Reader {
         let status = || transcript(page)?.get("status")?.as_u64();
         (self == Reader::YoutubeTranscript).then(|| status() == Some(200))
     }
+}
+
+/// Where a page's head sends a browser on to.
+///
+/// A browser that runs scripts passes over what is there for one that does
+/// not, and so does this, unless `scriptless` and it is a whole address. A
+/// part of one is the same page in another form.
+pub fn sent_on(page: &str, scriptless: bool) -> Option<String> {
+    let mark = "http-equiv=\"refresh\"";
+    let (above, _) = page.split_once(mark)?;
+    let aside = above.rfind("<noscript") > above.rfind("</noscript");
+    if above.contains("<body") || (aside && !scriptless) {
+        return None;
+    }
+    // As in "0;URL=https://example.org/". A page that waits for longer is one
+    // that loads itself again every few minutes.
+    let refresh = stated(page, mark, "content")?;
+    let (wait, to) = refresh.split_once([';', ','])?;
+    let wait = wait.split('.').next().unwrap_or_default();
+    let soon = wait.trim().parse().is_ok_and(|seconds: u32| seconds < 10);
+    // The address can also stand there without its name.
+    let to = to.trim();
+    let named = to.split_once('=').filter(|(name, _)| {
+        let name = name.trim();
+        name.eq_ignore_ascii_case("url")
+    });
+    let to = named.map_or(to, |(_, to)| to);
+    let to = to.trim_matches(['\'', '"', ' ']);
+    (soon && (!aside || to.contains("://"))).then(|| to.to_string())
+}
+
+/// The addresses a page names for what it shows: the one behind LinkedIn's
+/// button to leave, and its own.
+pub fn addresses(page: &str) -> Vec<String> {
+    let button = "data-tracking-control-name=\"external_url_click\"";
+    let beyond = stated(page, button, "href");
+    let own = stated(page, "rel=\"canonical\"", "href");
+    beyond.into_iter().chain(own).collect()
+}
+
+/// An attribute of the tag that has a mark in it, when it comes after the mark.
+fn stated(page: &str, mark: &str, name: &str) -> Option<String> {
+    let (_, tag) = page.split_once(mark)?;
+    attr(tag.split('>').next()?, name)
 }
 
 /// The JSON a site answered with. A browser that opens an address with JSON in
@@ -279,7 +337,10 @@ fn reddit_post(page: &str) -> Option<Record> {
             .with("subreddit", words("subreddit-name"))
             .with("author", reddit_author(above))
             .with("posted", attr(page, "ts").map(|at| stamp(&at)))
-            .with("kind", reddit_kind(&about, text.is_some()))
+            .with(
+                "kind",
+                reddit_kind(about.get("type").and_then(Value::as_str), text.is_some()),
+            )
             .with("upvotes", part("upvote").and_then(reddit_number))
             .with("comments", words("cta").and_then(|text| digits(&text)))
             .with("link", link)
@@ -339,7 +400,10 @@ fn reddit_posts(page: &str, most: usize) -> Vec<Record> {
                             .and_then(Value::as_i64)
                             .and_then(moment),
                     )
-                    .with("kind", reddit_kind(&about, text.is_some()))
+                    .with(
+                        "kind",
+                        reddit_kind(about.get("type").and_then(Value::as_str), text.is_some()),
+                    )
                     .with("upvotes", part("upvote").and_then(reddit_number))
                     .with("url", about.get("url").cloned())
                     .with("text", text)
@@ -350,14 +414,113 @@ fn reddit_posts(page: &str, most: usize) -> Vec<Record> {
         .collect()
 }
 
+/// A thread on its own page: the post, and the comments Reddit shows first.
+fn reddit_thread(page: &str, most: usize) -> Option<Vec<Record>> {
+    let page = page.get(page.find("<shreddit-post ")?..)?;
+    let tag = page.get(..tag_end(page)?)?;
+    let of = |name: &str| attr(tag, name);
+    // A list of posts has the same tag for each of them, and the first is not
+    // the one that was asked for.
+    of("view-context").filter(|page| page == "CommentsPage")?;
+    let url = of("permalink").map(|path| format!("https://www.reddit.com{path}"));
+    let text = reddit_words(page, of("id"));
+    let subreddit = of("subreddit-prefixed-name");
+    let post = Record::default()
+        .with("title", of("post-title"))
+        .with(
+            "subreddit",
+            subreddit
+                .as_deref()
+                .map(|name| name.trim_start_matches("r/")),
+        )
+        .with("author", of("author"))
+        .with("posted", of("created-timestamp").map(|at| stamp(&at)))
+        .with(
+            "kind",
+            reddit_kind(of("post-type").as_deref(), text.is_some()),
+        )
+        .with(
+            "upvotes",
+            of("score").and_then(|score| score.parse::<i64>().ok()),
+        )
+        .with(
+            "comments",
+            of("comment-count").and_then(|count| digits(&count)),
+        )
+        .with(
+            "link",
+            of("content-href").filter(|link| url.as_ref() != Some(link)),
+        )
+        .with("url", url.as_deref())
+        .with("text", text);
+    let mut above = Above::default();
+    let comments = pieces(page, "<shreddit-comment ").filter_map(|piece| {
+        let tag = piece.get(..tag_end(piece)?)?;
+        let of = |name: &str| attr(tag, name);
+        let author = of("author").unwrap_or_default();
+        let depth = of("depth").and_then(|depth| depth.parse().ok());
+        let to = above.next(depth.unwrap_or(0), &author);
+        // One that was removed has answers and no words.
+        let text = reddit_words(piece, of("thingid"))?;
+        Some(
+            Record::default()
+                .with("author", Some(author))
+                .with("reply_to", to)
+                .with("posted", of("created").map(|at| stamp(&at)))
+                .with(
+                    "upvotes",
+                    of("score").and_then(|score| score.parse::<i64>().ok()),
+                )
+                .with("text", Some(text)),
+        )
+    });
+    Some(std::iter::once(post).chain(comments.take(most)).collect())
+}
+
+/// The words of one post or comment in a thread. Other posts stand below the
+/// last comment with words of their own, so the ID has to match.
+fn reddit_words(page: &str, id: Option<String>) -> Option<String> {
+    let words = inner(page, &format!("\"{}-post-rtjson-content\"", id?))?;
+    Some(plain(words, true))
+}
+
+/// The pieces of a page that begin with a tag, each up to the next such tag.
+fn pieces<'a>(page: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut rest = page.find(tag).and_then(|at| page.get(at..));
+    std::iter::from_fn(move || {
+        let here = rest?;
+        let next = here.get(tag.len()..)?.find(tag).map(|at| at + tag.len());
+        rest = next.and_then(|at| here.get(at..));
+        here.get(..next.unwrap_or(here.len()))
+    })
+}
+
+/// The comments the next one in a thread can answer, each with how deep it is.
+#[derive(Default)]
+struct Above(Vec<(usize, String)>);
+
+impl Above {
+    /// Whose comment one answers. The author is for the ones below it.
+    fn next(&mut self, depth: usize, author: &str) -> Option<String> {
+        self.0.retain(|(at, _)| *at < depth);
+        let to = match self.0.last() {
+            Some((at, author)) if at + 1 == depth => Some(author.clone()),
+            // A page can begin in the middle of a thread.
+            _ => (depth > 0).then(|| "a comment that is not on this page".to_string()),
+        };
+        self.0.push((depth, author.to_string()));
+        to
+    }
+}
+
 fn reddit_text(page: &str) -> Option<String> {
     inner(page, "-post-rtjson-content\"").map(|text| plain(text, true))
 }
 
 /// What a post is when it is more than words, so that one without any does not
 /// read as a page that failed.
-fn reddit_kind(about: &Value, has_text: bool) -> Option<&str> {
-    match about.get("type")?.as_str()? {
+fn reddit_kind(kind: Option<&str>, has_text: bool) -> Option<&str> {
+    match kind? {
         "text" => None,
         // Reddit also calls a text with one picture in it this.
         "multi_media" => (!has_text).then_some("media"),
@@ -422,6 +585,77 @@ fn tiktok(page: &str, most: usize) -> Option<Vec<Record>> {
             .with("text", video.get("desc").cloned())
     });
     Some(std::iter::once(head).chain(videos).collect())
+}
+
+/// TikTok's page for one video, or for one post of pictures.
+fn tiktok_video(page: &str) -> Option<Record> {
+    let state = data(
+        page,
+        "\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">",
+    )?;
+    let scope = state.get("__DEFAULT_SCOPE__")?;
+    // A phone gets another page, with the same facts under another name.
+    let video = ["webapp.video-detail", "webapp.reflow.video.detail"]
+        .iter()
+        .find_map(|name| scope.get(*name)?.pointer("/itemInfo/itemStruct"))?;
+    let of = |path: &str| video.pointer(path).cloned();
+    let text = |path: &str| video.pointer(path).and_then(Value::as_str);
+    let count = |name: &str| {
+        let under = |part: &str| number(video.get(part)?.get(name));
+        under("statsV2").or_else(|| under("stats"))
+    };
+    // A sound is often called no more than "original sound".
+    let sound = text("/music/title").map(|title| match text("/music/authorName") {
+        Some(by) if !title.contains(by) => format!("{title} by {by}"),
+        _ => title.to_string(),
+    });
+    let pictures = video.pointer("/imagePost/images").and_then(Value::as_array);
+    let form = if pictures.is_some() { "photo" } else { "video" };
+    let link = text("/id")
+        .zip(text("/author/uniqueId"))
+        .map(|(id, by)| format!("https://www.tiktok.com/@{by}/{form}/{id}"));
+    Some(
+        Record::default()
+            .with("title", of("/imagePost/title"))
+            .with("author", text("/author/uniqueId"))
+            .with("name", of("/author/nickname"))
+            .with("verified", of("/author/verified"))
+            .with("posted", seconds(number(video.get("createTime")).as_ref()))
+            .with("pictures", pictures.map(Vec::len))
+            .with("length", video.pointer("/video/duration").and_then(clock))
+            .with("sound", sound)
+            .with("plays", count("playCount"))
+            .with("likes", count("diggCount"))
+            .with("comments", count("commentCount"))
+            .with("shares", count("shareCount"))
+            .with("saves", count("collectCount"))
+            .with("url", link)
+            .with("text", of("/desc")),
+    )
+}
+
+/// What Instagram shows for a hashtag to a visitor without an account.
+fn instagram_tag(page: &str, most: usize) -> Option<Vec<Record>> {
+    let shown = data(page, "\"xig_logged_out_popular_search_media_info\":")?;
+    let reels = shown.get("edges")?.as_array()?.iter();
+    Some(
+        reels
+            .filter_map(|edge| edge.get("node"))
+            .take(most)
+            .map(|reel| {
+                let code = reel.get("code").and_then(Value::as_str);
+                Record::default()
+                    .with("author", reel.pointer("/user/username").cloned())
+                    .with("plays", number(reel.get("play_count")))
+                    .with(
+                        "url",
+                        code.map(|code| format!("https://www.instagram.com/reel/{code}/")),
+                    )
+                    .with("text", reel.pointer("/caption/text").cloned())
+                    .linked()
+            })
+            .collect(),
+    )
 }
 
 /// Instagram's embed page for a profile.
@@ -801,6 +1035,157 @@ fn facebook_post(page: &str) -> Option<Record> {
     })
 }
 
+/// Whether a page of Facebook's is a group's, and not that of one post in it.
+pub fn facebook_is_group(page: &str) -> bool {
+    let header = data(page, "\"profile_header_renderer\":");
+    header.is_some_and(|header| header.get("group").is_some())
+}
+
+/// Facebook's page for a public group, or for one post in a group.
+///
+/// The group's page states the group, its newest post and the posts it
+/// features. The page of a post states that post with its first comments, and
+/// not the group.
+fn facebook_group(page: &str, most: usize) -> Vec<Record> {
+    // The page comes in pieces, each in a script of its own.
+    let pieces: Vec<Value> = page
+        .split("<script type=\"application/json\"")
+        .filter(|piece| piece.contains("\"creation_time\":"))
+        .take(TRIES)
+        .filter_map(|piece| value(piece.split_once('>')?.1))
+        .collect();
+    let mut drawn = Vec::new();
+    for piece in &pieces {
+        under(piece, &["comet_sections"], &mut drawn);
+    }
+    // One post can be in two of the pieces.
+    let mut stories: Vec<Story> = Vec::new();
+    for one in drawn.iter().filter_map(|(_, parts)| facebook_story(parts)) {
+        if stories.iter().all(|known| known.url != one.url) {
+            stories.push(one);
+        }
+    }
+    stories.sort_by_key(|one| std::cmp::Reverse(one.made));
+    let header = data(page, "\"profile_header_renderer\":");
+    let Some(group) = header.as_ref().and_then(|header| header.get("group")) else {
+        let comments = stories.first().into_iter().flat_map(|one| one.comments());
+        return stories
+            .iter()
+            .take(1)
+            .map(Story::record)
+            .chain(comments.take(most))
+            .collect();
+    };
+    let about = every(page, "\"description_with_entities\":")
+        .find_map(|one| Some(one.get("text")?.as_str()?.to_string()));
+    let head = Record::default()
+        .with("name", group.get("name").cloned())
+        .with("kind", group.pointer("/privacy_info/title/text").cloned())
+        .with(
+            "members",
+            group
+                .pointer("/group_member_profiles/formatted_count_text")
+                .and_then(Value::as_str)
+                .and_then(digits),
+        )
+        .with("url", group.get("url").cloned())
+        .with("text", about);
+    let posts = stories.iter().take(most).map(|one| one.record().linked());
+    std::iter::once(head).chain(posts).collect()
+}
+
+/// A post as Facebook draws it, from the pieces it is put together from.
+struct Story<'a> {
+    parts: &'a Value,
+    url: &'a str,
+    made: i64,
+}
+
+/// The post a piece of a page draws, when it is one in a group.
+fn facebook_story(parts: &Value) -> Option<Story<'_>> {
+    parts.pointer("/content/story")?;
+    // The line under the author's name, whose first part can be another one.
+    let line = parts.pointer("/context_layout/story/comet_sections/metadata")?;
+    let about = line
+        .as_array()?
+        .iter()
+        .filter_map(|part| part.get("story"))
+        .find(|part| part.get("creation_time").is_some())?;
+    Some(Story {
+        parts,
+        url: about
+            .get("url")?
+            .as_str()
+            .filter(|url| url.contains("/groups/"))?,
+        made: about.get("creation_time")?.as_i64()?,
+    })
+}
+
+impl Story<'_> {
+    /// Where the page keeps the reactions and the comments.
+    fn answers(&self, part: &str) -> Option<&Value> {
+        self.parts
+            .pointer("/feedback/story/story_ufi_container/story")?
+            .pointer("/feedback_context/feedback_target_with_context")?
+            .get(part)?
+            .get("feedback")
+    }
+
+    fn record(&self) -> Record {
+        let said = |path: &str| self.parts.pointer(&format!("/content/story{path}"));
+        let text = [
+            "/message/text",
+            "/comet_sections/message/story/message/text",
+        ]
+        .iter()
+        .find_map(|path| said(path)?.as_str());
+        let counts = self.answers("comet_ufi_summary_and_actions_renderer");
+        let count = |path: &str| number(counts?.pointer(path));
+        // A post that the group features keeps its picture one step further in.
+        let media = [
+            "/attachments/0/media/__typename",
+            "/attachments/0/style_type_renderer/attachment/media/__typename",
+        ]
+        .iter()
+        .find_map(|path| said(path)?.as_str());
+        let kind = match media {
+            Some("Photo") => Some("photo"),
+            Some("Video") => Some("video"),
+            _ => None,
+        };
+        let author = self.parts.pointer("/context_layout/story/actors/0/name");
+        Record::default()
+            .with("author", author.cloned())
+            .with("posted", moment(self.made))
+            .with("kind", kind)
+            .with("reactions", count("/reaction_count/count"))
+            .with(
+                "comments",
+                count("/comment_rendering_instance/comments/total_count"),
+            )
+            .with("shares", count("/share_count/count"))
+            .with("url", Some(self.url))
+            .with("text", text)
+    }
+
+    fn comments(&self) -> impl Iterator<Item = Record> + '_ {
+        self.answers("comment_list_renderer")
+            .and_then(|list| {
+                list.pointer("/comment_rendering_instance_for_feed_location/comments/edges")
+            })
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|edge| edge.get("node"))
+            .map(|one| {
+                Record::default()
+                    .with("author", one.pointer("/author/name").cloned())
+                    .with("posted", seconds(one.get("created_time")))
+                    .with("text", one.pointer("/body/text").cloned())
+            })
+    }
+}
+
 /// Hacker News: a page of stories, or one story or comment with the comments
 /// under it. Both keep the order the site ranks them in.
 fn hackernews(page: &str, most: usize) -> Vec<Record> {
@@ -823,8 +1208,7 @@ fn hackernews(page: &str, most: usize) -> Vec<Record> {
         Some(part) => hackernews_story(part, next),
         None => hackernews_comment(asked, None, next),
     };
-    // The comments the next one can be under, each with how deep it is.
-    let mut above: Vec<(usize, String)> = Vec::new();
+    let mut above = Above::default();
     let comments = tree
         .split("class=\"athing comtr\"")
         .skip(1)
@@ -832,16 +1216,9 @@ fn hackernews(page: &str, most: usize) -> Vec<Record> {
             let depth = attr(part, "indent")
                 .and_then(|depth| depth.parse().ok())
                 .unwrap_or(0);
-            above.retain(|(at, _)| *at < depth);
-            // The second page of a discussion can begin in the middle of one.
-            let to = match above.last() {
-                Some((at, author)) if at + 1 == depth => Some(author.as_str()),
-                _ => (depth > 0).then_some("a comment that is not on this page"),
-            };
-            let one = hackernews_comment(part, to, None);
             let author = hackernews_author(part).unwrap_or_else(|| "[deleted]".to_string());
-            above.push((depth, author));
-            one
+            let to = above.next(depth, &author);
+            hackernews_comment(part, to.as_deref(), None)
         })
         .take(most);
     first.into_iter().chain(comments).collect()
@@ -2094,6 +2471,121 @@ mod tests {
         }
     }
 
+    /// Each comment sits inside the one it answers, and a removed one is only
+    /// its tag.
+    #[test]
+    fn a_reddit_thread_keeps_who_answers_whom() {
+        let comment = |id: &str, depth: usize, author: &str, text: &str| {
+            let words = format!("<b id=\"{id}-post-rtjson-content\"><p>{text}</p></b>");
+            let words = if text.is_empty() { text } else { &words };
+            format!(
+                r#"<shreddit-comment created="2026-12-23T22:38:07.488000+0000" author="{author}" thingid="{id}" depth="{depth}" score="-{depth}"><a href="/user/{author}/">{author}</a><shreddit-comment-badges score="9"></shreddit-comment-badges>{words}</shreddit-comment>"#
+            )
+        };
+        let page = |kind: &str, link: &str, words: &str| {
+            format!(
+                r#"<body><div><shreddit-post class="a" view-context="CommentsPage" permalink="/r/rust/comments/a1/a_title/" content-href="{link}" comment-count="1,037" created-timestamp="2026-12-23T04:01:39.693000+0000" id="t3_a1" post-title="A &amp; b" post-type="{kind}" score="215" subreddit-prefixed-name="r/rust" author="ann"><h1>A &amp; b</h1>{words}</shreddit-post>
+                <shreddit-comment-tree total-comments="1037">{}{}{}{}{}</shreddit-comment-tree>
+                <p id="t3_z9-post-rtjson-content">Another post.</p></div></body>"#,
+                comment("t1_a", 0, "bob", "One &amp; two."),
+                comment("t1_b", 1, "[deleted]", ""),
+                comment("t1_c", 2, "cy", "Three."),
+                comment("t1_d", 0, "dee", "Four."),
+                comment("t1_e", 1, "[deleted]", ""),
+            )
+        };
+        let own = "https://www.reddit.com/r/rust/comments/a1/a_title/";
+        let words = "<b id=\"t3_a1-post-rtjson-content\"><p>Words.</p></b>";
+        let thread = read(Reader::RedditThread, &page("text", own, words));
+        let posted = "2026-12-23T22:38:07Z";
+        assert_eq!(
+            thread,
+            [
+                json!({ "title": "A & b", "subreddit": "rust", "author": "ann", "posted": "2026-12-23T04:01:39Z", "upvotes": 215, "comments": 1037, "url": own, "text": "Words." }),
+                json!({ "author": "bob", "posted": posted, "upvotes": 0, "text": "One & two." }),
+                json!({ "author": "cy", "reply_to": "[deleted]", "posted": posted, "upvotes": -2, "text": "Three." }),
+                json!({ "author": "dee", "posted": posted, "upvotes": 0, "text": "Four." }),
+            ]
+        );
+        // No other words stand in for those of a post without any.
+        let link = read(
+            Reader::RedditThread,
+            &page("link", "https://example.org/a", ""),
+        );
+        assert_eq!(
+            (&link[0]["kind"], &link[0]["link"]),
+            (&json!("link"), &json!("https://example.org/a"))
+        );
+        assert!(link[0].get("text").is_none());
+        let page = page("text", own, words);
+        assert_eq!(Reader::RedditThread.read(&page, 1).len(), 2);
+        assert!(read(Reader::RedditThread, REDDIT_POST).is_empty());
+        assert!(read(Reader::RedditPost, &page).is_empty());
+        // A list of posts is made of the same tags.
+        let list = page.replace("CommentsPage", "SubredditFeed");
+        assert!(read(Reader::RedditThread, &list).is_empty());
+    }
+
+    #[test]
+    fn a_page_that_stands_for_another_names_it() {
+        for (page, want) in [
+            (
+                r#"<head><META http-equiv="refresh" content="0;URL=https://example.org/a?b=1&amp;c=2"></head>"#,
+                "https://example.org/a?b=1&c=2",
+            ),
+            (
+                r#"<a class="b" data-tracking-control-name="external_url_click" data-x href="https://example.org/c">Go</a>"#,
+                "https://example.org/c",
+            ),
+            (r#"<meta http-equiv="refresh"><meta content="0;url=b">"#, ""),
+            (
+                r#"<meta http-equiv="refresh" content="3; url='/d'" />"#,
+                "/d",
+            ),
+            // A news page that loads itself again.
+            (r#"<meta http-equiv="refresh" content="300;url=/">"#, ""),
+            (r#"<meta http-equiv="refresh" content="300">"#, ""),
+            // The address can stand there without its name.
+            (
+                r#"<meta http-equiv="refresh" content="0.5, https://example.org/?a=b">"#,
+                "https://example.org/?a=b",
+            ),
+            (
+                r#"<body><p>As in</p><meta http-equiv="refresh" content="0;url=/d">"#,
+                "",
+            ),
+            (
+                r#"<link data-a="b" rel="canonical" href="https://example.org/a">"#,
+                "https://example.org/a",
+            ),
+            // An address that belongs to another tag is not this one's.
+            (
+                r#"<link href="/a" rel="canonical"><link rel="icon" href="/b.png">"#,
+                "",
+            ),
+            ("<p>refresh</p>", ""),
+        ] {
+            let sent = sent_on(page, false).into_iter();
+            let found: Vec<String> = sent.chain(addresses(page)).collect();
+            assert_eq!(found.join(" "), want, "{page}");
+        }
+        let aside = r#"<noscript><meta http-equiv="refresh" content="0;url=/d"></noscript>"#;
+        let whole = aside.replace("/d", "https://example.org/d");
+        for (page, scriptless, want) in [
+            (aside, false, None),
+            (aside, true, None),
+            (&whole, false, None),
+            (&whole, true, Some("https://example.org/d")),
+        ] {
+            assert_eq!(sent_on(page, scriptless).as_deref(), want, "{page}");
+        }
+        let after = format!(
+            "<noscript><p>Hi</p></noscript>{}",
+            aside.replace("noscript", "b")
+        );
+        assert_eq!(sent_on(&after, false).as_deref(), Some("/d"));
+    }
+
     fn card(id: &str, promoted: bool) -> String {
         let about = json!({ "url": format!("https://www.reddit.com/r/rust/comments/{id}/t/"), "created_timestamp": 1_798_675_902_137i64, "type": "gallery", "promoted": promoted });
         let about = about.to_string().replace('"', "&quot;");
@@ -2223,6 +2715,68 @@ mod tests {
             json!({ "hashtag": "cats", "videos": 12, "views": 3400 })
         );
         assert_eq!(found[1]["author"], "ann");
+    }
+
+    #[test]
+    fn tiktok_reads_a_video_and_a_post_of_pictures() {
+        let page = |name: &str, shown: Value| {
+            let state = json!({ "__DEFAULT_SCOPE__": { "webapp.app-context": {}, name: shown } });
+            format!("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">{state}</script>")
+        };
+        let video = json!({
+            "id": "7724530628019948814", "desc": "hi #space ", "createTime": "1798671600",
+            "author": { "uniqueId": "ann", "nickname": "Ann", "verified": true },
+            "video": { "duration": 84 },
+            "music": { "title": "original sound", "authorName": "Ann" },
+            "stats": { "diggCount": 7, "playCount": 1 },
+            "statsV2": { "playCount": "15100", "commentCount": "0", "shareCount": "31", "collectCount": "52" },
+        });
+        let facts = json!({
+            "author": "ann", "name": "Ann", "verified": true, "posted": "2026-12-30T23:00:00Z", "length": "1:24",
+            "sound": "original sound by Ann", "plays": 15100, "likes": 7, "comments": 0, "shares": 31, "saves": 52,
+            "url": "https://www.tiktok.com/@ann/video/7724530628019948814", "text": "hi #space",
+        });
+        // A phone gets the same facts under another name.
+        for name in ["webapp.video-detail", "webapp.reflow.video.detail"] {
+            let shown = json!({ "statusCode": 0, "itemInfo": { "itemStruct": video.clone() } });
+            let found = read(Reader::TiktokVideo, &page(name, shown));
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!(found[0], facts, "{name}");
+        }
+        let pictures = json!({ "itemInfo": { "itemStruct": {
+            "id": "1", "author": { "uniqueId": "ann" }, "video": { "duration": 0 },
+            "music": { "title": "original sound - Ann B", "authorName": "Ann B" },
+            "imagePost": { "title": "Three hats", "images": [{}, {}, {}] },
+        }}});
+        assert_eq!(
+            read(Reader::TiktokVideo, &page("webapp.video-detail", pictures)),
+            [json!({
+                "title": "Three hats", "author": "ann", "pictures": 3, "sound": "original sound - Ann B",
+                "url": "https://www.tiktok.com/@ann/photo/1",
+            })]
+        );
+        let gone = json!({ "statusCode": 10204, "statusMsg": "item doesn't exist" });
+        assert!(read(Reader::TiktokVideo, &page("webapp.video-detail", gone)).is_empty());
+    }
+
+    #[test]
+    fn instagram_lists_the_reels_with_a_hashtag() {
+        let reel = |code: &str, by: &str, words: Value| json!({ "node": { "code": code, "user": { "username": by }, "caption": words, "play_count": 91_988 } });
+        let shown = json!({ "page_info": {}, "edges": [
+            reel("Ab1", "ann", json!({ "text": "Two\nlines" })), reel("Ab2", "bob", Value::Null), {}, { "node": {} },
+        ]});
+        let page = format!(
+            "<script type=\"application/json\" data-sjs>{{\"data\":{{\"xig_logged_out_popular_search_media_info\":{shown}}}}}</script>"
+        );
+        assert_eq!(
+            read(Reader::InstagramTag, &page),
+            [
+                json!({ "author": "ann", "plays": 91988, "url": "https://www.instagram.com/reel/Ab1/", "text": "Two\nlines" }),
+                json!({ "author": "bob", "plays": 91988, "url": "https://www.instagram.com/reel/Ab2/" }),
+            ]
+        );
+        assert_eq!(Reader::InstagramTag.read(&page, 1).len(), 1);
+        assert!(read(Reader::InstagramTag, "<title>Instagram</title>").is_empty());
     }
 
     #[test]
@@ -2398,6 +2952,110 @@ mod tests {
         );
         let gone = "<div>This post is no longer available.</div>";
         assert!(read(Reader::FacebookPost, gone).is_empty());
+    }
+
+    /// A piece of a Facebook page with one post in it.
+    fn facebook_piece(link: &str, made: u32, by: &str, content: Value, answers: Value) -> String {
+        let line = json!([{ "story": { "privacy_scope": {} } }, { "story": { "creation_time": made, "url": link } }]);
+        let answers = json!({ "feedback_context": { "feedback_target_with_context": answers } });
+        let parts = json!({
+            "content": { "story": content },
+            "context_layout": { "story": { "actors": [{ "name": by }], "comet_sections": { "metadata": line } } },
+            "feedback": { "story": { "story_ufi_container": { "story": answers } } },
+        });
+        format!("<script type=\"application/json\"  data-sjs>{{\"require\":[[{{\"node\":{{\"comet_sections\":{parts}}}}}]]}}</script>")
+    }
+
+    #[test]
+    fn facebook_reads_a_group_with_its_newest_post() {
+        let link = |post: u32| format!("https://www.facebook.com/groups/a/posts/{post}/");
+        let header = r#"<script type="application/json" data-sjs>{"group":{"profile_header_renderer":{"group":{
+            "name":"A group","url":"https://www.facebook.com/groups/a/","group_member_profiles":{"formatted_count_text":"15.5K members"},
+            "privacy_info":{"title":{"text":"Public group"}}}}}}</script>
+            <script type="application/json" data-sjs>{"description_with_entities":null}</script>
+            <script type="application/json" data-sjs>{"description_with_entities":{"text":"What it is for"}}</script>"#;
+        let counts = json!({ "comet_ufi_summary_and_actions_renderer": { "feedback": {
+            "reaction_count": { "count": 7 }, "share_count": { "count": 0 },
+            "comment_rendering_instance": { "comments": { "total_count": 5 } },
+        }}});
+        let new = json!({
+            "message": { "text": "new ".repeat(200) },
+            "attachments": [{ "media": { "__typename": "GenericAttachmentMedia" } }],
+        });
+        let old = json!({
+            "message": null, "comet_sections": { "message": { "story": { "message": { "text": "the rules" } } } },
+            "attachments": [{ "style_type_renderer": { "attachment": { "media": { "__typename": "Photo" } } } }],
+        });
+        let other = json!({ "message": { "text": "from a page" } });
+        let page = [
+            header.to_string(),
+            facebook_piece(&link(1), 1_798_585_200, "Bob", old, json!({})),
+            facebook_piece(
+                "https://www.facebook.com/b/posts/9",
+                1_798_671_700,
+                "Cy",
+                other,
+                json!({}),
+            ),
+            facebook_piece(&link(2), 1_798_671_600, "Ann", new, counts).repeat(2),
+        ]
+        .concat();
+        let found = read(Reader::FacebookGroup, &page);
+        assert_eq!(
+            found[0],
+            json!({ "name": "A group", "kind": "Public group", "members": "15.5K", "url": "https://www.facebook.com/groups/a/", "text": "What it is for" })
+        );
+        assert_eq!(
+            found[1],
+            json!({
+                "author": "Ann", "posted": "2026-12-30T23:00:00Z", "reactions": 7, "comments": 5, "shares": 0,
+                "url": link(2), "text": "new ".repeat(200).trim(),
+            })
+        );
+        assert_eq!(
+            found[2..],
+            [
+                json!({ "author": "Bob", "posted": "2026-12-29T23:00:00Z", "kind": "photo", "url": link(1), "text": "the rules" })
+            ]
+        );
+        // A list cuts a long text, because the post's own link has all of it.
+        let mut one = Reader::FacebookGroup.read(&page, 1);
+        assert_eq!(one.len(), 2);
+        shorten(&mut one);
+        assert!(one[1].json()["text"].as_str().unwrap().ends_with("..."));
+    }
+
+    #[test]
+    fn facebook_reads_a_post_in_a_group_with_its_comments() {
+        let link = "https://www.facebook.com/groups/a/posts/2/";
+        let said = |by: &str, text: &str| json!({ "node": { "author": { "name": by }, "created_time": 1_798_671_660, "body": { "text": text } } });
+        let answers = json!({ "comment_list_renderer": { "feedback": { "comment_rendering_instance_for_feed_location": {
+            "comments": { "total_count": 5, "edges": [said("Bob", "A rose"), { "node": { "author": null, "body": null } }, said("Cy", "No")] },
+        }}}});
+        let asked = json!({ "message": { "text": "long ".repeat(200) }, "attachments": [{ "media": { "__typename": "Video" } }] });
+        let page = facebook_piece(link, 1_798_671_600, "Ann", asked, answers).repeat(2);
+        let found = read(Reader::FacebookGroup, &page);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0]["author"], "Ann");
+        assert_eq!(found[0]["kind"], "video");
+        assert_eq!(found[0]["url"], link);
+        assert_eq!(
+            found[1..],
+            [
+                json!({ "author": "Bob", "posted": "2026-12-30T23:01:00Z", "text": "A rose" }),
+                json!({ "author": "Cy", "posted": "2026-12-30T23:01:00Z", "text": "No" }),
+            ]
+        );
+        // The post that was asked for keeps all of its text.
+        let mut one = Reader::FacebookGroup.read(&page, 1);
+        assert_eq!(one.len(), 2);
+        shorten(&mut one);
+        assert_eq!(
+            one[0].json()["text"].as_str().unwrap().len(),
+            "long ".repeat(200).trim().len()
+        );
+        let sign_in = r#"<title>Log into Facebook</title><link rel="canonical" href="https://www.facebook.com/login" />"#;
+        assert!(read(Reader::FacebookGroup, sign_in).is_empty());
     }
 
     fn story(id: u32, title: &str, link: &str, about: &str) -> String {
@@ -2956,11 +3614,13 @@ mod tests {
     #[test]
     fn broken_markup_costs_one_walk_and_not_a_failure() {
         let readers = [
+            Reader::FacebookGroup,
             Reader::FacebookPage,
             Reader::FacebookPost,
             Reader::Hackernews,
             Reader::InstagramPost,
             Reader::InstagramProfile,
+            Reader::InstagramTag,
             Reader::LinkedinCompany,
             Reader::LinkedinJob,
             Reader::LinkedinJobs,
@@ -2969,7 +3629,9 @@ mod tests {
             Reader::RedditComment,
             Reader::RedditPost,
             Reader::RedditPosts,
+            Reader::RedditThread,
             Reader::Tiktok,
+            Reader::TiktokVideo,
             Reader::XPost,
             Reader::XiaohongshuNote,
             Reader::XiaohongshuProfile,
@@ -2977,7 +3639,7 @@ mod tests {
             Reader::YoutubeVideo,
             Reader::YoutubeVideos,
         ];
-        let marks = "id=\"embed-title\" data-testid=\"upvote\" data-postdata=\" \"props\": \"notes\": \"contextJSON\": ytInitialData = ' class=\"Caption\" data-testid=\"post_message\" \u{8bdd}";
+        let marks = "id=\"embed-title\" data-testid=\"upvote\" data-postdata=\" \"props\": \"notes\": \"contextJSON\": \"profile_header_renderer\": \"creation_time\": \"xig_logged_out_popular_search_media_info\": ytInitialData = ' class=\"Caption\" data-testid=\"post_message\" \u{8bdd}";
         for page in [
             String::new(),
             "\u{7f8e}<".to_string(),
@@ -2991,6 +3653,7 @@ mod tests {
             format!("<div class=\"Caption\">{}", "</".repeat(200_000)),
             format!("<div class=\"Caption\">{}</div>", "&".repeat(500_000)),
             format!("\"props\":{}", "[".repeat(500_000)),
+            "<script type=\"application/json\">{\"creation_time\":[".repeat(20_000),
         ] {
             for reader in readers {
                 let _ = reader.read(&page, usize::MAX);

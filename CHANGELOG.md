@@ -5,6 +5,62 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.10.2 (2027-01-01)
+
+- `reach tiktok video` reads a video or a post of pictures: its text, sound, length and
+  counts. Before, the link was refused and nothing was sent.
+- `reach instagram tag` lists up to 12 popular reels with a hashtag.
+- `reach facebook group` reads a public group with its newest post and the posts it
+  features. A link to one post in a group gives that post with its first comments.
+- `reach read` takes the links that apps make when a person shares something: from TikTok,
+  Instagram, Facebook, Reddit, Bilibili and Xiaohongshu, and the `t.co` and `lnkd.in` links
+  in posts on X and LinkedIn. It opens one with a plain request to see where it leads. Then
+  it reads that page, unless the first answer brought it. `leads_to` names the page. A link
+  can lead to another one, and three in a row are followed. Before, most of these links were
+  refused, some were read as a plain web page, and a shared Instagram reel was asked for
+  under a wrong address.
+- When a cap is reached before the page behind such a link is read, the run leaves with exit
+  code 4 and names the page. When the site refuses that first plain request, or answers it
+  with a sign-in page whose address says which page comes next, the page behind the link is
+  still asked for.
+- With `--ip mine` or `--signed-in`, such a link stays in `url` and `leads_to` names the page
+  that opened. Before, the record had only the address of the page. A link that opens the
+  site's front page is refused, because the page it was for is gone. A session that a person
+  shares is for one host, so `--signed-in` refuses a short link on another one, such as
+  `redd.it`. Read its page by the page's own address there.
+- With `--ip mine` or `--signed-in`, a read that ends at a sign-in page of a site that `reach`
+  knows leaves with exit code 5 and says how to sign in. Before, the text of that page was
+  the answer.
+- `watch` says under the picture when a page is still loading. It said "view only". A key
+  also stops an agent while a page is loading.
+- A shared link to a Reddit thread gives the post with the comments that Reddit shows
+  first, when the thread itself loads. When it does not, it gives the post alone. That takes
+  the subreddit, so a `redd.it` link and a post on a person's profile are refused then. Each
+  try can take a minute, so a second one follows only when the first answer came within 40
+  seconds.
+- Facebook and TikTok sometimes answer with a sign-in page. `reach` then asks once more,
+  and says so when the answer is the same. The link can work a minute later.
+- A run without an account stops at once when the day's free reads are used up. It says
+  when the next one is and how to sign in, and leaves with exit code 3. Before, it said
+  "budget exceeded: time" and left with 4. Near the end of a day it waited in silence, for
+  up to 15 minutes.
+- An empty balance comes with the link to add credits. Before, the message had no next step.
+- Without an account, the first page that a site turns away says that an account gives
+  Spider more ways to load it.
+- A call without an account that the service refuses from a shared proxy asks for an
+  account. Before, the message said that the account had no credits left.
+- An account that the service asks to wait for more than 15 minutes is told how long. The
+  run ends there with exit code 6. Before, it ended with 4 and "budget exceeded: time".
+- One line on stderr says that a page, a search or a crawl is still on its way when the
+  answer takes over 10 seconds. `--quiet` turns it off.
+- The MCP tools name `spider_login` wherever they ask for a sign in, and so does each step
+  of the sign in itself. Before, some answers named a shell command there.
+- In the library, a wait that is longer than the default wall ends an operation with the
+  service's answer and not with `Error::BudgetExceeded`. A 429 for a client without a key
+  is `AuthCause::SignInRequired` when the wait is over a minute. `RateLimit`, which
+  `Spider::rate_limit` returns, can be named. `Spider::with_policy` gives the same client
+  with another policy.
+
 ## 0.10.1 (2027-01-01)
 
 - `setup` also adds a skill, one text file that tells an agent which command to run. It
