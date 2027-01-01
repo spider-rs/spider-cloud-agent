@@ -5,6 +5,41 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.10.1 (2027-01-01)
+
+- `setup` also adds a skill, one text file that tells an agent which command to run. It
+  goes where Claude Code, Codex, Cursor, Windsurf and VS Code read skills. A skill that
+  is there stays as it is. Claude Code and Codex get no copy when they have the
+  `spider-reach` plugin. Each copy has a `skill` record. When it added something, it says
+  that an open client needs a restart.
+- `setup` keeps what you wrote in its entry in a client's file, such as `env` or more
+  options. It leaves a server named `spider` that is hosted, turned off or another
+  program, and says so. Before, it wrote over all of these in a client's file.
+- `setup` asks Claude Code and Codex what they have in every folder. Before, a server that
+  only the folder you were in had counted as set up, and so did a `spider` server that was
+  hosted or another program.
+- `setup` opens `--output` before it changes anything, and names on stderr what it could
+  not set up. It leaves a link to a missing file alone. Before, it put a file in its
+  place. VS Code is reported as set up when its `mcp.json` has the server. Before, every
+  run added it again. A file with comments, an extra comma or a list in place of the
+  servers stays as it is, and `setup` says what to do about it.
+- `--country` sets where a search is made from, with `search` and with a `reach` search.
+  Before, it set only where the pages load from under `--fetch-pages`. Without that
+  option it did nothing, and a code that is not two letters was not refused.
+- `reach reddit subreddit` takes a link that ends in `/best`, `/hot`, `/new`, `/rising`
+  or `/top`. The posts come in the order of the subreddit's front page, and `note` says
+  so.
+- `--max-age` also limits how old the results of a `search` may be. Before, a `search`
+  without `--fetch-pages` ignored it.
+- `spider_reach` and `spider_scrape` take `max_age` in seconds, and 0 loads the page now.
+  Before, no MCP tool could ask for a fresh page.
+- The report after a `search` gives the size of the answer in bytes, and of the results in
+  bytes and tokens. Before, all of these were 0. `Outcome::thrift` has the size of the
+  answer for `Search::send`.
+- When the service gives no answer, the message says to check the network, which is off in
+  some agents' sandboxes. Before, `scrape` and `reach` said only "no usable page after 5
+  attempts".
+
 ## 0.10.0 (2026-12-31)
 
 - `reach` reads more of each site. New are posts, comments and communities on Reddit,

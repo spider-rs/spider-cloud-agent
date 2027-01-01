@@ -79,13 +79,16 @@ fn a_session_answers_each_request_and_leaves_cleanly_when_stdin_closes() {
         with_id(&messages, 1)["result"]["protocolVersion"],
         "2025-06-18"
     );
-    assert_eq!(
-        with_id(&messages, 2)["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
-    );
+    let tools = with_id(&messages, 2)["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+    // An agent knows only what the list says, such as how to ask for a page as
+    // it is now.
+    let with_age: Vec<&str> = tools
+        .iter()
+        .filter(|tool| tool["inputSchema"]["properties"]["max_age"].is_object())
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(with_age, ["spider_scrape", "spider_reach"]);
     assert!(with_id(&messages, 3)["result"].is_object());
 }
 

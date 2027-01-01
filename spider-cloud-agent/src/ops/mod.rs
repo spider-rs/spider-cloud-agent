@@ -869,7 +869,12 @@ impl<'a> Call<'a> {
         if deadline.expired() {
             return Err(out_of_time(vec![attempt]));
         }
-        let mut outcome = Outcome::new(value, vec![attempt]).with_cap(self.budget.credits);
+        // Nothing is trimmed here, so what arrived is what the caller gets.
+        let arrived = String::from_utf8_lossy(&reply.body);
+        let weight = ThriftReport::untrimmed(arrived.len(), approx_tokens(&arrived));
+        let mut outcome = Outcome::new(value, vec![attempt])
+            .with_cap(self.budget.credits)
+            .reporting(weight);
         outcome.overrun = run_overrun.or(outcome.overrun);
         Ok(outcome)
     }

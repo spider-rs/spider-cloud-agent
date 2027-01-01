@@ -33,6 +33,8 @@ pub async fn search(
     } else {
         setup::client(global)?
     };
+    // The search has a country of its own, next to the one its pages load from.
+    let country = setup::country(global)?;
     let mut emitter = setup::emitter(global, Format::Ndjson)?;
     let mut report = Report {
         targets: 1,
@@ -44,8 +46,8 @@ pub async fn search(
 
     if args.fetch_pages {
         log.note(format!("searching for {query} and reading every result"));
-        let call = pin!(spider.search(&query), global, links);
-        let mut call = call;
+        let mut call = pin!(spider.search(&query), global, links);
+        call.search_mut().country = country;
         if let Some(limit) = args.limit {
             call = call.limit(limit);
         }
@@ -59,15 +61,21 @@ pub async fn search(
     } else {
         log.note(format!("searching for {query}"));
         let mut call = spider.search(&query);
+        call.search_mut().country = country;
         if let Some(limit) = args.limit {
             call = call.limit(limit);
         }
+        // The service keeps lists of results as well as pages.
+        call.params_mut().cache = global.max_age.map(setup::no_older_than);
         match call.send().await {
             Ok(outcome) => {
                 report.attempts += outcome.attempts.len();
                 report.cost += outcome.cost;
+                report.thrift.wire_bytes += outcome.thrift.wire_bytes;
                 let hosts = site.map_or_else(Vec::new, |one| channels::hosts(&one.channel));
                 for entry in outcome.value.entries() {
+                    let (bytes, tokens) = records::weight(entry);
+                    report.thrift.approx_tokens_in += tokens;
                     let url = entry.url();
                     let host = url.as_ref().and_then(|url| url.host_str());
                     let there = |known: &String| channels::on_host(host.unwrap_or_default(), known);
@@ -80,6 +88,8 @@ pub async fn search(
                         fields.insert("action".into(), json!(site.action));
                     }
                     report.served += 1;
+                    report.thrift.returned_bytes += bytes;
+                    report.thrift.approx_tokens_out += tokens;
                     emitter.write(item)?;
                 }
                 if report.served == 0 && !hosts.is_empty() {

@@ -238,17 +238,29 @@ call."
     Route(RouteArgs),
     /// The command tree and the record schema, as JSON.
     Schema,
-    /// Add the MCP server to the agent clients on this machine.
-    #[command(long_about = "Add the MCP server to the agent clients on this machine.
+    /// Add the MCP server and the skill to the agent clients on this machine.
+    #[command(
+        long_about = "Add the MCP server and the skill to the agent clients on this machine.
 
 Looks for Claude Code, Codex, Cursor, Windsurf, Claude Desktop and VS Code, and \
 registers spider-agent mcp with each one it finds, under the name spider. \
-Claude Code, Codex and VS Code are asked through their own commands. The \
+Claude Code, Codex and VS Code get it through their own commands. The \
 others keep a JSON file, and one entry is added to it. Every other server a \
-client has is left alone, and a second run changes nothing.
+client has is left alone. So is one named spider that is hosted, turned off or \
+another program, and the answer says so. A file with comments or an extra comma \
+stays as it is, and the answer says what to do about it. A second run changes \
+nothing.
+
+The skill is one text file that tells an agent which command to run. It goes \
+where each client reads skills: ~/.claude/skills for Claude Code, ~/.agents/skills \
+for Codex, Cursor and Windsurf, and ~/.copilot/skills for VS Code. Claude Desktop \
+gets the server only. A skill that is there stays as it is. Claude Code and Codex \
+get no copy when they have the spider-reach plugin. When Codex has it, Cursor and \
+Windsurf get theirs in ~/.cursor/skills and ~/.config/devin/skills.
 
 --dry-run says what would change and writes nothing. --client names the \
-clients to set up, instead of every one found.")]
+clients to set up, instead of every one found."
+    )]
     Setup(SetupArgs),
     /// Serve these commands as tools over the Model Context Protocol, on
     /// stdin and stdout.
@@ -388,7 +400,8 @@ pub struct Global {
 
     /// The oldest stored copy of a page to accept, in seconds. 0 always loads
     /// the page. Left alone, the service may answer with a copy of up to two
-    /// days, and reach asks for one of at most 10 minutes.
+    /// days, and reach asks for one of at most 10 minutes. A search takes it
+    /// for its list of results.
     #[arg(long, global = true, value_name = "SECONDS")]
     pub max_age: Option<u64>,
 
