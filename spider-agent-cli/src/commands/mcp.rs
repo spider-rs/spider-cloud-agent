@@ -756,7 +756,6 @@ fn flag(arguments: &Map<String, Value>, key: &str) -> Result<bool, String> {
 /// Run one call and build its answer.
 async fn answer(call: Call, http: reqwest::Client, log: Log) -> String {
     let Call { id, parsed, input } = call;
-    let signing_in = matches!(parsed.command, Some(crate::cli::Command::Login(_)));
     let (outcome, written) = session::scope(http, input, run(parsed, log)).await;
     // Moved, not copied: a crawl's document can be large.
     let mut document = String::from_utf8(written)
@@ -771,11 +770,6 @@ async fn answer(call: Call, http: reqwest::Client, log: Log) -> String {
             code.number()
         )),
         Err(failure) if failure.is_silent() => None,
-        // In here the way to sign in is a tool, so the reason names it.
-        Err(failure) if failure.code == Code::Auth && !signing_in => Some(format!(
-            "{}. In this session, call spider_login to sign in.",
-            failure.message.trim_end_matches('.')
-        )),
         Err(failure) => Some(failure.message),
     };
     let mut content = Vec::new();

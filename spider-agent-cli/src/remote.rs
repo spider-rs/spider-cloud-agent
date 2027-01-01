@@ -24,7 +24,7 @@ use url::Url;
 use spider_cloud_agent::auth::store::Credentials;
 
 use crate::cli::Ip;
-use crate::exit::{Code, Failure, Run};
+use crate::exit::{Code, Failure, Run, ADD_CREDITS};
 use crate::tunnel::{self, Totals, Tunnel};
 
 /// Where sessions are opened.
@@ -481,7 +481,7 @@ fn refused(status: StatusCode) -> Failure {
             Code::Auth,
             "The browser service did not accept the key. Run spider-agent login --device to sign in again.",
         ),
-        402 => Failure::new(Code::Auth, "This account has no credits left."),
+        402 => Failure::new(Code::Auth, "This account has no credits left").and(ADD_CREDITS),
         400 => Failure::new(
             Code::Failed,
             "The browser service does not support this combination of options.",
@@ -584,6 +584,13 @@ mod tests {
                     .await
                     .expect("finished in time")
             })
+    }
+
+    #[test]
+    fn a_session_with_no_credits_left_says_where_to_add_some() {
+        let empty = refused(StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(empty.code, Code::Auth);
+        assert!(empty.message.ends_with(ADD_CREDITS), "{}", empty.message);
     }
 
     /// Accept one socket the way the service does, and return what was asked.

@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
@@ -16,19 +17,22 @@ use serde_json::{json, Value};
 use url::Url;
 
 use spider_cloud_agent::params::RequestMode;
-use spider_cloud_agent::policy::budget::ASSUMED_MINIMUM_COST;
+use spider_cloud_agent::policy::{
+    default_rules, Decision, Policy, Rule, Trigger, ASSUMED_MINIMUM_COST,
+};
 use spider_cloud_agent::response::{Body, Outcome, Page, PageResult, Pages};
 use spider_cloud_agent::thrift::{approx_tokens, trim::truncate_to_tokens};
 use spider_cloud_agent::{
-    Budget, Credits, Error, HeuristicRouter, Need, RouteDecision, RouteInput, Router, Spider,
+    Attempt, Budget, BudgetKind, Credits, Error, HeuristicRouter, Need, PageClass, PageStatus,
+    RouteDecision, RouteInput, Router, Spider,
 };
 
 use crate::channels::{self, Action, Mode};
 use crate::cli::{Format, Global, Ip, ReachArgs, SearchArgs, Targets};
 use crate::commands::{close_caps, finish, Caps};
 use crate::emit::{Emitter, Item};
-use crate::exit::{Code, Failure, Run};
-use crate::progress::Log;
+use crate::exit::{out_of_attempts, Code, Failure, Run};
+use crate::progress::{patiently, Log};
 use crate::readers::{self, Record};
 use crate::records::{self, Report};
 use crate::remote::{Options, Seen, Session};
@@ -41,24 +45,162 @@ const AT_ONCE: usize = 8;
 /// limit is two days, which is no answer to what is on a front page now.
 const FRESH: u64 = 600;
 
+/// How many pages are read after a shared link, because one can lead to
+/// another: a link on X to one that Reddit's app made.
+const HOPS: usize = 3;
+
+/// How long an answer may take for a page that loads only sometimes to be
+/// asked for again. Each try can take a minute, and a coding agent's shell
+/// often stops a command after two.
+const QUICK: Duration = Duration::from_secs(40);
+
+/// What to say about a shared link that leads nowhere.
+const NOWHERE: &str = "the link did not say where it leads. It may be old or mistyped, or its site may have turned the request away";
+
 /// One link to read.
 struct Job {
     action: Action,
-    /// The page a person would open.
+    /// The link that was given.
     page: Url,
     /// Where its content is read, which can be another address of the site.
     from: Url,
+    /// Whether it is a shared link, which is opened to see where it leads.
+    shared: bool,
+    /// The page a shared link led to.
+    to: Option<Url>,
 }
 
 impl Job {
-    /// In a session the page itself is what a person would see.
+    /// In a session the page itself is what a person would see, wherever the
+    /// link leads.
     fn new(action: Action, page: Url, way: Way) -> Run<Job> {
-        let from = match way {
-            Way::Service => action.source(&page).map_err(Failure::usage)?,
-            Way::Mine | Way::SignedIn => page.clone(),
+        let service = way == Way::Service;
+        let from = if service {
+            action.source(&page).map_err(Failure::usage)?
+        } else {
+            page.clone()
         };
-        Ok(Job { action, page, from })
+        Ok(Job {
+            shared: service && action.shares(&page),
+            to: None,
+            action,
+            page,
+            from,
+        })
     }
+
+    /// Whether a page came back without what it was asked for, in a way that
+    /// asking once more can change.
+    fn lost(&self, table: &[Action], came: &PageResult) -> bool {
+        if self.shared {
+            let came = Came::of(came);
+            // A page that is not there will not be a moment later either.
+            let open = came.refused.is_none_or(|by| by.class().is_retryable());
+            return open && self.opened(table, &came).is_none();
+        }
+        let PageResult::Ok(page) = came else {
+            return false;
+        };
+        let action = &self.action;
+        let text = page.text().unwrap_or_default();
+        if action.wants_metadata() {
+            let said = described(action, &stated(page));
+            !said.is_ok_and(|text| action.wall(&text).is_none())
+        } else {
+            action.turned_away(text) && action.elsewhere(text, &self.from).is_none()
+        }
+    }
+
+    /// Whether the page is worth another try, after one that took this long.
+    fn again_after(&self, took: Duration) -> bool {
+        self.action.spider_ip || took < QUICK
+    }
+
+    /// What a shared link stands for, from the page it was opened to, and
+    /// whether that page has the answer in it already.
+    fn opened(&self, table: &[Action], came: &Came) -> Option<(Job, bool)> {
+        let Came { url, text, refused } = *came;
+        let facts = |action: &Action| {
+            if refused.is_some() || !action.has_records() {
+                Vec::new()
+            } else {
+                action.records(text, 1)
+            }
+        };
+        let next = |action: Action, from: Url, to: Option<Url>, here: bool| {
+            let job = Job {
+                shared: !here && action.shares(&from),
+                page: self.page.clone(),
+                action,
+                from,
+                to,
+            };
+            (job, here)
+        };
+        let lead = channels::lead(table, &self.action, &self.from, url, text);
+        // A browser does not say where it went, and then only the page does.
+        // Many a site states the same kind of facts about its pages, so this
+        // one has to be known to be on the channel that the link is for.
+        let found = facts(&self.action);
+        let stated = found.first().and_then(Record::url);
+        // A site can answer at another form of the same short link, and then
+        // the page says more than its address.
+        let led = lead.as_ref().map(|(_, to)| to);
+        let whole = led.filter(|to| !self.action.shares(to));
+        let page = whole.or(stated.as_ref()).or(led).cloned();
+        let place = page.as_ref().unwrap_or(url);
+        let one = channels::for_url(table, place).filter(|one| !one.shares(place));
+        if !found.is_empty() && one.is_some_and(|one| one.channel == self.action.channel) {
+            let from = page.as_ref().unwrap_or(&self.from).clone();
+            return Some(next(self.action.clone(), from, page, true));
+        }
+        let (action, page) = lead?;
+        let from = action.source(&page).ok()?;
+        let here = !facts(&action).is_empty() && action.elsewhere(text, &from).is_none();
+        Some(next(action, from, Some(page), here))
+    }
+}
+
+/// What came back for a link: the address it was found at, what it says, and
+/// the status its site refused it with, when it did.
+struct Came<'a> {
+    url: &'a Url,
+    text: &'a str,
+    refused: Option<PageStatus>,
+}
+
+impl<'a> Came<'a> {
+    fn of(page: &'a PageResult) -> Came<'a> {
+        let (url, text, refused) = match page {
+            PageResult::Ok(page) => (&page.url, page.text(), None),
+            PageResult::Failed(page) => (&page.url, page.text(), Some(page.status)),
+        };
+        let text = text.unwrap_or_default();
+        Came { url, text, refused }
+    }
+}
+
+/// The ways a site refuses a page for good.
+const REFUSED: [PageClass; 5] = [
+    PageClass::BadRequest,
+    PageClass::NeedsLogin,
+    PageClass::Blocked,
+    PageClass::NotFound,
+    PageClass::Other,
+];
+
+/// The ways it refuses one for now.
+const BUSY: [PageClass; 2] = [PageClass::TargetRateLimited, PageClass::ServerError];
+
+/// The policy for a shared link, which is opened to see where it leads. A page
+/// that came back blank or refused the request can say that as well, whatever
+/// it refused it with, and a heavier request for it takes up to a minute. What
+/// is not among these gets what any other page does, such as a pause.
+fn opening(refused: &[PageClass]) -> Policy {
+    let enough = refused.iter().copied().map(Trigger::Page);
+    let enough = enough.chain([Trigger::EmptyContent]);
+    let enough = enough.map(|one| Rule::new(one, Decision::Accept));
+    Policy::standard().with_rules(enough.chain(default_rules()).collect())
 }
 
 /// Sends a plain request first to the pages the table marks as plain.
@@ -70,18 +212,29 @@ impl Job {
 struct PlainFirst {
     /// The plain pages, with whether each was asked for yet.
     pages: HashMap<Url, AtomicBool>,
+    led: Led,
     other: HeuristicRouter,
+}
+
+/// The same for the plain pages that shared links lead to. Each takes a place
+/// once it is known.
+type Led = Arc<[OnceLock<(Url, AtomicBool)>]>;
+
+/// Whether a plain request is tried first. It is all a shared link needs.
+fn plain(job: &Job) -> bool {
+    job.shared || job.action.mode == Some(Mode::Http)
 }
 
 impl PlainFirst {
     fn of(jobs: &[Job]) -> PlainFirst {
-        let plain = |job: &&Job| job.action.mode == Some(Mode::Http);
+        let shared = jobs.iter().filter(|job| job.shared).count();
         PlainFirst {
             pages: jobs
                 .iter()
-                .filter(plain)
+                .filter(|job| plain(job))
                 .map(|job| (job.from.clone(), AtomicBool::new(false)))
                 .collect(),
+            led: (0..shared * HOPS).map(|_| OnceLock::new()).collect(),
             other: HeuristicRouter::new(),
         }
     }
@@ -91,7 +244,13 @@ impl Router for PlainFirst {
     fn route(&self, input: &RouteInput<'_>) -> RouteDecision {
         let mut decision = self.other.route(input);
         let open = input.pins.mode.is_none() && decision.mode() == RequestMode::Smart;
-        let asked = self.pages.get(input.url).filter(|_| open);
+        let led = || {
+            let mut known = self.led.iter().filter_map(OnceLock::get);
+            known
+                .find(|(url, _)| url == input.url)
+                .map(|(_, asked)| asked)
+        };
+        let asked = self.pages.get(input.url).or_else(led).filter(|_| open);
         if asked.is_some_and(|asked| !asked.swap(true, Ordering::Relaxed)) {
             decision.action.mode = RequestMode::Http;
         }
@@ -297,6 +456,7 @@ async fn read_in_session(
     let started = Instant::now();
     let caps = Caps::new(global, started, None);
     let mut worst = None;
+    let table = channels::all();
     if way == Way::Mine {
         log.note("the sites will see this computer's address");
     }
@@ -332,13 +492,20 @@ async fn read_in_session(
             }
         };
         let failure = match page {
-            Ok(page) => match action.wall(&page.text) {
+            Ok(page) => match shut(&table, job, &page) {
                 None => {
                     report.served += 1;
-                    emitter.write(from_session(way, action, url, page, global.max_tokens))?;
+                    let to = landed(&table, job, &page);
+                    emitter.write(from_session(way, job, to, page, global.max_tokens))?;
                     continue;
                 }
-                Some(reason) => Failure::new(Code::Refused, format!("{url}: {reason}")),
+                Some(reason) => Failure::new(
+                    Code::Refused,
+                    format!(
+                        "{url}: {reason}{}",
+                        sign_in_step(&table, way, url, &page, reason)
+                    ),
+                ),
             },
             Err(failure) => failure,
         };
@@ -351,18 +518,84 @@ async fn read_in_session(
     finish(&mut emitter, &report, &log, worst)
 }
 
+/// Why a session shows something else than the page that was asked for, when it
+/// does. The title is apart from the text there, and the address can say it too.
+/// A sign-in page can also be what was asked for.
+fn shut(table: &[Action], job: &Job, page: &Seen) -> Option<&'static str> {
+    let asks = |url: &Url| channels::asks_first(table, url);
+    let reason = job.action.wall(&page.text);
+    if reason.is_some() || asks(&job.page) {
+        return reason;
+    }
+    let at = Url::parse(&page.url).ok();
+    // A link that stands for nothing any more opens the front page.
+    let shared = job.action.shares(&job.page);
+    let aside = |at: &Url| shared && channels::stands_in(table, &job.action, at);
+    if at.as_ref().is_some_and(aside) {
+        return Some(NOWHERE);
+    }
+    let sent = at.as_ref().is_some_and(asks);
+    (sent || channels::walls_off(&page.title)).then_some(channels::WALLED)
+}
+
+/// What a person can do when a session ends at a sign-in page. They sign in to
+/// the site that the browser was sent to, which for a shared link is not always
+/// the one in its address.
+fn sign_in_step(table: &[Action], way: Way, link: &Url, page: &Seen, reason: &str) -> String {
+    if reason != channels::WALLED {
+        return String::new();
+    }
+    if way == Way::SignedIn {
+        return ". Sign in to the site in the watch window, then read the link again".to_string();
+    }
+    let sent = Url::parse(&page.url).ok();
+    let sent = sent.filter(|to| channels::asks_first(table, to));
+    let site = sent.as_ref().unwrap_or(link);
+    let front = site.join("/").ok();
+    format!(".{}", signed_in(front.as_ref().unwrap_or(site), link))
+}
+
+/// How a person with an account gets a page that asks for one.
+///
+/// What they share is a session for one host, and a link can be on another one
+/// of its site. That is not read there, and its page is.
+fn signed_in(at: &Url, link: &Url) -> String {
+    let host = at.host_str().unwrap_or_default();
+    let then = if crate::share::on_site(at, link) {
+        "the link again".to_string()
+    } else {
+        format!("that page at its address on {host}")
+    };
+    let flag = if crate::session::active() {
+        "signed_in"
+    } else {
+        "--signed-in"
+    };
+    format!(
+        " A person with an account can try it signed in: run spider-agent watch {at} --share --ip mine in a terminal, sign in, press Ctrl-G, then read {then} with {flag}."
+    )
+}
+
+/// The page that a shared link opened in a session, and what it is.
+fn landed(table: &[Action], job: &Job, page: &Seen) -> Option<(Action, Url)> {
+    let to = Url::parse(&page.url).ok()?;
+    let moved = job.action.shares(&job.page) && !channels::same(&to, &job.page);
+    Some((channels::for_url(table, &to).filter(|_| moved)?, to))
+}
+
 /// The record for a page read in a session.
 fn from_session(
     way: Way,
-    action: &Action,
-    url: &Url,
+    job: &Job,
+    to: Option<(Action, Url)>,
     mut page: Seen,
     tokens: Option<usize>,
 ) -> Item {
     if let Some(tokens) = tokens {
         page.text = truncate_to_tokens(&page.text, tokens).0;
     }
-    Item::structured(json!({
+    let action = to.as_ref().map_or(&job.action, |(action, _)| action);
+    let mut value = json!({
         "type": "page",
         "url": page.url,
         "title": page.title,
@@ -370,9 +603,14 @@ fn from_session(
         "action": action.action,
         "session": way.label(),
         "body": page.text,
-    }))
-    .with_url(url.clone())
-    .with_text(page.text, "txt")
+    });
+    if let (Some((_, to)), Value::Object(fields)) = (&to, &mut value) {
+        fields.insert("url".to_string(), json!(job.page.as_str()));
+        fields.insert("leads_to".to_string(), json!(to.as_str()));
+    }
+    Item::structured(value)
+        .with_url(job.page.clone())
+        .with_text(page.text, "txt")
 }
 
 /// Why no more links go out.
@@ -391,18 +629,20 @@ enum Halt {
 /// out. The ones on their way are still waited for, because they can cost
 /// credits and the report counts those.
 async fn read(global: &Global, jobs: &[Job], most: usize, log: Log) -> Run<Code> {
-    let plain = PlainFirst::of(jobs);
-    let spider = setup::scrape_client_with(global, log, |builder| builder.router(plain))?;
+    let router = PlainFirst::of(jobs);
+    let led = router.led.clone();
+    let spider = setup::scrape_client_with(global, log, |builder| builder.router(router))?;
     let mut emitter = setup::emitter(global, Format::Text)?;
     let mut report = Report {
         targets: jobs.len(),
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, spider.run_budget());
+    let keyless = !spider.raw().has_key();
+    let caps = Caps::new(global, started, spider.run_budget()).keyless(keyless);
     // Links on their way together can pass a budget together, and a caller
     // with no account is served one page at a time.
-    let at_once = if global.budget.is_some() || !spider.raw().has_key() {
+    let at_once = if global.budget.is_some() || keyless {
         1
     } else {
         AT_ONCE
@@ -413,28 +653,43 @@ async fn read(global: &Global, jobs: &[Job], most: usize, log: Log) -> Run<Code>
         tokens: global.max_tokens,
         brief: text || crate::session::active(),
     };
-    let halt = Cell::new(None);
+    let run = Reading {
+        global,
+        opener: &spider.with_policy(opening(&[&REFUSED[..], &BUSY].concat())),
+        reopener: &spider.with_policy(opening(&REFUSED)),
+        spider: &spider,
+        caps: &caps,
+        halt: Cell::new(None),
+        table: channels::all(),
+        led,
+        log,
+    };
+    let halt = &run.halt;
     let mut replies = stream::iter(jobs)
-        .map(|job| send(global, &spider, &caps, &halt, job, log))
+        .map(|job| run.send(job))
         .buffered(at_once);
     let mut worst: Option<Failure> = None;
-    let mut told: Vec<&str> = Vec::new();
+    let mut told: Vec<String> = Vec::new();
 
     let ended = async {
         for job in jobs {
-            let Some(reply) = replies.next().await else {
+            let Some(reply) = patiently(log, &spider, replies.next()).await else {
                 break;
             };
             let served = report.served;
+            let mut note = job.action.note.clone();
             let failure = match reply? {
-                Some(Ok(reply)) => {
-                    let refused = take(&mut emitter, &mut report, job, reply.outcome, shape)?;
-                    refused.map(|first| reply.again.unwrap_or(first))
+                Some(Ok(mut reply)) => {
+                    let read = reply.job.take();
+                    let read = read.as_ref().unwrap_or(job);
+                    note.clone_from(&read.action.note);
+                    take(&mut emitter, &mut report, read, reply, shape)?
                 }
                 Some(Err(error)) => Some(super::failure(&mut report, error)),
                 // Known before the call, which would have cost credits.
-                None if !job.action.spider_ip => {
-                    Some(Failure::new(Code::Refused, closed(&job.action)))
+                None if !job.action.spider_ip && !job.shared => {
+                    let reason = closed(&job.action, &job.page);
+                    Some(Failure::new(Code::Refused, reason))
                 }
                 None => None,
             };
@@ -451,10 +706,9 @@ async fn read(global: &Global, jobs: &[Job], most: usize, log: Log) -> Run<Code>
                     halt.set(halt.get().or(Some(Halt::Failure)));
                 }
             }
-            let note = job.action.note.as_deref();
             let note = note.filter(|note| text && report.served > served && !told.contains(note));
             if let Some(note) = note {
-                log.say(note);
+                log.say(&note);
                 told.push(note);
             }
         }
@@ -500,14 +754,21 @@ fn take(
     emitter: &mut Emitter,
     report: &mut Report,
     job: &Job,
-    outcome: Outcome<Pages>,
+    reply: Reply,
     shape: Shape,
 ) -> Run<Option<Failure>> {
     let action = &job.action;
+    let Reply { outcome, .. } = reply;
     report.attempts += outcome.attempts.len();
     report.cost += outcome.cost;
     let mut thrift = outcome.thrift;
     let pages = outcome.value.0;
+    if reply.failed.is_some() {
+        // None of it is handed over.
+        (thrift.returned_bytes, thrift.approx_tokens_out) = (0, 0);
+        report.add_thrift(&thrift);
+        return Ok(reply.failed);
+    }
     let mut refusal = pages
         .is_empty()
         .then(|| "the page came back empty".to_string());
@@ -539,116 +800,361 @@ fn take(
         }
     }
     report.add_thrift(&thrift);
-    Ok(refusal.map(|reason| Failure::new(Code::Refused, format!("{}: {reason}", job.page))))
+    Ok(refusal.map(|reason| Failure {
+        blocked: reason == channels::WALLED,
+        ..refused(job, &reason)
+    }))
 }
 
-/// Read one link, or nothing when its site is known not to load or the run is
-/// over.
-async fn send(
-    global: &Global,
-    spider: &Spider,
-    caps: &Caps,
-    halt: &Cell<Option<Halt>>,
-    job: &Job,
+/// What the links of one run are read with.
+struct Reading<'a> {
+    global: &'a Global,
+    spider: &'a Spider,
+    /// The same client, except that it takes a refused page for what came back
+    /// and does not ask for it another way.
+    opener: &'a Spider,
+    /// The opener for the second time, which gives a busy site a moment.
+    reopener: &'a Spider,
+    caps: &'a Caps,
+    /// Why no more links go out, once there is a reason.
+    halt: Cell<Option<Halt>>,
+    table: Vec<Action>,
+    led: Led,
     log: Log,
-) -> Run<Option<Result<Reply, Error>>> {
-    let action = &job.action;
-    if !action.spider_ip || halt.get().is_some() {
-        return Ok(None);
-    }
-    if let Some(reason) = caps.spent() {
-        halt.set(Some(Halt::Cap(reason)));
-        return Ok(None);
-    }
-    log.note(format!(
-        "reading {} as {} {}",
-        job.from, action.channel, action.action
-    ));
-    let began = Instant::now();
-    let budget = caps.budget(global);
-    let mut first = match ask(global, spider, budget, job, false).await? {
-        Ok(first) => first,
-        Err(error) => return Ok(Some(Err(error))),
-    };
-    let mut failed = None;
-    let lost = first.value.0.iter().any(|one| match one {
-        PageResult::Ok(page) if action.wants_metadata() => {
-            let said = described(action, &stated(page));
-            !said.is_ok_and(|text| action.wall(&text).is_none())
+}
+
+impl Reading<'_> {
+    /// Read one link, or nothing when its site is known not to load or the run
+    /// is over.
+    ///
+    /// A shared link is opened first, and then the page it leads to is read.
+    async fn send(&self, job: &Job) -> Run<Option<Result<Reply, Error>>> {
+        let loads = job.shared || job.action.spider_ip;
+        if !loads || self.ended() {
+            return Ok(None);
         }
-        PageResult::Ok(page) => {
-            let text = page.text().unwrap_or_default();
-            action.turned_away(text) && action.elsewhere(text, &job.from).is_none()
-        }
-        PageResult::Failed(_) => false,
-    });
-    // The run can have ended while this page was on its way.
-    let again = lost && halt.get().is_none() && caps.spent().is_none();
-    let made = first.attempts.len();
-    let left = again.then(|| left(budget, made, first.cost, began.elapsed()));
-    if let Some(left) = left.flatten() {
-        log.note("the page came back without its answer, so it is asked for once more");
-        let second = ask(global, spider, left, job, true).await?;
-        let (attempts, cost) = match &second {
-            Ok(second) => (second.attempts.as_slice(), second.cost),
-            Err(error) => (error.attempts(), error.spent()),
+        self.log.note(format!(
+            "reading {} as {} {}",
+            job.from, job.action.channel, job.action.action
+        ));
+        let began = Instant::now();
+        let budget = self.caps.budget(self.global);
+        let mut reply = match self.page(budget, job, false).await? {
+            Ok(reply) => reply,
+            Err(error) => return Ok(Some(Err(error))),
         };
-        first.attempts.extend_from_slice(attempts);
-        first.cost += cost;
-        match second {
-            Ok(second) => {
-                let (before, now) = (&mut first.thrift, second.thrift);
-                before.wire_bytes += now.wire_bytes;
-                before.approx_tokens_in += now.approx_tokens_in;
-                before.returned_bytes = now.returned_bytes;
-                before.approx_tokens_out = now.approx_tokens_out;
-                first.value = second.value;
+        let mut opened = vec![job.from.clone()];
+        loop {
+            let asked = reply.job.as_ref().unwrap_or(job);
+            let (true, None, Some(came)) = (asked.shared, &reply.failed, reply.came()) else {
+                break;
+            };
+            let made = &reply.outcome.attempts;
+            let Some((next, here)) = asked.opened(&self.table, &came) else {
+                reply.failed = Some(self.no_page(asked, &came, made, NOWHERE));
+                break;
+            };
+            if here {
+                reply.job = Some(next);
+                break;
             }
-            // The first answer says what became of the link, unless this call
-            // did not get as far as the site. A cap that ended it still ends
-            // the run.
-            Err(error) => {
-                let failure = Failure::from(error.into_cause());
-                let reason = caps.stopped_by(&failure);
-                halt.set(halt.get().or(reason.map(Halt::Cap)));
-                let short = failure.cap.is_none() && failure.code != Code::Refused;
-                failed = short.then_some(failure);
+            // The site took the plain request on to this page and then showed
+            // something else there, so it is asked for the other way.
+            let again = next.shared && *came.url == next.from;
+            let reason = next.action.missing(came.text);
+            let came = again.then(|| self.no_page(&next, &came, made, reason));
+            let left = match self.stops(&next, &opened, came, began.elapsed()) {
+                Some(failure) => Err(failure),
+                None => self.rest(
+                    budget,
+                    &next,
+                    made.len(),
+                    reply.outcome.cost,
+                    began.elapsed(),
+                ),
+            };
+            let left = match left {
+                Ok(left) => left,
+                Err(failure) => {
+                    reply.failed = Some(failure);
+                    break;
+                }
+            };
+            if let Some(to) = &next.to {
+                self.log.note(format!("it leads to {to}"));
             }
+            if plain(&next) && !again {
+                if let Some(place) = self.led.iter().find(|place| place.get().is_none()) {
+                    let _ = place.set((next.from.clone(), AtomicBool::new(false)));
+                }
+            }
+            opened.push(next.from.clone());
+            let page = self.page(left, &next, again).await?;
+            reply.follow(next, page);
+        }
+        Ok(Some(Ok(reply)))
+    }
+
+    /// Why what came back for a link is not its page: a wall that is known, the
+    /// status its site refused it with, or else what the caller makes of it.
+    fn no_page(&self, job: &Job, came: &Came, made: &[Attempt], otherwise: &str) -> Failure {
+        let walled = channels::asks_first(&self.table, came.url)
+            || job.action.missing(came.text) == channels::WALLED;
+        if came.refused.is_some() && !walled {
+            return beyond(job, out_of_attempts(made));
+        }
+        let reason = if walled { channels::WALLED } else { otherwise };
+        Failure {
+            blocked: true,
+            ..refused(job, reason)
         }
     }
-    Ok(Some(Ok(Reply {
-        outcome: first,
-        again: failed,
-    })))
+
+    /// Why the page that a shared link leads to is not asked for, whatever is
+    /// left to spend. `again` is why it is no answer, when it came back already.
+    /// Some of those reasons are the same the second time.
+    fn stops(
+        &self,
+        next: &Job,
+        opened: &[Url],
+        again: Option<Failure>,
+        took: Duration,
+    ) -> Option<Failure> {
+        let action = &next.action;
+        if !next.shared && !action.spider_ip {
+            let (channel, name) = (&action.channel, &action.action);
+            let works = instead(action, &next.page);
+            let reason = format!("{channel} {name} does not load through Spider yet.{works}");
+            return Some(refused(next, &reason));
+        }
+        if opened.contains(&next.from) {
+            let reason = "that link was opened already, so there is no page behind it";
+            return Some(refused(next, reason));
+        }
+        if opened.len() > HOPS {
+            let reason = "that is one link too many in a row. Read that link to go on";
+            return Some(refused(next, reason));
+        }
+        again.filter(|why| !why.blocked || !next.again_after(took))
+    }
+
+    /// What the next page of a link may spend, or why it is not asked for.
+    fn rest(
+        &self,
+        budget: Budget,
+        next: &Job,
+        made: usize,
+        cost: Credits,
+        took: Duration,
+    ) -> Result<Budget, Failure> {
+        if !self.ended() {
+            return left(budget, made, cost, took).map_err(|cap| unread(next, Some(cap)));
+        }
+        Err(unread(
+            next,
+            match self.halt.get() {
+                Some(Halt::Cap("time")) => Some(BudgetKind::Time),
+                Some(Halt::Cap(_)) => Some(BudgetKind::Credits),
+                Some(Halt::Failure) | None => None,
+            },
+        ))
+    }
+
+    /// The client to ask with. Asked for again, a shared link gets the whole
+    /// ladder, unless its page loads only sometimes: each step takes up to a
+    /// minute there.
+    fn client(&self, job: &Job, again: bool) -> &Spider {
+        match (job.shared, again) {
+            (true, false) => self.opener,
+            (true, true) if !job.action.spider_ip => self.reopener,
+            _ => self.spider,
+        }
+    }
+
+    /// Whether no more pages are asked for, because of a cap that is spent or
+    /// something that went wrong.
+    fn ended(&self) -> bool {
+        if let (None, Some(reason)) = (self.halt.get(), self.caps.spent()) {
+            self.halt.set(Some(Halt::Cap(reason)));
+        }
+        self.halt.get().is_some()
+    }
+
+    /// Ask for one page, and once more when it comes back without its answer,
+    /// unless this is that time already.
+    async fn page(&self, budget: Budget, job: &Job, again: bool) -> Run<Result<Reply, Error>> {
+        let began = Instant::now();
+        let spider = self.client(job, again);
+        let mut first = match ask(self.global, spider, budget, job, again).await? {
+            Ok(first) => first,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut failed = None;
+        let pages = &first.value.0;
+        let lost = pages.iter().any(|one| job.lost(&self.table, one));
+        // The run can have ended while this page was on its way.
+        let open = self.halt.get().is_none() && self.caps.spent().is_none();
+        let made = first.attempts.len();
+        let once_more = lost && !again && open && job.again_after(began.elapsed());
+        let left = once_more.then(|| left(budget, made, first.cost, began.elapsed()));
+        if let Some(Ok(left)) = left {
+            self.log
+                .note("the page came back without its answer, so it is asked for once more");
+            let second = ask(self.global, self.client(job, true), left, job, true).await?;
+            let (attempts, cost) = match &second {
+                Ok(second) => (second.attempts.as_slice(), second.cost),
+                Err(error) => (error.attempts(), error.spent()),
+            };
+            first.attempts.extend_from_slice(attempts);
+            first.cost += cost;
+            match second {
+                Ok(second) => {
+                    let (before, now) = (&mut first.thrift, second.thrift);
+                    before.wire_bytes += now.wire_bytes;
+                    before.approx_tokens_in += now.approx_tokens_in;
+                    before.returned_bytes = now.returned_bytes;
+                    before.approx_tokens_out = now.approx_tokens_out;
+                    first.value = second.value;
+                }
+                // The first answer says what became of the link, unless this
+                // call did not get as far as the site. A cap that ended it
+                // still ends the run.
+                Err(error) => {
+                    let failure = Failure::from(error.into_cause());
+                    let reason = self.caps.stopped_by(&failure);
+                    self.halt.set(self.halt.get().or(reason.map(Halt::Cap)));
+                    let short = failure.cap.is_none() && failure.code != Code::Refused;
+                    failed = short.then_some(failure);
+                }
+            }
+        }
+        Ok(Ok(Reply {
+            outcome: first,
+            job: None,
+            failed,
+        }))
+    }
 }
 
 /// What came back for one link.
 struct Reply {
     outcome: Outcome<Pages>,
-    /// What went wrong when a page without its answer was asked for again, if
-    /// that was not the site's doing.
-    again: Option<Failure>,
+    /// What was read in the end, when that is the page a shared link leads to.
+    job: Option<Job>,
+    /// Why there is no answer in it, when the page that came back does not say.
+    failed: Option<Failure>,
 }
 
-/// What a page may still spend after its first answer, or nothing when that
-/// answer took all of it. The caps are on the page, and not on each time it is
-/// asked for.
-fn left(mut budget: Budget, made: usize, cost: Credits, took: Duration) -> Option<Budget> {
+impl Reply {
+    /// What came back, when anything did.
+    fn came(&self) -> Option<Came<'_>> {
+        self.outcome.value.0.first().map(Came::of)
+    }
+
+    /// Go on to what came back for the page a shared link leads to. What both
+    /// of them took is counted together.
+    fn follow(&mut self, job: Job, page: Result<Reply, Error>) {
+        let before = &mut self.outcome;
+        match page {
+            Ok(Reply {
+                mut outcome,
+                failed,
+                ..
+            }) => {
+                before.attempts.append(&mut outcome.attempts);
+                outcome.attempts = std::mem::take(&mut before.attempts);
+                outcome.cost += before.cost;
+                outcome.thrift.wire_bytes += before.thrift.wire_bytes;
+                outcome.thrift.approx_tokens_in += before.thrift.approx_tokens_in;
+                let failed = failed.map(|failure| beyond(&job, failure));
+                (self.outcome, self.failed) = (outcome, failed);
+            }
+            Err(error) => {
+                before.attempts.extend_from_slice(error.attempts());
+                before.cost += error.spent();
+                let failure = Failure::from(error.into_cause());
+                self.failed = Some(beyond(&job, failure));
+            }
+        }
+        self.job = Some(job);
+    }
+}
+
+/// The failure for a link whose site did not give the page.
+fn refused(job: &Job, reason: &str) -> Failure {
+    let message = format!("{}: {}", job.page, why(job, reason));
+    Failure::new(Code::Refused, message)
+}
+
+/// What went wrong with a page that a shared link leads to, after the link that
+/// was given. What is about the whole run, such as a refused key, is said the
+/// same way for every link, and then it is said once.
+fn beyond(job: &Job, failure: Failure) -> Failure {
+    if failure.cap.is_some() {
+        return unread(job, failure.cap);
+    }
+    let about_it = matches!(failure.code, Code::Refused | Code::Transport);
+    if failure.closed || !about_it {
+        return failure;
+    }
+    Failure {
+        message: refused(job, &failure.message).message,
+        ..failure
+    }
+}
+
+/// The failure for a page that a shared link leads to when the run ends or a
+/// cap on it is reached first.
+fn unread(job: &Job, cap: Option<BudgetKind>) -> Failure {
+    let (code, ended) = match cap {
+        Some(kind) => (Code::Budget, format!("the cap on {kind} was reached")),
+        None => (Code::Failed, "the run ended".to_string()),
+    };
+    let reason = format!("{ended} before that page was read. Read that link to go on");
+    Failure {
+        code,
+        cap,
+        ..refused(job, &reason)
+    }
+}
+
+/// Why there is no page, after where a shared link leads.
+fn why(job: &Job, reason: &str) -> String {
+    match &job.to {
+        Some(to) => format!("it leads to {to}, and {reason}"),
+        None => reason.to_string(),
+    }
+}
+
+/// What a page may still spend after its first answer, or the cap that answer
+/// used up. The caps are on the page, and not on each time it is asked for.
+fn left(
+    mut budget: Budget,
+    made: usize,
+    cost: Credits,
+    took: Duration,
+) -> Result<Budget, BudgetKind> {
     let made = u8::try_from(made).unwrap_or(u8::MAX);
     budget.attempts = budget.attempts.saturating_sub(made);
     budget.wall = budget.wall.map(|wall| wall.saturating_sub(took));
     if let Some(cap) = &mut budget.per_page_credits {
         *cap = Credits::new(cap.get() - cost.get());
         if *cap < ASSUMED_MINIMUM_COST {
-            return None;
+            return Err(BudgetKind::Credits);
         }
     }
-    let time = budget.wall.is_none_or(|wall| !wall.is_zero());
-    (time && budget.attempts > 0).then_some(budget)
+    if budget.wall.is_some_and(|wall| wall.is_zero()) {
+        return Err(BudgetKind::Time);
+    }
+    if budget.attempts == 0 {
+        return Err(BudgetKind::Attempts);
+    }
+    Ok(budget)
 }
 
 /// Ask for one page the way its action reads it. When it is asked for again the
 /// service loads it, because a stored copy could be the one without an answer.
+/// So it does for a shared link, because a copy does not say where it leads.
 async fn ask(
     global: &Global,
     spider: &Spider,
@@ -657,9 +1163,9 @@ async fn ask(
     again: bool,
 ) -> Run<Result<Outcome<Pages>, Error>> {
     let action = &job.action;
-    let need = if action.wants_metadata() {
+    let need = if action.wants_metadata() && !job.shared {
         Need::Metadata
-    } else if action.has_records() {
+    } else if action.has_records() || job.shared {
         Need::Raw
     } else {
         Need::Markdown
@@ -678,7 +1184,7 @@ async fn ask(
         call.params_mut().cookies = Some(cookies.clone());
     }
     let mut call = pin!(call, global, links);
-    if again {
+    if again || job.shared {
         call.params_mut().cache = Some(setup::no_older_than(0));
     }
     if let Some(script) = action.script {
@@ -693,8 +1199,18 @@ async fn ask(
     Ok(call.send_all().await)
 }
 
-/// What to say about a site that does not load yet.
-fn closed(action: &Action) -> String {
+/// What to say about a link to a page that does not load yet.
+fn closed(action: &Action, link: &Url) -> String {
+    format!(
+        "{} {} does not load through Spider yet, so nothing was sent and nothing was spent.{}",
+        action.channel,
+        action.action,
+        instead(action, link)
+    )
+}
+
+/// What a person can do about a page that does not load yet.
+fn instead(action: &Action, link: &Url) -> String {
     let works: Vec<String> = channels::all()
         .into_iter()
         .filter(|one| one.channel == action.channel && one.spider_ip)
@@ -709,19 +1225,9 @@ fn closed(action: &Action) -> String {
             works.join(", ")
         )
     };
-    let sign_in = action
-        .sign_in
-        .as_deref()
-        .map(|page| {
-            format!(
-                " A person with an account can try it signed in: run spider-agent watch {page} --share --ip mine in a terminal, sign in, press Ctrl-G, then read the link again with --signed-in."
-            )
-        })
-        .unwrap_or_default();
-    format!(
-        "{} {} does not load through Spider yet, so nothing was sent and nothing was spent.{works}{sign_in}",
-        action.channel, action.action
-    )
+    let at = action.sign_in.as_deref().and_then(|at| Url::parse(at).ok());
+    let sign_in = at.map(|at| signed_in(&at, link)).unwrap_or_default();
+    works + &sign_in
 }
 
 /// What of an answer is handed over.
@@ -827,19 +1333,24 @@ fn noted(value: &mut Value, action: &Action) {
     }
 }
 
-/// Say which link an answer is for, and where it was read when that is
-/// somewhere else. The table can name another address, and a site can send a
-/// link on to one.
+/// Say which link an answer is for, where it was read when that is somewhere
+/// else, and the page that a shared link leads to. The table can name another
+/// address, and a site can send a link on to one.
 fn placed(mut item: Item, job: &Job) -> Item {
     if let Value::Object(fields) = &mut item.value {
         fields.insert("channel".to_string(), json!(job.action.channel));
         fields.insert("action".to_string(), json!(job.action.action));
-        let page = job.page.as_str();
-        let from = fields.insert("url".to_string(), json!(page));
+        let from = fields.insert("url".to_string(), json!(job.page.as_str()));
         let from = from.as_ref().and_then(Value::as_str);
-        let same = |from: &str| from.trim_end_matches('/') == page.trim_end_matches('/');
-        if let Some(from) = from.filter(|from| !same(from)) {
+        let said = |from: &str| {
+            let mut pages = std::iter::once(&job.page).chain(&job.to);
+            pages.any(|page| page.as_str().trim_end_matches('/') == from.trim_end_matches('/'))
+        };
+        if let Some(from) = from.filter(|from| !said(from)) {
             fields.insert("read_from".to_string(), json!(from));
+        }
+        if let Some(to) = &job.to {
+            fields.insert("leads_to".to_string(), json!(to.as_str()));
         }
     }
     item.with_url(job.page.clone())
@@ -887,27 +1398,166 @@ mod tests {
         let whole = Budget::default();
         let rest = after(whole, 2, 1.0, 10).unwrap();
         assert_eq!((rest.attempts, rest.wall), (3, Some(minutes(5))));
-        assert!(after(whole, 5, 1.0, 1).is_none());
-        assert!(after(whole, 1, 1.0, 15).is_none());
-        assert!(after(whole.without_wall(), 1, 1.0, 99).is_some());
+        assert_eq!(after(whole, 5, 1.0, 1), Err(BudgetKind::Attempts));
+        assert_eq!(after(whole, 1, 1.0, 15), Err(BudgetKind::Time));
+        assert!(after(whole.without_wall(), 1, 1.0, 99).is_ok());
         let capped = whole.with_per_page_credits(Credits::new(3.0));
         let rest = after(capped, 1, 1.0, 1).unwrap();
         assert_eq!(rest.per_page_credits, Some(Credits::new(2.0)));
-        assert!(after(capped, 1, 2.95, 1).is_none());
+        assert_eq!(after(capped, 1, 2.95, 1), Err(BudgetKind::Credits));
+    }
+
+    /// In a session the browser goes where the link leads, and what it shows
+    /// is that page. An ordinary link's address is where the browser ended.
+    #[test]
+    fn a_session_says_which_page_a_shared_link_opened() {
+        for (link, at, want) in [
+            (
+                "https://t.co/a",
+                "https://github.com/ann/b",
+                "github repo https://t.co/a https://github.com/ann/b",
+            ),
+            ("https://t.co/a", "https://t.co/a", "x post https://t.co/a"),
+            (
+                "https://example.org/a",
+                "https://example.org/b",
+                "web read https://example.org/b",
+            ),
+        ] {
+            let (table, page) = (channels::all(), Url::parse(link).unwrap());
+            let job = Job::new(channels::for_url(&table, &page).unwrap(), page, Way::Mine).unwrap();
+            let seen = Seen::from_parts(at.to_string(), "T".to_string(), "Words.".to_string());
+            let to = landed(&table, &job, &seen);
+            let item = from_session(Way::Mine, &job, to, seen, None).value;
+            let said = ["channel", "action", "url", "leads_to"].map(|name| item.get(name));
+            let said: Vec<&str> = said
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(said.join(" "), want, "{item}");
+        }
+    }
+
+    /// A site can take the browser to its sign-in page, or show it at the
+    /// address that was asked for. Neither is the page.
+    #[test]
+    fn a_session_that_ends_at_a_sign_in_page_says_so() {
+        let login = "https://www.tiktok.com/login?redirect_url=https%3A%2F%2Fwww.tiktok.com%2F";
+        for (link, at, title, want) in [
+            ("https://www.tiktok.com/t/a/", login, "T", true),
+            ("https://www.tiktok.com/@nasa", login, "T", true),
+            (
+                "https://www.tiktok.com/@nasa",
+                "https://www.tiktok.com/@nasa",
+                "Log in | TikTok",
+                true,
+            ),
+            (
+                "https://www.tiktok.com/@nasa",
+                "https://www.tiktok.com/@nasa",
+                "NASA | TikTok",
+                false,
+            ),
+            // Asked for by name, it is the answer.
+            (login, login, "Log in | TikTok", false),
+            (
+                "https://www.tiktok.com/",
+                "https://www.tiktok.com/",
+                "TikTok",
+                false,
+            ),
+            // What another site has at such an address is not known.
+            (
+                "https://example.org/",
+                "https://example.org/login",
+                "T",
+                false,
+            ),
+        ] {
+            let (table, page) = (channels::all(), Url::parse(link).unwrap());
+            let job = Job::new(channels::for_url(&table, &page).unwrap(), page, Way::Mine).unwrap();
+            let words = "Words of the page.".to_string();
+            let seen = Seen::from_parts(at.to_string(), title.to_string(), words);
+            let said = shut(&table, &job, &seen);
+            assert_eq!(said, want.then_some(channels::WALLED), "{link} {title}");
+        }
+
+        let step = |way, link: &str, at: &str, reason| {
+            let page = Seen::from_parts(at.to_string(), "T".to_string(), "Words.".to_string());
+            let link = Url::parse(link).unwrap();
+            sign_in_step(&channels::all(), way, &link, &page, reason)
+        };
+        let nasa = "https://www.tiktok.com/@nasa";
+        let open = "watch https://www.tiktok.com/ --share --ip mine";
+        assert!(step(Way::SignedIn, nasa, login, channels::WALLED).contains("in the watch window"));
+        assert_eq!(step(Way::Mine, nasa, nasa, "the page came back empty"), "");
+        // A session is for one host, and a shared link can be on another.
+        let there = "that page at its address on www.tiktok.com";
+        for (link, at, then) in [
+            (nasa, login, "the link again"),
+            (nasa, nasa, "the link again"),
+            ("https://tiktok.com/t/a/", login, "the link again"),
+            ("https://vm.tiktok.com/a/", login, there),
+        ] {
+            let said = step(Way::Mine, link, at, channels::WALLED);
+            let read = format!("then read {then} with --signed-in");
+            assert!(
+                said.contains(open) && said.contains(&read),
+                "{link}: {said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_loads_only_sometimes_is_asked_for_again_after_a_quick_answer() {
+        let again = |action: &str, took: u64| {
+            let page = Url::parse("https://www.reddit.com/r/rust/s/a").unwrap();
+            let job = Job {
+                action: channels::named("reddit", action).unwrap(),
+                from: page.clone(),
+                page,
+                shared: true,
+                to: None,
+            };
+            job.again_after(Duration::from_secs(took))
+        };
+        assert!(again("thread", 30));
+        assert!(!again("thread", 60));
+        assert!(again("post", 60));
     }
 
     #[test]
     fn a_site_that_does_not_load_says_so_and_names_what_does() {
-        let thread = closed(&channels::named("reddit", "thread").unwrap());
+        let link = |link: &str| Url::parse(link).unwrap();
+        let named = |channel, action| channels::named(channel, action).unwrap();
+        let long = link("https://www.reddit.com/r/rust/comments/a/");
+        let thread = closed(&named("reddit", "thread"), &long);
         assert!(
             thread.contains("reach reddit with comment, post, subreddit, search."),
             "{thread}"
         );
-        assert!(thread.contains("--signed-in"));
-        let profile = closed(&channels::named("x", "profile").unwrap());
+        assert!(thread.contains("read the link again with --signed-in"));
+        let short = instead(&named("reddit", "thread"), &link("https://redd.it/a"));
+        let there = "read that page at its address on www.reddit.com with --signed-in";
+        assert!(short.contains(there), "{short}");
+        let profile = closed(&named("x", "profile"), &link("https://x.com/ann"));
         assert!(profile.contains("reach x with post, search."), "{profile}");
         // X shows a blank page even to a person, so there is nowhere to sign in.
         assert!(!profile.contains("--signed-in"));
+    }
+
+    /// An agent that reads through the tools has an argument, and no flag.
+    #[tokio::test]
+    async fn a_tool_call_hears_the_name_of_its_argument() {
+        let link = Url::parse("https://www.reddit.com/r/rust/comments/a/").unwrap();
+        let thread = channels::named("reddit", "thread").unwrap();
+        let (client, command) = (reqwest::Client::new(), async { closed(&thread, &link) });
+        let (said, _) = crate::session::scope(client, None, command).await;
+        assert!(
+            said.ends_with("read the link again with signed_in."),
+            "{said}"
+        );
     }
 
     #[test]

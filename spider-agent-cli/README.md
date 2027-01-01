@@ -55,7 +55,7 @@ Exit codes:
 | 0 | done |
 | 1 | failed, and none of the others describes it |
 | 2 | usage, or an input that could not be read |
-| 3 | auth: no key, a refused key, or a balance of zero |
+| 3 | auth: no key, a refused key, a balance of zero, or no free reads left without an account |
 | 4 | budget: a cap stopped the run or one page of it, such as `--budget` or `--wall` |
 | 5 | the site refused every attempt |
 | 6 | transport: the call never reached the service, or it failed |

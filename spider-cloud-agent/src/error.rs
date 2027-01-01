@@ -1,6 +1,7 @@
 //! What can go wrong, and how to tell the cases apart.
 
 use crate::credits::Credits;
+use crate::policy::budget::outlasts_a_run;
 use crate::policy::StopReason;
 use crate::response::{Attempt, FailedPage};
 use crate::status::ApiStatus;
@@ -30,7 +31,7 @@ pub enum Error {
     },
     /// The service rejected the call itself. This is never a target site's
     /// status, only the status of your request to Spider Cloud.
-    #[error("{status}{}", .message.as_deref().map(|m| format!(": {m}")).unwrap_or_default())]
+    #[error("{status}{}{}", .message.as_deref().map(|m| format!(": {m}")).unwrap_or_default(), closed(.retry_after))]
     Api {
         /// The status the service returned.
         status: ApiStatus,
@@ -120,6 +121,24 @@ pub enum Error {
     Config(String),
 }
 
+/// What to add about a wait that is longer than any run. A shorter one is waited
+/// out, so it is nobody's business.
+fn closed(wait: &Option<Duration>) -> String {
+    wait.filter(|wait| outlasts_a_run(*wait))
+        .map(|wait| format!(" (the next call is taken in {})", spoken(wait)))
+        .unwrap_or_default()
+}
+
+/// A wait the way a person says it, rounded up so that nobody is back too early.
+pub(crate) fn spoken(wait: Duration) -> String {
+    let minutes = wait.as_secs().div_ceil(60);
+    match minutes {
+        0..=1 => "a minute".to_string(),
+        2..=119 => format!("about {minutes} minutes"),
+        _ => format!("about {} hours", minutes.div_ceil(60)),
+    }
+}
+
 /// Why authentication failed.
 ///
 /// The split that matters is whether signing in again could help. It can when
@@ -141,8 +160,9 @@ pub enum AuthCause {
     /// A problem on this machine: no home directory, a file that could not be
     /// written or narrowed, or a configured address that is not one.
     Local,
-    /// The call went out with no key and the service asked for an account.
-    /// Signing in is the way forward, and the same call then works.
+    /// The call went out with no key and the service asked for an account,
+    /// or has served as many such calls as it does for now. Signing in is the
+    /// way forward, and the same call then works.
     SignInRequired,
 }
 
@@ -327,6 +347,34 @@ mod tests {
             message: None,
             retry_after,
         }
+    }
+
+    #[test]
+    fn a_wait_is_rounded_up_to_what_a_person_would_say() {
+        for (seconds, said) in [
+            (1, "a minute"),
+            (60, "a minute"),
+            (61, "about 2 minutes"),
+            (7_140, "about 119 minutes"),
+            (7_141, "about 2 hours"),
+            (7_201, "about 3 hours"),
+            (86_400, "about 24 hours"),
+        ] {
+            assert_eq!(spoken(Duration::from_secs(seconds)), said, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn only_a_wait_longer_than_a_run_is_part_of_the_message() {
+        let quarter = Duration::from_secs(15 * 60);
+        for wait in [None, Some(Duration::from_secs(1)), Some(quarter)] {
+            assert_eq!(api(429, wait).to_string(), "api status 429");
+        }
+        let longer = Some(quarter + Duration::from_secs(1));
+        assert_eq!(
+            api(429, longer).to_string(),
+            "api status 429 (the next call is taken in about 16 minutes)"
+        );
     }
 
     fn auth(cause: AuthCause) -> Error {

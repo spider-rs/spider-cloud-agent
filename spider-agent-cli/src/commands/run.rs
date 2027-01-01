@@ -28,7 +28,7 @@ use spider_cloud_agent::Need;
 use crate::cli::{Format, Global, Goal, RunArgs};
 use crate::commands::{close_caps, finish, Caps};
 use crate::exit::{Code, Failure, Run};
-use crate::progress::Log;
+use crate::progress::{patiently, Log};
 use crate::records::{self, Report};
 use crate::setup::{self, pin};
 
@@ -92,7 +92,7 @@ pub async fn run(global: &Global, args: &RunArgs, log: Log) -> Run<Code> {
         }
 
         pages += 1;
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => {
                 report.attempts += outcome.attempts.len();
                 report.cost += outcome.cost;

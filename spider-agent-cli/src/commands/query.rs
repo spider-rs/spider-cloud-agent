@@ -8,7 +8,7 @@ use crate::channels::{self, Action};
 use crate::cli::{Format, Global, SearchArgs};
 use crate::commands::{absorb, finish, Caps};
 use crate::exit::{Code, Failure, Run};
-use crate::progress::Log;
+use crate::progress::{patiently, Log};
 use crate::records::{self, Report};
 use crate::setup::{self, pin};
 
@@ -51,7 +51,7 @@ pub async fn search(
         if let Some(limit) = args.limit {
             call = call.limit(limit);
         }
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
                 let failure = super::failure(&mut report, error);
@@ -67,7 +67,7 @@ pub async fn search(
         }
         // The service keeps lists of results as well as pages.
         call.params_mut().cache = global.max_age.map(setup::no_older_than);
-        match call.send().await {
+        match patiently(log, &spider, call.send()).await {
             Ok(outcome) => {
                 report.attempts += outcome.attempts.len();
                 report.cost += outcome.cost;

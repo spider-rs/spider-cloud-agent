@@ -12,7 +12,7 @@ use crate::cli::{
 };
 use crate::commands::{absorb, close_caps, failure, finish, Caps};
 use crate::exit::{Code, Failure, Run};
-use crate::progress::Log;
+use crate::progress::{patiently, Log};
 use crate::records::{self, Report};
 use crate::setup::{self, pin};
 
@@ -30,7 +30,8 @@ pub async fn scrape(global: &Global, args: &ScrapeArgs, log: Log) -> Run<Code> {
         ..Report::default()
     };
     let started = Instant::now();
-    let caps = Caps::new(global, started, spider.run_budget());
+    let keyless = !spider.raw().has_key();
+    let caps = Caps::new(global, started, spider.run_budget()).keyless(keyless);
     let mut worst = None;
     let mut stopped = None;
 
@@ -48,7 +49,7 @@ pub async fn scrape(global: &Global, args: &ScrapeArgs, log: Log) -> Run<Code> {
             global,
             links
         );
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => {
                 if let Some(route) = &outcome.route {
                     log.note(format!(
@@ -112,7 +113,7 @@ pub async fn fetch(global: &Global, args: &FetchArgs, log: Log) -> Run<Code> {
         global,
         links
     );
-    match call.send_all().await {
+    match patiently(log, &spider, call.send_all()).await {
         Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
         Err(error) => {
             let failure = failure(&mut report, error);
@@ -160,7 +161,7 @@ pub async fn crawl(global: &Global, args: &CrawlArgs, log: Log) -> Run<Code> {
         if let Some(depth) = args.depth {
             call = call.depth(depth);
         }
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
                 let failure = failure(&mut report, error);
@@ -205,7 +206,7 @@ pub async fn extract(global: &Global, args: &ExtractArgs, log: Log) -> Run<Code>
             global,
             links
         );
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
                 let failure = failure(&mut report, error);
@@ -245,7 +246,7 @@ pub async fn links(global: &Global, args: &LinksArgs, log: Log) -> Run<Code> {
             spider.links(url.clone()).budget(caps.budget(global)),
             global
         );
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => {
                 report.attempts += outcome.attempts.len();
                 report.cost += outcome.cost;
@@ -313,7 +314,7 @@ pub async fn screenshot(global: &Global, args: &ScreenshotArgs, log: Log) -> Run
             global,
             links
         );
-        match call.send_all().await {
+        match patiently(log, &spider, call.send_all()).await {
             Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
             Err(error) => {
                 let failure = failure(&mut report, error);
@@ -350,7 +351,7 @@ pub async fn transform(global: &Global, args: &TransformArgs, log: Log) -> Run<C
         call = call.readability(true);
     }
     let mut worst = None;
-    match call.send_all().await {
+    match patiently(log, &spider, call.send_all()).await {
         Ok(outcome) => absorb(&mut emitter, &mut report, outcome)?,
         Err(error) => {
             let mut failure = failure(&mut report, error);

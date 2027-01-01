@@ -33,6 +33,12 @@ pub const DEFAULT_ATTEMPTS: u8 = 5;
 /// Long crawls can name a larger wall or explicitly turn it off.
 pub const DEFAULT_WALL: Duration = Duration::from_secs(15 * 60);
 
+/// Whether a wait is longer than an operation takes when nobody set a wall. No
+/// call is worth holding for that, so the wait is an answer and not a pause.
+pub(crate) fn outlasts_a_run(wait: Duration) -> bool {
+    wait > DEFAULT_WALL
+}
+
 /// The spend to assume for one page when the last attempt reported none.
 ///
 /// This is an assumption, not a price. It exists because a step estimate is the last

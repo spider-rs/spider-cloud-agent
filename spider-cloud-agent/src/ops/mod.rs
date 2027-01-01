@@ -36,8 +36,9 @@ use url::Url;
 use crate::auth::router::StoredRouter;
 use crate::client::{IntoUrl, Spider};
 use crate::credits::Credits;
-use crate::error::{BudgetKind, Error};
+use crate::error::{AuthCause, BudgetKind, Error};
 use crate::params::{RequestParams, ReturnFormat, ReturnFormatHandling};
+use crate::policy::budget::outlasts_a_run;
 use crate::policy::engine::Reached;
 use crate::policy::{AttemptState, Budget, Next, Observed, Policy, Step, StopReason};
 use crate::response::{Attempt, Body, FailedPage, Hint, Outcome, Page, PageResult, Pages};
@@ -422,7 +423,7 @@ impl<'a> Call<'a> {
                     attempt_bytes = wire_bytes.min(u32::MAX as usize) as u32;
                     let elapsed = reply.elapsed;
                     let status = reply.status;
-                    let wait = reply.retry_after.or(reply.rate_limit.reset);
+                    let wait = reply.wait();
 
                     // A body status of 400 or above is copied onto the call's
                     // status, so a page the site refused arrives looking like a
@@ -581,6 +582,12 @@ impl<'a> Call<'a> {
             // there is no time left for.
             let next = if wall_ran_out || deadline.expired() {
                 Next::Stop(StopReason::Budget(BudgetKind::Time))
+            } else if call_error.as_ref().is_some_and(asks_to_sign_in) {
+                // No wait and no heavier request answers this one. The status
+                // alone reads as an empty balance or as a pause.
+                Next::Stop(StopReason::Rejected {
+                    hint: observed.hint(),
+                })
             } else {
                 policy.decide(&observed, &state)
             };
@@ -1107,7 +1114,28 @@ pub(crate) fn out_of_time(attempts: Vec<Attempt>) -> Error {
     }
 }
 
+/// Whether the service turned a call away because it carried no key.
+fn asks_to_sign_in(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Auth {
+            cause: AuthCause::SignInRequired,
+            ..
+        }
+    )
+}
+
+/// Whether the service takes no call for longer than any run lasts.
+fn is_closed(error: &Error) -> bool {
+    matches!(error, Error::Api { retry_after: Some(wait), .. } if outlasts_a_run(*wait))
+}
+
 /// Turn the policy's reason for stopping into the error the caller sees.
+///
+/// A cap on time stops a walk whose next wait does not fit. When that wait is
+/// longer than any run, the service's answer is what ended it, and it says how
+/// long the wait is. A call that has to be signed in says so whatever came
+/// before it, because the same walk then goes on.
 ///
 /// When no page ever came back, [`Error::Accounted`] keeps the call error, an
 /// [`Error::Api`], [`Error::Auth`] or [`Error::Transport`], because what
@@ -1125,9 +1153,15 @@ fn stopped(
 ) -> Error {
     match reason {
         StopReason::OutOfCredits => Error::InsufficientCredits.accounted(attempts, None),
-        StopReason::Budget(kind) => Error::BudgetExceeded { kind, attempts },
+        StopReason::Budget(kind)
+            if kind != BudgetKind::Time || !call_error.as_ref().is_some_and(is_closed) =>
+        {
+            Error::BudgetExceeded { kind, attempts }
+        }
         _ => match call_error {
-            Some(error) if !pages_came_back => error.accounted(attempts, None),
+            Some(error) if !pages_came_back || asks_to_sign_in(&error) => {
+                error.accounted(attempts, None)
+            }
             source => Error::Exhausted {
                 attempts,
                 last: last_failed.map(Box::new),

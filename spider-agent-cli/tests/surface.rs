@@ -846,19 +846,16 @@ fn spawn(args: &[&str]) -> std::process::Child {
 }
 
 /// The same, pointed at a stub with a key that goes nowhere else.
-fn spawn_against(base: &str, args: &[&str]) -> std::process::Child {
-    use std::process::Stdio;
-    Command::new(env!("CARGO_BIN_EXE_spider-agent"))
+fn against(base: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spider-agent"));
+    command
         .args(args)
         .env("SPIDER_API_KEY", "not-a-real-key")
         .env("SPIDER_API_URL", base)
         .env("HOME", std::env::temp_dir())
         .env("USERPROFILE", std::env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary runs")
+        .stdin(std::process::Stdio::null());
+    command
 }
 
 /// Enough addresses that the run is still writing when a reader leaves.
@@ -904,7 +901,11 @@ fn a_reader_that_closes_the_pipe_ends_the_run_quietly() {
 #[test]
 fn a_closed_pipe_stops_the_run_before_the_next_page_is_paid_for() {
     let (base, seen) = stub(PAGE_AND_LINKS);
-    let mut child = spawn_against(
+    // The reader has gone before the program starts, so that not even a fast
+    // first page finds one.
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let output = against(
         &base,
         &[
             "scrape",
@@ -913,9 +914,10 @@ fn a_closed_pipe_stops_the_run_before_the_next_page_is_paid_for() {
             "https://example.com/three",
             "--ndjson",
         ],
-    );
-    drop(child.stdout.take());
-    let output = child.wait_with_output().expect("it finishes");
+    )
+    .stdout(writer)
+    .output()
+    .expect("the binary runs");
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1233,7 +1235,7 @@ fn an_interrupt_mid_run_keeps_what_was_written_and_leaves_promptly() {
     ));
     let _ = std::fs::remove_file(&path);
     let name = path.to_string_lossy().to_string();
-    let mut child = spawn_against(
+    let mut child = against(
         &format!("http://{address}"),
         &[
             "scrape",
@@ -1243,7 +1245,11 @@ fn an_interrupt_mid_run_keeps_what_was_written_and_leaves_promptly() {
             "-o",
             &name,
         ],
-    );
+    )
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .expect("the binary runs");
 
     // Wait for the first record to land, then interrupt while the second
     // page hangs.
@@ -1901,27 +1907,29 @@ fn the_schema_names_the_router_command_and_the_no_router_flag() {
     assert!(stdout(&run(&["scrape", "--help"])).contains("--no-router"));
 }
 
+/// The binary on a machine that has no key, pointed at the stub.
+fn without_a_key(base: &str, args: &[&str]) -> Command {
+    let nobody = std::env::temp_dir().join("spider-agent-no-such-home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spider-agent"));
+    command
+        .args(args)
+        .env("SPIDER_API_KEY", "")
+        .env("SPIDER_CLOUD_API_KEY", "")
+        .env_remove("SPIDER_AGENT_NO_KEYLESS")
+        .env("SPIDER_AGENT_NO_UPDATE", "1")
+        .env("SPIDER_API_URL", base)
+        .env("HOME", &nobody)
+        .env("USERPROFILE", &nobody);
+    command
+}
+
 /// With no key on the machine, `scrape` still goes out, and says once on
 /// stderr that it did so without one.
 #[test]
 fn scrape_with_no_key_still_goes_out_and_says_so() {
     let (base, seen) =
         stub(r##"{"url":"https://example.com","status":200,"content":{"markdown":"# Example"}}"##);
-    let output = Command::new(env!("CARGO_BIN_EXE_spider-agent"))
-        .args(["scrape", "https://example.com", "--json"])
-        .env("SPIDER_API_KEY", "")
-        .env("SPIDER_CLOUD_API_KEY", "")
-        .env_remove("SPIDER_AGENT_NO_KEYLESS")
-        .env("SPIDER_AGENT_NO_UPDATE", "1")
-        .env("SPIDER_API_URL", &base)
-        .env(
-            "HOME",
-            std::env::temp_dir().join("spider-agent-no-such-home"),
-        )
-        .env(
-            "USERPROFILE",
-            std::env::temp_dir().join("spider-agent-no-such-home"),
-        )
+    let output = without_a_key(&base, &["scrape", "https://example.com", "--json"])
         .output()
         .expect("the binary runs");
     let said = String::from_utf8_lossy(&output.stderr);
@@ -1934,20 +1942,7 @@ fn scrape_with_no_key_still_goes_out_and_says_so() {
 /// Every other command still stops at the missing key and names the way in.
 #[test]
 fn a_command_other_than_scrape_with_no_key_names_how_to_sign_in() {
-    let output = Command::new(env!("CARGO_BIN_EXE_spider-agent"))
-        .args(["crawl", "https://example.com", "--limit", "1"])
-        .env("SPIDER_API_KEY", "")
-        .env("SPIDER_CLOUD_API_KEY", "")
-        .env_remove("SPIDER_AGENT_NO_KEYLESS")
-        .env("SPIDER_AGENT_NO_UPDATE", "1")
-        .env(
-            "HOME",
-            std::env::temp_dir().join("spider-agent-no-such-home"),
-        )
-        .env(
-            "USERPROFILE",
-            std::env::temp_dir().join("spider-agent-no-such-home"),
-        )
+    let output = without_a_key(NOWHERE, &["crawl", "https://example.com", "--limit", "1"])
         .output()
         .expect("the binary runs");
     let said = String::from_utf8_lossy(&output.stderr);
@@ -1955,12 +1950,158 @@ fn a_command_other_than_scrape_with_no_key_names_how_to_sign_in() {
     assert!(said.contains("login --device"), "{said}");
 }
 
-/// One request off a connection, as its body.
-fn asked(stream: &std::net::TcpStream) -> Option<serde_json::Value> {
+/// What the service answers a call with no key once the day's are gone.
+const FREE_USED_UP: (u16, &str, &str) = (
+    429,
+    "retry-after: 44324\r\nratelimit-remaining: 0\r\n",
+    r#"{"error":"Free tier rate limit reached. Slow down, or create an account.","code":"free_tier_rate_limited"}"#,
+);
+
+/// A page that came back, on any site whose pages are markdown.
+const A_PAGE: (u16, &str, &str) = (
+    200,
+    "",
+    r#"[{"url":"https://example.com/","status":200,"content":"A page with a few words on it.","costs":{"total_cost":0.0}}]"#,
+);
+
+/// The bug this pins: the last free read of a day ended a list with "budget
+/// exceeded: time", about a cap nobody had set, and nothing said that an
+/// account is the way on. The list now ends there, the link after it is not
+/// asked for, and the message names the next step.
+#[test]
+fn the_end_of_the_free_reads_ends_a_list_and_says_how_to_sign_in() {
+    let links = [
+        "https://example.com/1",
+        "https://example.com/2",
+        "https://example.com/3",
+    ];
+    for command in [&["scrape"][..], &["reach", "read"]] {
+        let base = stub_script(&[A_PAGE, FREE_USED_UP, A_PAGE]);
+        let args = [command, &links, &["--json"]].concat();
+        let output = without_a_key(&base, &args).output().expect("it runs");
+        let answer = document(&output);
+        assert_eq!(code(&output), 3, "{command:?}: {answer}");
+        let items = answer["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "{command:?}: {answer}");
+        assert_eq!(items[0]["type"], "page", "{command:?}: {answer}");
+        let said = items[1]["message"].as_str().unwrap_or_default();
+        assert!(said.contains("about 13 hours"), "{command:?}: {said}");
+        assert!(said.contains("spider-agent login"), "{command:?}: {said}");
+        assert_eq!(answer["report"]["attempts"], 2, "{command:?}: {answer}");
+        assert!(stderr(&output).contains("used up"), "{command:?}");
+    }
+}
+
+/// An account that has to wait for longer than a run takes is told how long,
+/// and its list ends there too.
+#[test]
+fn a_wait_longer_than_a_run_ends_a_list_and_says_how_long() {
+    const CLOSED: (u16, &str, &str) = (
+        429,
+        "retry-after: 7200\r\n",
+        r#"{"error":"Rate limit exceeded","status":429}"#,
+    );
+    let base = stub_script(&[CLOSED, A_PAGE]);
+    let args = [
+        "scrape",
+        "https://example.com/1",
+        "https://example.com/2",
+        "--json",
+    ];
+    let output = run_against(&base, &args);
+    let answer = document(&output);
+    assert_eq!(code(&output), 6, "{answer}");
+    assert_eq!(
+        answer["items"].as_array().map(Vec::len),
+        Some(1),
+        "{answer}"
+    );
+    let said = answer["items"][0]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("about 2 hours"), "{said}");
+    assert!(!said.contains("login"), "{said}");
+}
+
+/// A page that a site turned away says what an account adds, once in a run. It
+/// is no help with a page that is not there, and no news to somebody who has
+/// an account.
+#[test]
+fn a_refused_page_says_once_what_an_account_adds() {
+    const REFUSED: (u16, &str, &str) = (
+        200,
+        "",
+        r#"[{"url":"https://example.com/","status":403,"content":"no","costs":{"total_cost":0.0}}]"#,
+    );
+    const MISSING: (u16, &str, &str) = (
+        200,
+        "",
+        r#"[{"url":"https://example.com/","status":404,"content":"no","costs":{"total_cost":0.0}}]"#,
+    );
+    const CHECK: (u16, &str, &str) = (
+        200,
+        "",
+        r#"[{"url":"https://example.com/","status":200,"content":"Verify you are human","costs":{"total_cost":0.0}}]"#,
+    );
+    const BLANK: (u16, &str, &str) = (
+        200,
+        "",
+        r#"[{"url":"https://example.com/","status":200,"content":"","costs":{"total_cost":0.0}}]"#,
+    );
+    let links = ["https://example.com/1", "https://example.com/2"];
+    for (command, answer, free, paid) in [
+        (&["scrape"][..], &[REFUSED], 1, 0),
+        (&["scrape"], &[MISSING], 0, 0),
+        (&["scrape"], &[BLANK], 0, 0),
+        (&["reach", "read"], &[REFUSED], 1, 0),
+        (&["reach", "read"], &[CHECK], 1, 0),
+    ] {
+        let base = stub_script(answer);
+        let args = [command, &links, &["--attempts", "1", "--json"]].concat();
+        let told = |output: Output| {
+            assert_eq!(code(&output), 5, "{command:?}: {}", stdout(&output));
+            let items = document(&output)["items"].clone();
+            assert_eq!(items.as_array().map(Vec::len), Some(2), "{items}");
+            items.to_string().matches("more ways to load it").count()
+        };
+        let output = without_a_key(&base, &args).output().expect("it runs");
+        assert_eq!(told(output), free, "{command:?} {answer:?} with no key");
+        assert_eq!(
+            told(run_against(&base, &args)),
+            paid,
+            "{command:?} {answer:?}"
+        );
+    }
+}
+
+/// The caller of the tool server may have no shell, so what it reads there
+/// names the tool that signs in and not the command.
+#[test]
+fn the_tool_server_names_its_own_way_to_sign_in() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let base = stub_script(&[FREE_USED_UP]);
+    let mut server = without_a_key(&base, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"spider_reach","arguments":{"url":"https://example.com"}}}"#;
+    // Dropped at the end of the line, which tells the server to finish.
+    writeln!(server.stdin.take().expect("stdin"), "{call}").expect("the call is sent");
+    let output = server.wait_with_output().expect("the server leaves");
+    let said = stdout(&output);
+    assert!(said.contains("about 13 hours"), "{said}");
+    assert!(said.contains("call spider_login"), "{said}");
+    assert!(!said.contains("spider-agent login"), "{said}");
+}
+
+/// One request off a connection, as its first line and its body.
+fn heard(stream: &std::net::TcpStream) -> Option<(String, Vec<u8>)> {
     use std::io::{BufRead, BufReader, Read};
 
     let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut length = 0usize;
+    let (mut first, mut length) = (String::new(), 0usize);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -1972,10 +2113,116 @@ fn asked(stream: &std::net::TcpStream) -> Option<serde_json::Value> {
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             length = value.trim().parse().ok()?;
         }
+        if first.is_empty() {
+            first = line;
+        }
     }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
+    Some((first, body))
+}
+
+/// One request off a connection, as its body.
+fn asked(stream: &std::net::TcpStream) -> Option<serde_json::Value> {
+    serde_json::from_slice(&heard(stream)?.1).ok()
+}
+
+/// A server to sign in at, with a code that nobody approves. It still waits the
+/// first time it is asked about, and has expired after that.
+#[cfg(feature = "oauth")]
+fn sign_in_server() -> String {
+    use std::io::Write;
+
+    let listener =
+        std::net::TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 1), 0)).expect("a port");
+    let base = format!("http://{}", listener.local_addr().expect("an address"));
+    let own = base.clone();
+    std::thread::spawn(move || {
+        let mut polls = 0;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let Some((line, _)) = heard(&stream) else {
+                continue;
+            };
+            let (status, reply) = match line.split(' ').nth(1).unwrap_or_default() {
+                "/register" => (200, serde_json::json!({ "client_id": "c" })),
+                "/device" => (
+                    200,
+                    serde_json::json!({
+                        "device_code": "d",
+                        "user_code": "ABCD-EFGH",
+                        "verification_uri": "https://example.com/device",
+                        // Longer than a tool call waits, so it does not.
+                        "interval": 30,
+                    }),
+                ),
+                "/token" => {
+                    polls += 1;
+                    let error = if polls == 1 {
+                        "authorization_pending"
+                    } else {
+                        "expired_token"
+                    };
+                    (400, serde_json::json!({ "error": error }))
+                }
+                _ => (
+                    200,
+                    serde_json::json!({
+                        "authorization_servers": [own],
+                        "authorization_endpoint": format!("{own}/authorize"),
+                        "token_endpoint": format!("{own}/token"),
+                        "registration_endpoint": format!("{own}/register"),
+                        "device_authorization_endpoint": format!("{own}/device"),
+                    }),
+                ),
+            };
+            let reply = reply.to_string();
+            let head = format!(
+                "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                reply.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    base
+}
+
+/// So does each step of a sign in, which the tool takes in two calls.
+#[cfg(feature = "oauth")]
+#[test]
+fn each_step_of_a_sign_in_names_the_next_one() {
+    let (base, home) = (sign_in_server(), RouterHome::new("sign-in"));
+    let env = [("SPIDER_MCP_SERVER", base.as_str())];
+    let finish = "call spider_login with finish set to true";
+    for (finishes, said) in [
+        (true, "Call spider_login with no arguments to start one"),
+        (false, finish),
+        (true, finish),
+        (true, "Call spider_login again"),
+    ] {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "spider_login", "arguments": { "finish": finishes } },
+        });
+        let output = home.run(NOWHERE, &["mcp"], &env, &format!("{call}\n"));
+        let answer = stdout(&output);
+        assert!(answer.contains(said), "{answer}");
+        assert!(!answer.contains("spider-agent login"), "{answer}");
+    }
+    for (step, said) in [
+        ("--no-wait", "Then run spider-agent login --device --resume"),
+        ("--resume", "Run spider-agent login again"),
+        (
+            "--resume",
+            "Start one with spider-agent login --device --no-wait",
+        ),
+    ] {
+        let output = home.run(NOWHERE, &["login", "--device", step], &env, "");
+        let answer = stdout(&output) + &stderr(&output);
+        assert!(answer.contains(said), "{answer}");
+        assert!(!answer.contains("spider_login"), "{answer}");
+    }
 }
 
 /// A stub that answers each call on a thread of its own, with whatever `reply`
@@ -2758,6 +3005,613 @@ fn reach_answers_for_the_link_given_when_the_site_sends_it_on() {
     assert!(items[1].get("read_from").is_none(), "{items}");
 }
 
+/// A service for the links that apps share. What it was asked goes down the
+/// channel as the address, the mode, the format and the oldest copy in seconds.
+fn shared_links() -> (String, std::sync::mpsc::Receiver<String>) {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let soon = std::sync::atomic::AtomicUsize::new(0);
+    let base = stub_each(move |call, _| {
+        let asked = call["url"].as_str().unwrap_or_default().to_string();
+        let _ = sender.send(format!(
+            "{asked} {} {} {}",
+            call["request"].as_str().unwrap_or("smart"),
+            call["return_format"].as_str().unwrap_or("raw"),
+            call["cache"]["maxAge"].as_u64().unwrap_or(u64::MAX) / 1000
+        ));
+        let refresh =
+            |to: &str| format!("<META http-equiv=\"refresh\" content=\"0;URL=https://{to}\">");
+        let video = r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"id":"7","desc":"Cat","author":{"uniqueId":"ann"}}}}}}</script>"#;
+        let thread = r#"<shreddit-post view-context="CommentsPage" permalink="/r/rust/comments/a1/t/" post-title="T" comment-count="1"></shreddit-post><shreddit-comment author="bob" thingid="t1_b" depth="0"><b id="t1_b-post-rtjson-content"><p>Yes.</p></b></shreddit-comment>"#;
+        let post = r#"<a id="embed-title" href="https://www.reddit.com/r/rust/comments/a2/t/"><h1>Two</h1></a>"#;
+        let x = r#"{"url":"https://x.com/ann/status/20","author_name":"Ann","html":"<p>Hi</p>"}"#;
+        let list = r#"<div data-postdata="{&quot;url&quot;:&quot;https://www.reddit.com/r/rust/comments/a3/t/&quot;}"><a data-testid="post-title">Three</a></div>"#;
+        // Another site can state the same facts about its article.
+        let article = r#"<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-12-01","headline":"Not a post","articleBody":"No."}</script>"#;
+        let tabs = |open: &str| {
+            let tab = |name: &str| {
+                let at =
+                    serde_json::json!({ "webCommandMetadata": { "url": format!("/@ann/{name}") } });
+                serde_json::json!({ "tabRenderer": { "selected": name == open, "endpoint": { "commandMetadata": at } } })
+            };
+            let video = serde_json::json!({ "videoRenderer": { "videoId": "a", "title": { "simpleText": open } } });
+            let shown = serde_json::json!({ "contents": [tab("featured"), tab("videos"), video] });
+            format!("ytInitialData = {shown};")
+        };
+        // The page behind "https://t.co/503" refuses a plain request with that.
+        let refused_with = |link: &str| link.split_once("t.co/")?.1.parse::<u16>().ok();
+        let (answered, page) = match asked.split_once("://").map_or("", |(_, link)| link) {
+            "t.co/post" => (asked.as_str(), refresh("twitter.com/ann/status/20/photo/1")),
+            "t.co/video" => (asked.as_str(), refresh("vm.tiktok.com/video")),
+            "t.co/profile" => (asked.as_str(), refresh("x.com/NASA")),
+            "t.co/empty" => (asked.as_str(), refresh("www.instagram.com/reel/b1/")),
+            "t.co/private" => (asked.as_str(), refresh("www.instagram.com/reel/b2/")),
+            "www.instagram.com/p/b2/embed/captioned/" => (asked.as_str(), "<p>No.</p>".to_string()),
+            "t.co/gone" => (asked.as_str(), refresh("vm.tiktok.com/gone")),
+            "t.co/page" => ("https://example.org/", "<p>raw</p>".to_string()),
+            "t.co/blank" => ("https://www.tiktok.com/@ann/video/7", String::new()),
+            "www.tiktok.com/@_/video/7" => (asked.as_str(), video.to_string()),
+            "t.co/login" => (
+                "https://www.tiktok.com/login?redirect_url=https%3A%2F%2Fwww.tiktok.com%2F%40ann%2Fvideo%2F7",
+                "<p>Log in</p>".to_string(),
+            ),
+            "t.co/wall" => (
+                "https://www.instagram.com/accounts/login/",
+                "<p>Log in</p>".to_string(),
+            ),
+            "t.co/channel" => ("https://www.youtube.com/@ann", tabs("featured")),
+            "www.youtube.com/@ann/videos" => (asked.as_str(), tabs("videos")),
+            "t.co/round" => (asked.as_str(), refresh("t.co/back")),
+            "t.co/back" => (asked.as_str(), refresh("t.co/round")),
+            "lnkd.in/article" => ("https://example.org/", article.to_string()),
+            "lnkd.in/unsaid" => (asked.as_str(), article.to_string()),
+            "www.reddit.com/r/rust/s/dead" => (
+                "https://www.reddit.com/r/rust/",
+                thread.replace("CommentsPage", "SubredditFeed"),
+            ),
+            "embed.reddit.com/r/rust/" => (asked.as_str(), list.to_string()),
+            "vm.tiktok.com/video" => ("https://www.tiktok.com/@/video/7?_r=1", video.to_string()),
+            "vm.tiktok.com/late" if call["request"] == "browser" => {
+                ("https://www.tiktok.com/@/video/7?_r=1", video.to_string())
+            }
+            "vm.tiktok.com/gone" => ("https://www.tiktok.com/?_r=1", "<p>For you</p>".to_string()),
+            "www.reddit.com/r/rust/s/one" | "www.reddit.com/r/rust/s/soon" => {
+                (asked.as_str(), thread.to_string())
+            }
+            "www.reddit.com/u/ann/s/own" => {
+                (asked.as_str(), thread.replace("/r/rust/", "/user/ann/"))
+            }
+            "www.reddit.com/r/rust/s/two" => (
+                "https://www.reddit.com/r/rust/comments/a2/t/?share_id=b",
+                "<title>Prove your humanity</title>".to_string(),
+            ),
+            "embed.reddit.com/r/rust/comments/a2/" => (asked.as_str(), post.to_string()),
+            // Refused on the way, at the page the link leads to. What such a
+            // page holds is not an answer.
+            "www.reddit.com/r/rust/s/five" | "www.reddit.com/r/rust/s/busy" => (
+                "https://www.reddit.com/r/rust/comments/a2/t/?share_id=b",
+                thread.to_string(),
+            ),
+            link if refused_with(link).is_some() => {
+                ("https://example.org/", "<p>No.</p>".to_string())
+            }
+            // Another form of the same short link, with the page at it.
+            "m.reddit.com/r/rust/s/one" => {
+                ("https://www.reddit.com/r/rust/s/one", thread.to_string())
+            }
+            "redd.it/erased" => ("https://www.reddit.com/comments/erased", String::new()),
+            "redd.it/five" | "www.reddit.com/comments/five" => {
+                ("https://www.reddit.com/comments/five", thread.to_string())
+            }
+            // Refused before it says anything, and not when asked another way.
+            "lnkd.in/five" if call["request"] == "http" => (asked.as_str(), String::new()),
+            "lnkd.in/five" => (asked.as_str(), refresh("example.org")),
+            "redd.it/three" | "www.reddit.com/comments/three" => (
+                "https://www.reddit.com/comments/three",
+                if call["request"] == "http" && asked.contains("redd.it") {
+                    "<title>Prove your humanity</title>".to_string()
+                } else {
+                    thread.to_string()
+                },
+            ),
+            "redd.it/four" | "www.reddit.com/comments/four" => (
+                "https://www.reddit.com/comments/four",
+                "<title>Prove your humanity</title>".to_string(),
+            ),
+            "example.org/" => (asked.as_str(), "# Read".to_string()),
+            link if link.starts_with("t.co/long") => {
+                let next = format!("{link}-");
+                (asked.as_str(), refresh(&next))
+            }
+            link if link.contains("status%2F20") => (asked.as_str(), x.to_string()),
+            _ => (asked.as_str(), String::new()),
+        };
+        let mut reply = served(page);
+        reply["url"] = serde_json::json!(answered);
+        let shy = !asked.contains("lnkd.in") || call["request"] == "http";
+        let status = match asked.rsplit('/').next() {
+            Some("five") if shy => Some(403),
+            Some("busy") => Some(429),
+            // Refused until a browser asks.
+            Some("late") if call["request"] != "browser" => Some(403),
+            // Busy for the first two requests.
+            Some("soon") if soon.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 => {
+                Some(503)
+            }
+            Some("shut") => Some(401),
+            Some("missing" | "erased") => Some(404),
+            _ => refused_with(&asked),
+        };
+        if let Some(status) = status {
+            reply["status"] = serde_json::json!(status);
+            reply["error"] = serde_json::json!("The site did not serve the page.");
+        }
+        reply
+    });
+    (base, seen)
+}
+
+/// A link from an app's share button says nothing about its page. It is opened
+/// with one plain request, and the page it leads to is read as if it had been
+/// given, unless it came back right away.
+#[test]
+fn reach_follows_a_shared_link_to_its_page() {
+    let (base, seen) = shared_links();
+    let post =
+        "https://publish.x.com/oembed?omit_script=1&url=https%3A%2F%2Fx.com%2Fi%2Fstatus%2F20";
+    for (link, row, fact, to, calls) in [
+        (
+            "https://t.co/post",
+            "x post",
+            ("author", "Ann"),
+            "https://twitter.com/ann/status/20/photo/1",
+            vec![
+                "https://t.co/post http raw 0".to_string(),
+                format!("{post} http raw 600"),
+            ],
+        ),
+        (
+            "https://vm.tiktok.com/video",
+            "tiktok video",
+            ("text", "Cat"),
+            "https://www.tiktok.com/@/video/7?_r=1",
+            vec!["https://vm.tiktok.com/video http raw 0".to_string()],
+        ),
+        (
+            "https://t.co/video",
+            "tiktok video",
+            ("text", "Cat"),
+            "https://www.tiktok.com/@/video/7?_r=1",
+            vec![
+                "https://t.co/video http raw 0".to_string(),
+                "https://vm.tiktok.com/video http raw 0".to_string(),
+            ],
+        ),
+        (
+            "https://www.reddit.com/r/rust/s/two",
+            "reddit post",
+            ("title", "Two"),
+            "https://www.reddit.com/r/rust/comments/a2/t/?share_id=b",
+            vec![
+                "https://www.reddit.com/r/rust/s/two http raw 0".to_string(),
+                "https://embed.reddit.com/r/rust/comments/a2/ smart raw 600".to_string(),
+            ],
+        ),
+        // A refusal says where the link leads as well, so it is not asked for
+        // a heavier way.
+        (
+            "https://www.reddit.com/r/rust/s/five",
+            "reddit post",
+            ("title", "Two"),
+            "https://www.reddit.com/r/rust/comments/a2/t/?share_id=b",
+            vec![
+                "https://www.reddit.com/r/rust/s/five http raw 0".to_string(),
+                "https://embed.reddit.com/r/rust/comments/a2/ smart raw 600".to_string(),
+            ],
+        ),
+        // It does so whatever the site says no with. One that is asked too often
+        // is asked the lightest way next.
+        (
+            "https://www.reddit.com/r/rust/s/busy",
+            "reddit post",
+            ("title", "Two"),
+            "https://www.reddit.com/r/rust/comments/a2/t/?share_id=b",
+            vec![
+                "https://www.reddit.com/r/rust/s/busy http raw 0".to_string(),
+                "https://embed.reddit.com/r/rust/comments/a2/ http raw 600".to_string(),
+            ],
+        ),
+        // Refused without a word, it is asked every way there is.
+        (
+            "https://vm.tiktok.com/late",
+            "tiktok video",
+            ("text", "Cat"),
+            "https://www.tiktok.com/@/video/7?_r=1",
+            vec![
+                "https://vm.tiktok.com/late http raw 0".to_string(),
+                "https://vm.tiktok.com/late smart raw 0".to_string(),
+                "https://vm.tiktok.com/late browser raw 0".to_string(),
+            ],
+        ),
+        // A blank page says it too.
+        (
+            "https://t.co/blank",
+            "tiktok video",
+            ("text", "Cat"),
+            "https://www.tiktok.com/@ann/video/7",
+            vec![
+                "https://t.co/blank http raw 0".to_string(),
+                "https://www.tiktok.com/@_/video/7 http raw 600".to_string(),
+            ],
+        ),
+        // So does a place to sign in.
+        (
+            "https://t.co/login",
+            "tiktok video",
+            ("text", "Cat"),
+            "https://www.tiktok.com/@ann/video/7",
+            vec![
+                "https://t.co/login http raw 0".to_string(),
+                "https://www.tiktok.com/@_/video/7 http raw 600".to_string(),
+            ],
+        ),
+        // Its home page has videos on it, and they are not the list of them.
+        (
+            "https://t.co/channel",
+            "youtube channel",
+            ("title", "videos"),
+            "https://www.youtube.com/@ann",
+            vec![
+                "https://t.co/channel http raw 0".to_string(),
+                "https://www.youtube.com/@ann/videos http raw 600".to_string(),
+            ],
+        ),
+        // A link that is no longer good leads to the subreddit. The first post
+        // there is not the thread.
+        (
+            "https://www.reddit.com/r/rust/s/dead",
+            "reddit subreddit",
+            ("title", "Three"),
+            "https://www.reddit.com/r/rust/",
+            vec![
+                "https://www.reddit.com/r/rust/s/dead http raw 0".to_string(),
+                "https://embed.reddit.com/r/rust/ smart raw 600".to_string(),
+            ],
+        ),
+        // The plain request got as far as this page, and was shown a check. The
+        // thread names its whole address.
+        (
+            "https://redd.it/three",
+            "reddit thread",
+            ("title", "T"),
+            "https://www.reddit.com/r/rust/comments/a1/t/",
+            vec![
+                "https://redd.it/three http raw 0".to_string(),
+                "https://www.reddit.com/comments/three smart raw 0".to_string(),
+            ],
+        ),
+    ] {
+        let output = run_against(&base, &["reach", "read", link, "--json"]);
+        let document = document(&output);
+        let page = &document["items"][0];
+        assert_eq!(code(&output), 0, "{document}");
+        assert_eq!(page["url"], link);
+        assert_eq!(page["leads_to"], to);
+        assert_ne!(page["read_from"], to, "an address is said once");
+        let read = format!("{} {}", page["channel"], page["action"]).replace('"', "");
+        assert_eq!(read, row, "{page}");
+        assert_eq!(page["records"][0][fact.0], fact.1, "{page}");
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), calls, "{link}");
+        assert_eq!(document["report"]["attempts"], calls.len());
+        assert_eq!(document["report"]["cost_credits"], calls.len() as f64);
+    }
+
+    // The page itself can be all there is to say where it was. A post can also
+    // be in its writer's own place, which no row reads by its address.
+    for (link, place, calls) in [
+        ("www.reddit.com/r/rust/s/one", "r/rust", 1),
+        ("m.reddit.com/r/rust/s/one", "r/rust", 1),
+        ("www.reddit.com/u/ann/s/own", "user/ann", 1),
+        // A busy site is asked once more, and then again after a moment.
+        ("www.reddit.com/r/rust/s/soon", "r/rust", 3),
+    ] {
+        let thread = format!("https://{link}");
+        let output = run_against(&base, &["reach", "read", &thread, "--json"]);
+        let page = &document(&output)["items"][0];
+        assert_eq!(code(&output), 0, "{page}");
+        assert_eq!(
+            (&page["channel"], &page["action"]),
+            (&"reddit".into(), &"thread".into())
+        );
+        assert_eq!(page["records"][1]["text"], "Yes.");
+        let to = format!("https://www.reddit.com/{place}/comments/a1/t/");
+        assert_eq!(page["leads_to"], to);
+        let other = link
+            .starts_with("m.")
+            .then_some("https://www.reddit.com/r/rust/s/one");
+        assert_eq!(page["read_from"].as_str(), other, "{page}");
+        assert!(page["note"].as_str().unwrap_or_default().contains("first"));
+        assert_eq!(seen.try_iter().count(), calls, "{link}");
+    }
+
+    // A refusal that names no other page is asked for another way.
+    let output = run_against(&base, &["reach", "read", "https://lnkd.in/five"]);
+    assert_eq!((code(&output), stdout(&output).as_str()), (0, "# Read\n"));
+    let calls: Vec<String> = seen.try_iter().collect();
+    assert_eq!(
+        calls,
+        [
+            "https://lnkd.in/five http raw 0",
+            "https://lnkd.in/five smart raw 0",
+            "https://example.org/ smart markdown 600"
+        ]
+    );
+
+    // An ordinary page is handed over as markdown, and not as it was opened. It
+    // is not a post either, whatever it states about itself.
+    //
+    // A page can refuse the plain request in any way and still be there.
+    let refusals = [
+        400, 401, 403, 404, 406, 410, 412, 429, 451, 500, 503, 520, 999,
+    ];
+    let refusals = refusals.map(|status| format!("https://t.co/{status}"));
+    let links = ["https://t.co/page", "https://lnkd.in/article"].map(String::from);
+    for link in links.iter().chain(&refusals) {
+        let output = run_against(&base, &["reach", "read", link]);
+        assert_eq!((code(&output), stdout(&output).as_str()), (0, "# Read\n"));
+        let calls: Vec<String> = seen.try_iter().collect();
+        assert_eq!(
+            calls,
+            [
+                format!("{link} http raw 0"),
+                "https://example.org/ smart markdown 600".to_string()
+            ]
+        );
+        // What a post on X leaves out is not said of a page that it links to.
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!said.contains("Replies"), "{said}");
+    }
+}
+
+/// The browser that a person shares from `watch`, with a stand-in for that
+/// command at the other end of its socket.
+#[cfg(unix)]
+#[test]
+fn reach_reads_in_the_session_a_person_shares() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    let name = format!("sr-{}-{}", std::process::id(), now.subsec_micros());
+    let home = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(home.join(".spider")).unwrap();
+    let door = std::os::unix::net::UnixListener::bind(home.join(".spider/watch.sock")).unwrap();
+    std::thread::spawn(move || {
+        for stream in door.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let page = |url: &str, title: &str| serde_json::json!({ "page": { "url": url, "title": title, "text": "A cat." } });
+            let answer = match asked["url"].as_str().unwrap() {
+                "https://www.tiktok.com/t/out" => page("https://www.tiktok.com/login?a=b", "T"),
+                "https://www.tiktok.com/t/old" => page("https://www.tiktok.com/?_r=1", "TikTok"),
+                "https://www.tiktok.com/t/in" => page("https://www.tiktok.com/@ann/video/7", "Cat"),
+                _ => serde_json::json!({ "refused": "The person has not let agents in yet." }),
+            };
+            writeln!(stream, "{answer}").unwrap();
+        }
+    });
+    let read = |link: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spider-agent"))
+            .args(["reach", "read", link, "--signed-in", "--json"])
+            .env("SPIDER_API_KEY", "not-a-real-key")
+            .env("SPIDER_API_URL", "http://127.0.0.1:9")
+            .env("HOME", &home)
+            .output()
+            .expect("the binary runs");
+        (code(&output), document(&output)["items"][0].clone())
+    };
+
+    let (left, page) = read("https://www.tiktok.com/t/in");
+    assert_eq!(left, 0, "{page}");
+    for (name, want) in [
+        ("url", "https://www.tiktok.com/t/in"),
+        ("leads_to", "https://www.tiktok.com/@ann/video/7"),
+        ("action", "video"),
+        ("session", "signed_in"),
+        ("title", "Cat"),
+        ("body", "A cat."),
+    ] {
+        assert_eq!(page[name], want, "{page}");
+    }
+
+    // The site sent the browser to its sign-in page, which is not the video.
+    let (left, error) = read("https://www.tiktok.com/t/out");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert_eq!((left, &error["type"]), (5, &"error".into()), "{error}");
+    assert!(message.contains("sign-in page"), "{message}");
+    assert!(message.contains("in the watch window, then"), "{message}");
+
+    // The front page is not what an old link was for either.
+    let (left, error) = read("https://www.tiktok.com/t/old");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert_eq!((left, &error["type"]), (5, &"error".into()), "{error}");
+    assert!(message.contains("did not say where it leads"), "{message}");
+
+    let (left, error) = read("https://www.tiktok.com/@ann");
+    assert_eq!((left, &error["type"]), (5, &"error".into()), "{error}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Every way a shared link can end without its page says which one it was, and
+/// none of them is taken for an answer.
+#[test]
+fn reach_says_where_a_shared_link_stopped() {
+    let (base, seen) = shared_links();
+    for (link, more, leaves, said, calls) in [
+        (
+            "https://vm.tiktok.com/gone",
+            vec![],
+            5,
+            vec!["did not say where it leads"],
+            vec!["http", "smart"],
+        ),
+        (
+            "https://t.co/profile",
+            vec![],
+            5,
+            vec![
+                "it leads to https://x.com/NASA, and x profile does not load",
+                "reach x with post",
+            ],
+            vec!["http"],
+        ),
+        (
+            "https://t.co/private",
+            vec![],
+            5,
+            vec!["it leads to https://www.instagram.com/reel/b2/, and the page came back"],
+            vec!["http", "smart"],
+        ),
+        (
+            "https://t.co/empty",
+            vec!["--attempts", "2"],
+            5,
+            vec!["it leads to https://www.instagram.com/reel/b1/, and no usable page"],
+            vec!["http", "smart"],
+        ),
+        (
+            "https://redd.it/four",
+            vec![],
+            5,
+            vec!["it leads to https://www.reddit.com/comments/four, and the site answered with"],
+            vec!["http", "smart"],
+        ),
+        (
+            "https://www.reddit.com/comments/five",
+            vec![],
+            5,
+            vec!["no usable page after 2 attempts, target status 403"],
+            vec!["http", "smart"],
+        ),
+        // Refused both times. It loads only sometimes, so that is enough.
+        (
+            "https://redd.it/five",
+            vec![],
+            5,
+            vec!["it leads to https://www.reddit.com/comments/five, and no usable page after 2"],
+            vec!["http", "smart"],
+        ),
+        // Nothing is there, and asking again will not change that.
+        (
+            "https://t.co/missing",
+            vec![],
+            5,
+            vec!["after 1 attempt: asking again will not change the answer, target status 404"],
+            vec!["http"],
+        ),
+        (
+            "https://t.co/shut",
+            vec![],
+            5,
+            vec!["after 1 attempt: the page is behind a login, target status 401"],
+            vec!["http"],
+        ),
+        (
+            "https://redd.it/erased",
+            vec![],
+            5,
+            vec!["it leads to https://www.reddit.com/comments/erased, and no usable page after 1 attempt: asking again"],
+            vec!["http"],
+        ),
+        (
+            "https://t.co/gone",
+            vec![],
+            5,
+            vec!["it leads to https://vm.tiktok.com/gone, and the link did not say where"],
+            vec!["http", "http", "smart"],
+        ),
+        // One link leads to the next for as long as someone pleases.
+        (
+            "https://t.co/long",
+            vec![],
+            5,
+            vec!["it leads to https://t.co/long----, and that is one link too many"],
+            vec!["http"; 4],
+        ),
+        (
+            "https://t.co/round",
+            vec![],
+            5,
+            vec!["it leads to https://t.co/round, and that link was opened already"],
+            vec!["http"; 2],
+        ),
+        // Facts that any site could state, on a page that does not say whose
+        // it is.
+        (
+            "https://lnkd.in/unsaid",
+            vec![],
+            5,
+            vec!["did not say where it leads"],
+            vec!["http", "smart"],
+        ),
+        (
+            "https://t.co/wall",
+            vec![],
+            5,
+            vec!["https://t.co/wall: the site answered with a sign-in page"],
+            vec!["http", "smart"],
+        ),
+        // The page was not asked for, so nobody refused it.
+        (
+            "https://t.co/post",
+            vec!["--attempts", "1"],
+            4,
+            vec!["it leads to https://twitter.com/ann/status/20/photo/1, and the cap on attempts"],
+            vec!["http"],
+        ),
+        (
+            "https://t.co/post",
+            vec!["--budget", "1"],
+            4,
+            vec!["it leads to https://twitter.com/ann/status/20/photo/1, and the cap on credits"],
+            vec!["http"],
+        ),
+        // Here the page came back blank, and the cap left no way to ask again.
+        (
+            "https://t.co/empty",
+            vec!["--max-per-page", "2"],
+            4,
+            vec!["it leads to https://www.instagram.com/reel/b1/, and the cap on credits"],
+            vec!["http", "smart"],
+        ),
+    ] {
+        let args = [&["reach", "read", link, "--json"], more.as_slice()].concat();
+        let output = run_against(&base, &args);
+        let document = document(&output);
+        assert_eq!(code(&output), leaves, "{document}");
+        let error = &document["items"][0];
+        assert_eq!(
+            (&error["type"], &error["url"]),
+            (&"error".into(), &link.into())
+        );
+        let message = error["message"].as_str().unwrap_or_default();
+        for said in said {
+            assert!(message.contains(said), "{message}");
+        }
+        assert!(message.starts_with(&format!("{link}: ")), "{message}");
+        assert!(!message.contains("nothing was spent"), "{message}");
+        let refused = document["report"]["refused"].as_u64().unwrap_or_default();
+        assert_eq!(refused, u64::from(leaves == 5), "{document}");
+        let modes: Vec<String> = seen.try_iter().collect();
+        let modes: Vec<&str> = modes
+            .iter()
+            .filter_map(|one| one.split(' ').nth(1))
+            .collect();
+        assert_eq!(modes, calls, "{link}");
+        assert_eq!(document["report"]["attempts"], calls.len());
+    }
+}
+
 /// LinkedIn refuses with 999, which no other site uses. It is a refusal like
 /// 403, so the page is asked for another way before the reader is told no.
 #[test]
@@ -2810,7 +3664,7 @@ fn reach_sends_nothing_for_a_page_known_not_to_load() {
         &[
             "reach",
             "read",
-            "https://www.tiktok.com/@ann/video/1",
+            "https://www.tiktok.com/music/a-1",
             "https://example.com/b",
             "--json",
         ],

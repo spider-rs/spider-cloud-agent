@@ -202,8 +202,9 @@ async fn device_login(global: &Global, args: &crate::cli::LoginArgs, log: Log) -
             Err(Failure::new(
                 Code::Auth,
                 format!(
-                    "the code is not approved yet. {} Then run spider-agent login --device --resume",
-                    prompt(&pending)
+                    "the code is not approved yet. {} Then {}",
+                    prompt(&pending),
+                    finish_step().1
                 ),
             ))
         }
@@ -226,11 +227,25 @@ fn prompt(pending: &spider_cloud_agent::auth::device::Pending) -> String {
     )
 }
 
+/// How to finish a sign in once its code is approved: by itself, and as the end
+/// of a sentence. The caller of the tool server may have no shell.
+#[cfg(feature = "oauth")]
+fn finish_step() -> (&'static str, &'static str) {
+    if crate::session::active() {
+        let step = "call spider_login with finish set to true";
+        return (step, step);
+    }
+    (
+        "spider-agent login --device --resume",
+        "run spider-agent login --device --resume",
+    )
+}
+
 /// The code and the address as one item, for a caller that will show them to
 /// a person and come back. Nothing in it is secret.
 #[cfg(feature = "oauth")]
 fn pending_item(pending: &spider_cloud_agent::auth::device::Pending) -> Item {
-    let next = "spider-agent login --device --resume";
+    let (next, step) = finish_step();
     Item::structured(json!({
         "type": "device_login",
         "status": "pending",
@@ -240,7 +255,7 @@ fn pending_item(pending: &spider_cloud_agent::auth::device::Pending) -> Item {
         "expires_in": pending.seconds_left(),
         "next": next,
     }))
-    .with_text(format!("{} Then run {next}", prompt(pending)), "txt")
+    .with_text(format!("{} Then {step}", prompt(pending)), "txt")
 }
 
 #[cfg(feature = "oauth")]
@@ -256,9 +271,12 @@ fn write_pending(pending: &spider_cloud_agent::auth::device::Pending) -> Run<()>
 fn read_pending() -> Run<spider_cloud_agent::auth::device::Pending> {
     use std::io::Read;
     let nothing = || {
-        Failure::usage(
-            "no sign in is waiting. Start one with spider-agent login --device --no-wait",
-        )
+        let start = if crate::session::active() {
+            "Call spider_login with no arguments to start one"
+        } else {
+            "Start one with spider-agent login --device --no-wait"
+        };
+        Failure::usage(format!("no sign in is waiting. {start}"))
     };
     let path = spider_cloud_agent::auth::store::spider_dir()
         .ok_or_else(nothing)?
