@@ -106,7 +106,7 @@ pub async fn run(global: &Global, args: &RunArgs, log: Log) -> Run<Code> {
                 for result in outcome.value.0 {
                     match result {
                         spider_cloud_agent::response::PageResult::Ok(page) => {
-                            report.served += 1;
+                            report.serve(&page);
                             if plan.expand > 0 && followed < plan.expand {
                                 followed +=
                                     queue(&mut frontier, &mut seen, &page, plan.expand - followed);

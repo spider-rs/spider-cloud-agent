@@ -37,11 +37,16 @@ use crate::auth::router::StoredRouter;
 use crate::client::{IntoUrl, Spider};
 use crate::credits::Credits;
 use crate::error::{AuthCause, BudgetKind, Error};
-use crate::params::{RequestParams, ReturnFormat, ReturnFormatHandling};
+use crate::params::{
+    Cache, RequestMode, RequestParams, ReturnFormat, ReturnFormatHandling, Timeout,
+};
 use crate::policy::budget::outlasts_a_run;
 use crate::policy::engine::Reached;
 use crate::policy::{AttemptState, Budget, Next, Observed, Policy, Step, StopReason};
-use crate::response::{Attempt, Body, FailedPage, Hint, Outcome, Page, PageResult, Pages};
+use crate::response::page::names_a_file;
+use crate::response::{
+    Attempt, Body, BudgetOverrun, FailedPage, Hint, Outcome, Page, PageResult, Pages,
+};
 use crate::routing;
 use crate::status::{ApiStatus, PageStatus};
 use crate::thrift::plan::Endpoint;
@@ -50,7 +55,7 @@ use crate::thrift::trim::{truncate_to_tokens, TrimReason, TrimSettings, Trimmer}
 use crate::thrift::{Need, Plan, ThriftReport};
 use crate::transport::{route, Route};
 use crate::Result;
-use spider_route::featurize;
+use spider_route::{featurize, AttemptOutcome, FeatureVector, RouteDecision, StatusClass};
 use tokio::time::{sleep, timeout_at, Instant as DeadlineInstant};
 
 /// The service's own address, used as the subject of a result that did not come
@@ -84,6 +89,58 @@ impl Deadline {
         self.0
             .is_none_or(|end| after < end.saturating_duration_since(DeadlineInstant::now()))
     }
+
+    /// The same clock, ending this far from now if that is sooner.
+    fn at_most(self, span: Duration) -> Self {
+        let end = DeadlineInstant::now() + span;
+        Self(Some(self.0.map_or(end, |known| known.min(end))))
+    }
+
+    /// How long a browser can have for a page, so that its answer is here in
+    /// time.
+    fn to_draw(self) -> Timeout {
+        let left = self
+            .0
+            .map(|end| end.saturating_duration_since(DeadlineInstant::now()));
+        let span = left.map_or(DRAW, |left| DRAW.min(left.saturating_sub(GRACE)));
+        Timeout::from_secs(span.as_secs())
+    }
+}
+
+/// How long a browser gets for one load of a page that came back undrawn, in
+/// seconds. The service can load a page more than once in a call.
+const LOAD_SECONDS: u8 = 30;
+
+/// How long it gets for the page in all. What a browser had to add to such a
+/// page took it up to 40 seconds on 2027-01-01, and the pages that took longer
+/// had nothing more to show. The service keeps this limit itself and hands over
+/// what it has by then, so the page is not paid for and lost.
+const DRAW: Duration = Duration::from_secs(45);
+
+/// How long after that limit its answer can take. Five seconds, as measured.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// The least time on the clock that a browser is worth starting in.
+const LEAST: Duration = Duration::from_secs(15);
+
+/// When to stop waiting for an answer that the limit did not bring.
+const DRAWING: Duration = Duration::from_secs(60);
+
+/// What a cap on credits has to leave for a browser. All that a page loads is
+/// charged for, and nobody knows how much that is before it has loaded. One
+/// page cost 164 credits on 2027-01-02.
+const ROOM: Credits = Credits(100.0);
+
+/// A page that came back undrawn, kept while a browser is asked for it. It is
+/// what the caller gets when that has nothing better.
+struct Undrawn {
+    pages: Pages,
+    wire_bytes: usize,
+    decision: RouteDecision,
+    overrun: Option<BudgetOverrun>,
+    /// What the recorder is told of this call, once it is known which of the
+    /// two pages was the better one.
+    row: Option<(FeatureVector, AttemptOutcome)>,
 }
 
 /// Run one call under a wall, or under none.
@@ -113,6 +170,7 @@ pub(crate) struct Call<'a> {
     pub(crate) max_tokens: Option<usize>,
     url: Option<Url>,
     url_error: Option<String>,
+    undrawn: Option<Undrawn>,
 }
 
 impl std::fmt::Debug for Call<'_> {
@@ -217,6 +275,7 @@ impl<'a> Call<'a> {
             max_tokens: None,
             url: None,
             url_error: None,
+            undrawn: None,
         }
     }
 
@@ -284,12 +343,44 @@ impl<'a> Call<'a> {
         B: Serialize,
         F: Fn(&crate::params::RequestParams) -> B,
     {
-        self.run_at_inner(route, args, make_body)
-            .await
-            .map_err(|error| match self.spider.run_budget() {
+        let sent = self.run_at_inner(route, args, make_body).await;
+        let first = self.undrawn.take();
+        if let Some(first) = &first {
+            self.record(first, sent.is_err());
+        }
+        match (sent, first) {
+            // A browser had nothing better, or there was no leave to try one.
+            (Err(error), Some(first)) => Ok(self.as_it_came(first, error.attempts().to_vec())),
+            (sent, _) => sent.map_err(|error| match self.spider.run_budget() {
                 Some(run) => error.with_run(run.snapshot()),
                 None => error,
-            })
+            }),
+        }
+    }
+
+    /// Write the row that waited for what a browser made of a page. Where that
+    /// had nothing better, the plain request did all there was to do.
+    fn record(&self, first: &Undrawn, kept: bool) {
+        let (Some(recorder), Some((features, mut result))) = (self.spider.recorder(), first.row)
+        else {
+            return;
+        };
+        if kept {
+            result.success = true;
+            result.status = StatusClass::Ok;
+        }
+        recorder.observe(&features, &first.decision, &result);
+    }
+
+    /// The page that came back undrawn, with all that was spent on it.
+    fn as_it_came(&self, mut first: Undrawn, attempts: Vec<Attempt>) -> Outcome<Pages> {
+        let report = self.settle(&mut first.pages, first.wire_bytes);
+        let mut outcome = Outcome::new(first.pages, attempts)
+            .with_cap(self.budget.credits)
+            .reporting(report)
+            .routed(first.decision);
+        outcome.overrun = first.overrun.or(outcome.overrun);
+        outcome
     }
 
     async fn run_at_inner<B, F>(
@@ -373,10 +464,19 @@ impl<'a> Call<'a> {
         let mut last_failed: Option<FailedPage> = None;
         let mut call_error: Option<Error>;
         let current = endpoint_for(&plan, route);
+        // An address that ends like a file can be that of a page about one. The
+        // headers say which, and no other address is asked for them.
+        let may_ask = current == route::SCRAPE
+            && caller.return_headers.is_none()
+            && text_was_asked(&self.params);
+        let mut ask = may_ask && names_a_file(&target);
         let mut wire_bytes = 0usize;
         let mut estimate = Budget::floor(Credits::ZERO);
         let mut run_overrun = None;
         let mut page_overrun = None;
+        // Whether this call is the one in a browser for a page that came back
+        // undrawn. There is one such call, whatever comes of it.
+        let mut drawing = false;
         loop {
             let mut attempt_bytes = 0u32;
 
@@ -398,15 +498,24 @@ impl<'a> Call<'a> {
             let mut wire_budget = self.budget;
             wire_budget.credits = self.budget.remaining_credits(state.spent);
             wire_budget.apply(&mut self.params);
+            if ask {
+                self.params.return_headers = Some(true);
+            }
             let body = make_body(&self.params);
-            let before = Instant::now();
+            let before = DeadlineInstant::now();
             let sent = within(
-                deadline,
+                if drawing {
+                    deadline.at_most(DRAWING)
+                } else {
+                    deadline
+                },
                 self.spider
                     .raw()
                     .post_with_limit(current, args, &body, self.spider.response_limit),
             )
             .await;
+            let mut undrawn = false;
+            let mut no_text = false;
             let mut wall_ran_out = false;
             let mut charge_unknown = false;
 
@@ -455,6 +564,15 @@ impl<'a> Call<'a> {
                             }
                         };
                         pages.retain_requested(&self.params);
+                        // A document that the caller sent is neither.
+                        if current != route::TRANSFORM {
+                            pages.mark_undrawn();
+                            no_text = text_was_asked(&self.params) && pages.is_without_text();
+                        }
+                        if ask {
+                            pages.forget_headers();
+                        }
+                        ask |= may_ask && pages.name_a_file();
                         if !pages.is_empty() {
                             pages_came_back = true;
                         }
@@ -489,7 +607,18 @@ impl<'a> Call<'a> {
                         // Treating it as a blank page sent the walk up the whole
                         // ladder against a request that had already succeeded, and
                         // charged for every step.
-                        if nothing_came_back(&pages) && !body_was_declined(&self.params) {
+                        //
+                        // A page as it is before its scripts have run is no more
+                        // of an answer, where a browser can have the rest. A mode
+                        // the caller named would buy the same page again.
+                        undrawn = current == route::SCRAPE
+                            && caller.request.is_none()
+                            && self.params.request != Some(RequestMode::Browser)
+                            && deadline.allows_wait(LEAST)
+                            && pages.is_undrawn()
+                            && !self.spider.site_memory().has_no_more_in_a_browser(&target);
+                        let nothing = nothing_came_back(&pages) && !body_was_declined(&self.params);
+                        if nothing || undrawn {
                             observed = observed.blank();
                         }
                         match wait {
@@ -563,6 +692,9 @@ impl<'a> Call<'a> {
                     .settle(observed.cost, charge_unknown)
                     .or(run_overrun);
             }
+            if let Some(first) = &mut self.undrawn {
+                first.overrun = run_overrun.or(page_overrun).or(first.overrun);
+            }
             attempts.push(Attempt::new(
                 observed.elapsed,
                 api_status_of(&observed),
@@ -588,6 +720,8 @@ impl<'a> Call<'a> {
                 Next::Stop(StopReason::Rejected {
                     hint: observed.hint(),
                 })
+            } else if no_text {
+                Next::Stop(StopReason::NoText)
             } else {
                 policy.decide(&observed, &state)
             };
@@ -597,7 +731,24 @@ impl<'a> Call<'a> {
             // attempt got what the caller asked for, and asking a second time
             // here would be a second answer to drift apart from the first.
             let result = routing::outcome_of(&observed, next == Next::Accept, attempt_bytes);
-            if routing::describes_the_site(&observed) {
+            // Whether a browser brought the better of the two pages. It can end
+            // on less than the plain request did, such as a check of who asks.
+            let better = drawing
+                && next == Next::Accept
+                && self
+                    .undrawn
+                    .as_ref()
+                    .is_none_or(|first| pages.shows() > first.pages.shows());
+            // What a browser makes of an undrawn page is what the site is like,
+            // where that was the better one. Any other end of that call would
+            // send the next page there straight to a browser with a long wait,
+            // and a plain request had an answer. What a file holds says as
+            // little about the pages around it.
+            if routing::describes_the_site(&observed)
+                && !undrawn
+                && !no_text
+                && (better || !drawing)
+            {
                 self.spider.site_memory().observe(&target, &result);
             }
             self.spider.router().observe(&input, &result);
@@ -607,21 +758,60 @@ impl<'a> Call<'a> {
 
             // Only the first attempt was routed. Every one after it was chosen
             // by the ladder, so a row for it would describe a decision the
-            // router did not make.
-            if routed_attempt {
-                if let (Some(recorder), Some(features)) = (self.spider.recorder(), &features) {
-                    recorder.observe(features, &decision, &result);
-                }
-                routed_attempt = false;
+            // router did not make. That for an undrawn page waits.
+            let row = features.filter(|_| routed_attempt);
+            routed_attempt = false;
+            if undrawn && next != Next::Accept {
+                self.undrawn = Some(Undrawn {
+                    pages: pages.clone(),
+                    wire_bytes,
+                    decision: decision.clone(),
+                    overrun: run_overrun.or(page_overrun),
+                    row: row.map(|features| (features, result)),
+                });
+            } else if let (Some(recorder), Some(features)) = (self.spider.recorder(), &row) {
+                recorder.observe(features, &decision, &result);
             }
 
             state.follow(&next);
+
+            if better && !pages.is_undrawn() {
+                self.spider.site_memory().more_in_a_browser(&target);
+            } else if drawing {
+                // A call that never got to the site says nothing about it, and
+                // neither does a site that is out of order for a moment. One
+                // that took this long is not worth waiting for again, and no
+                // more are made once somebody asks for fewer.
+                let told = observed.page.is_some() && !matches!(next, Next::Retry { .. });
+                let for_good = observed.elapsed.as_secs() >= u64::from(LOAD_SECONDS)
+                    || result.status == StatusClass::RateLimited;
+                if told || for_good {
+                    self.spider
+                        .site_memory()
+                        .no_more_in_a_browser(&target, for_good);
+                }
+            }
 
             if deadline.expired() {
                 return Err(out_of_time(attempts));
             }
 
             match next {
+                // The one call in a browser is made, and the page that came
+                // before it is what there is, unless this one is better.
+                Next::Retry { .. } | Next::Escalate { .. } if drawing => {
+                    return Err(out_of_time(attempts));
+                }
+                Next::Accept if drawing && !better => {
+                    return Err(out_of_time(attempts));
+                }
+                // The same request would get the same page.
+                Next::Retry { .. } if undrawn => {
+                    return Err(out_of_time(attempts));
+                }
+                Next::Escalate { step, .. } if undrawn && !step.draws() => {
+                    return Err(out_of_time(attempts));
+                }
                 Next::Accept => {
                     let report = self.settle(&mut pages, wire_bytes);
                     if deadline.expired() {
@@ -672,6 +862,14 @@ impl<'a> Call<'a> {
                         return Err(out_of_time(attempts));
                     }
                     escalate(&step, &mut self.params, &plan, &caller);
+                    if undrawn {
+                        drawing = true;
+                        estimate = Credits(estimate.get().max(ROOM.get()));
+                        // A stored copy can be the one without the rest of it.
+                        self.params.cache = Some(Cache::Enabled(false));
+                        self.params.request_timeout.get_or_insert(LOAD_SECONDS);
+                        self.params.crawl_timeout.get_or_insert(deadline.to_draw());
+                    }
                 }
                 Next::Stop(reason) => {
                     return Err(stopped(
@@ -1094,6 +1292,16 @@ fn body_was_declined(params: &RequestParams) -> bool {
     }
 }
 
+/// Whether the request asked for nothing but text.
+fn text_was_asked(params: &RequestParams) -> bool {
+    use ReturnFormat::{Commonmark, Markdown, Text};
+    params.return_format.as_ref().is_some_and(|asked| {
+        let formats = asked.formats();
+        let text = |one: &ReturnFormat| matches!(one, Commonmark | Markdown | Text);
+        !formats.is_empty() && formats.iter().all(text)
+    })
+}
+
 /// Whether the response is the failure that looks like a success.
 ///
 /// No pages at all, or every served page blank. A refusal is not this: it has a
@@ -1512,6 +1720,31 @@ mod tests {
         // An empty list is not a declined body, it is an unset field.
         params.return_format = Some(ReturnFormatHandling::Multi(vec![]));
         assert!(!body_was_declined(&params));
+    }
+
+    /// The bytes of a picture are what a caller gets who asks for anything but
+    /// text, and for the page as it is next to its text.
+    #[test]
+    fn a_caller_asks_for_text_when_no_format_is_anything_else() {
+        use ReturnFormat::{Bytes, Commonmark, Empty, Markdown, Raw, Text, Xml};
+        let asked = |format: Option<ReturnFormatHandling>| {
+            text_was_asked(&RequestParams {
+                return_format: format,
+                ..RequestParams::default()
+            })
+        };
+        let several = |formats: &[ReturnFormat]| ReturnFormatHandling::Multi(formats.to_vec());
+        for one in [Commonmark, Markdown, Text] {
+            assert!(asked(Some(one.into())), "{one:?}");
+        }
+        assert!(asked(Some(several(&[Markdown, Text]))));
+        for one in [Bytes, Empty, Raw, Xml] {
+            assert!(!asked(Some(one.into())), "{one:?}");
+        }
+        for formats in [&[][..], &[Markdown, Raw], &[Raw, Text]] {
+            assert!(!asked(Some(several(formats))), "{formats:?}");
+        }
+        assert!(!asked(None));
     }
 
     #[test]

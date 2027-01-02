@@ -207,6 +207,53 @@ const MULTI_LABEL: [&str; 24] = [
     "co.nz", "co.za", "co.in", "com.tr", "co.kr",
 ];
 
+/// Names that many people put their own sites under, such as
+/// `ann.github.io`. What is known of one of those sites says nothing about the
+/// next, so each has a record of its own. This is for those records only: a
+/// shape handed to the featurizer does not change with it.
+const SHARED: [&str; 40] = [
+    "amplifyapp.com",
+    "appspot.com",
+    "atlassian.net",
+    "azurestaticapps.net",
+    "azurewebsites.net",
+    "blogspot.com",
+    "bubbleapps.io",
+    "cloudfront.net",
+    "csb.app",
+    "deno.dev",
+    "firebaseapp.com",
+    "fly.dev",
+    "framer.app",
+    "framer.website",
+    "gitbook.io",
+    "github.io",
+    "gitlab.io",
+    "glitch.me",
+    "herokuapp.com",
+    "hf.space",
+    "lovable.app",
+    "myshopify.com",
+    "netlify.app",
+    "ngrok.io",
+    "notion.site",
+    "onrender.com",
+    "pages.dev",
+    "readthedocs.io",
+    "replit.app",
+    "streamlit.app",
+    "substack.com",
+    "surge.sh",
+    "tumblr.com",
+    "vercel.app",
+    "web.app",
+    "webflow.io",
+    "wixsite.com",
+    "wordpress.com",
+    "workers.dev",
+    "zendesk.com",
+];
+
 /// Read the host of a url into the shape the featurizer works from.
 ///
 /// Allocates nothing. Comparison is case insensitive in the few places it has
@@ -232,8 +279,9 @@ pub fn host_shape(url: &Url) -> HostShape {
 ///
 /// `www.example.com` and `shop.example.com` both answer `example.com`, and
 /// `news.example.co.uk` answers `example.co.uk`, because the known pair
-/// suffixes are read the same way the featurizer reads them. A literal address
-/// and a url with no host answer nothing.
+/// suffixes are read the same way the featurizer reads them. A site under a
+/// name that many share, such as `ann.github.io`, answers its own. A literal
+/// address and a url with no host answer nothing.
 ///
 /// Borrowed from the url, so this allocates nothing. It exists for a caller
 /// that keeps its own per site records: the key stays with the caller, and
@@ -246,7 +294,7 @@ pub fn registrable_domain(url: &Url) -> Option<&str> {
 
     // The last two dot positions before the suffix, right to left. That is all
     // the decision needs: two labels normally, three when the suffix is a
-    // known pair.
+    // known pair or a name that many sites share.
     let mut dots = host.rmatch_indices('.').map(|(at, _)| at).skip(1);
 
     let Some(second) = dots.next() else {
@@ -255,10 +303,8 @@ pub fn registrable_domain(url: &Url) -> Option<&str> {
     };
 
     let pair = host.get(second.saturating_add(1)..).unwrap_or(host);
-    let cut = if MULTI_LABEL
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(pair))
-    {
+    let mut known = MULTI_LABEL.iter().chain(&SHARED);
+    let cut = if known.any(|known| known.eq_ignore_ascii_case(pair)) {
         match dots.next() {
             Some(third) => third,
             None => return Some(host),
@@ -525,6 +571,10 @@ mod tests {
             ("https://example.co.uk/a", Some("example.co.uk")),
             ("https://news.example.co.uk/a", Some("example.co.uk")),
             ("https://deep.news.example.co.uk/a", Some("example.co.uk")),
+            ("https://ann.github.io/a", Some("ann.github.io")),
+            ("https://old.ann.github.io/a", Some("ann.github.io")),
+            ("https://github.io/a", Some("github.io")),
+            ("https://ann.github.com/a", Some("github.com")),
             ("https://example/a", Some("example")),
             ("https://192.0.2.1/a", None),
             ("https://[2001:db8::1]/a", None),

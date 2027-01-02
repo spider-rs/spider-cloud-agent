@@ -12,7 +12,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::readers::{self, Reader, Record};
+use spider_cloud_agent::Attempt;
+
+use crate::readers::{self, DriveFile, Reader, Record};
 
 /// The table, compiled in so the binary and its documentation agree.
 const TABLE: &str = include_str!("channels.json");
@@ -50,9 +52,67 @@ const WALLS: [&str; 21] = [
     "_wafchallengeid",
 ];
 
+/// The same for pages whose words people write about, as in an issue on one of
+/// them. Each is a wall only where such a page has it, which is its title.
+const TITLED: [&str; 2] = ["Making sure you're not a bot!", GITLAB_SIGN_IN];
+
+/// What Debian's own begins with, below its title.
+const DEBIAN: &str = "This site checks that its visitors are people";
+
+/// Where Anubis, which stands before many sites of free software, has its
+/// pictures. Its page has them in any language.
+const ANUBIS: &str = "/.within.website/x/cmd/anubis/";
+
+/// The sites that are read on the host they are named for and no other. What is
+/// below it is another index, or none.
+const EXACT: [&str; 6] = [
+    "crates.io",
+    "developer.apple.com",
+    "github.com",
+    "npmjs.com",
+    "npmjs.org",
+    "pypi.org",
+];
+
+/// What the pages are called that Google Drive has in place of a file.
+const DRIVE_SAYS: [&str; 5] = [
+    "Can't download file",
+    "Can't scan file for viruses",
+    "Infected file",
+    "Quota exceeded",
+    "Virus scan warning",
+];
+
+/// What the name of a file ends with that is never a page of markup.
+const NO_PAGE: [&str; 42] = [
+    "bash", "c", "cc", "cfg", "cpp", "cs", "css", "csv", "dart", "ex", "go", "h", "hpp", "ini",
+    "ipynb", "java", "js", "json", "jsonl", "jsx", "kt", "lock", "lua", "markdown", "md", "mjs",
+    "ndjson", "pl", "ps1", "py", "r", "rb", "rs", "scala", "sh", "sql", "swift", "toml", "ts",
+    "tsv", "yaml", "yml",
+];
+
+/// What the name of a file ends with that has no text in it.
+const NO_TEXT: [&str; 29] = [
+    "7z", "avi", "bin", "bz2", "dll", "dmg", "doc", "docx", "exe", "gif", "gz", "ico", "jar",
+    "jpeg", "jpg", "mov", "mp3", "mp4", "png", "ppt", "pptx", "rar", "tar", "wav", "webm", "webp",
+    "xls", "xlsx", "zip",
+];
+
 /// All that some of these pages say once their markup is gone. An ordinary page
 /// can have the same words in it, so only a page with no others counts.
 const BARE_WALLS: [&str; 3] = ["Log into Facebook", "Log in to Facebook", "Please wait..."];
+
+/// The title of the page that GitLab asks for a sign-in on.
+const GITLAB_SIGN_IN: &str = "Sign in \u{b7} GitLab";
+
+/// What is said of a document in Google Docs that is not open to everyone.
+pub const GOOGLE_CLOSED: &str = "Google asks for a sign-in there, so it is not open to everyone. Its owner can share it with anyone who has the link";
+
+/// What Google's page that asks for a sign-in has in its first lines.
+const GOOGLE_SIGN_IN: &str = "<base href=\"https://accounts.google.com/";
+
+/// What to say about what GitLab shows that page for.
+pub const GITLAB_CLOSED: &str = "GitLab asks for a sign-in there, because the project is not open to everyone or does not exist";
 
 /// What to say about each of them.
 pub const WALLED: &str = "the site answered with a sign-in page or a check instead of the page";
@@ -63,7 +123,18 @@ const YOUTUBE_TRANSCRIPT: &str = include_str!("youtube_transcript.js");
 /// Where a site sends a visitor that it asks for something first: to sign in,
 /// to join, to state an age or to pass a check. Each is what the address of
 /// such a page begins with on that site, and it can be any page on another.
-const DOORS: [(&str, &[&str]); 14] = [
+const DOORS: [(&str, &[&str]); 19] = [
+    // For a document that is not open to everyone, which is on another host.
+    (
+        "accounts.google.com",
+        &[
+            "AccountChooser",
+            "InteractiveLogin",
+            "ServiceLogin",
+            "signin",
+            "v3/signin",
+        ],
+    ),
     ("bilibili.com", &["login"]),
     (
         "facebook.com",
@@ -77,7 +148,11 @@ const DOORS: [(&str, &[&str]); 14] = [
         ],
     ),
     ("github.com", &["login"]),
+    ("gitlab.com", &["users/sign_in"]),
+    ("gitlab.freedesktop.org", &["users/sign_in"]),
+    ("gitlab.gnome.org", &["users/sign_in"]),
     ("instagram.com", &["accounts", "challenge", "consent"]),
+    ("invent.kde.org", &["users/sign_in"]),
     (
         "linkedin.com",
         &["authwall", "checkpoint", "login", "reg", "signup", "uas"],
@@ -143,10 +218,15 @@ pub struct Action {
     /// The action's name, as typed.
     pub action: String,
     /// The shapes of the links it reads, such as `x.com/*/status/*`. A star
-    /// stands for one segment, for the rest of one, or for the value of a
-    /// query's field.
+    /// stands for one segment, for a part of one, or for the value of a query's
+    /// field, and two of them for all that is left of the path.
     #[serde(default)]
     pub links: Vec<String>,
+    /// What a link has in it that this row does not read, though it has the shape
+    /// of one that it does: a part of its path, a field of its query with its
+    /// value, or the start of what is after its `#`.
+    #[serde(default)]
+    pub passes: Vec<String>,
     /// The shapes of the links that its site's app makes when a person shares
     /// such a page. They do not say which page it is, so one is opened first
     /// to see where it leads.
@@ -157,13 +237,28 @@ pub struct Action {
     /// one, as in "nurse, Austin, TX".
     #[serde(default)]
     pub url: Option<String>,
+    /// How a person writes a version after a name, as in `react@18.2.0`, and
+    /// what stands between the two in the page's address.
+    #[serde(default)]
+    pub version: Option<(String, String)>,
     /// Where Spider reads the page's content, when that is another address of
     /// the same site. `{id}` is what the last star of the link stands for,
     /// `{1}` and `{2}` what its first and its second do, `{path}` is the path up
-    /// to the last one, `{host}` is the link's host, and `{rest}` is all of the
-    /// link after that, escaped.
+    /// to the end of the last one, `{host}` is the link's host, and `{rest}` is
+    /// all of the link after that, escaped. `{name}` and `{version}` are the two
+    /// sides of a `/v/` in the last star, with `latest` where it has none, and
+    /// `{&gid}` is that field of the link, for a query, when the link has it, and
+    /// `{&from=page*20}` is one made of the number in another. `{gist}` is the
+    /// gist that the link is for, with its version.
     #[serde(default)]
     pub from: Option<String>,
+    /// The same for a link that says which sheet it is for by its name.
+    #[serde(default)]
+    pub named: Option<String>,
+    /// The page that a shared link is opened at, when that is another one. It
+    /// is written the way `from` is.
+    #[serde(default)]
+    pub opens: Option<String>,
     /// How a web query is built, for an action a search answers.
     #[serde(default)]
     pub search: Option<String>,
@@ -214,10 +309,27 @@ pub struct Action {
     /// `name=text with {field} in it`, or as a field that keeps its name.
     #[serde(default)]
     pub rows: Vec<String>,
-    /// What a list page leaves out: `images` for the address of each picture,
-    /// `titles` for all of an entry but its title and its link.
+    /// What a page leaves out: `images` for the address of each picture of a
+    /// list, `titles` for all of an entry but its title and its link, and `data`
+    /// for the pictures that a document has in it as text.
     #[serde(default)]
     pub lean: Option<String>,
+    /// What the answer is written in, when it is a file that is handed over as
+    /// it came. Anything can be in one, so none of it is taken for a wall.
+    #[serde(default)]
+    pub raw: Option<Raw>,
+    /// Where the long text of the record is, such as a package's readme, with
+    /// the record's own facts in the address. The first that is there is taken,
+    /// and the facts are an answer without one.
+    #[serde(default)]
+    pub readme: Vec<String>,
+    /// What a request says it is from, for a site that asks for that.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Whether the site paints the words of its page, so that a browser session
+    /// has none of them to read.
+    #[serde(default)]
+    pub painted: bool,
     /// Where a person signs in, for a site that shows its pages to members.
     #[serde(default)]
     pub sign_in: Option<String>,
@@ -250,6 +362,35 @@ fn yes() -> bool {
 pub enum Mode {
     Http,
     Browser,
+}
+
+/// What a file that is handed over as it came is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Raw {
+    Csv,
+    Markdown,
+    Text,
+}
+
+impl Raw {
+    /// Its name in a record.
+    pub fn name(self) -> &'static str {
+        match self {
+            Raw::Csv => "csv",
+            Raw::Markdown => "markdown",
+            Raw::Text => "text",
+        }
+    }
+
+    /// The end of the name of a file that holds it.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Raw::Csv => "csv",
+            Raw::Markdown => "md",
+            Raw::Text => "txt",
+        }
+    }
 }
 
 /// The scripts a page can be read with. Each leaves what it found on the page.
@@ -348,10 +489,18 @@ pub fn all() -> Vec<Action> {
 }
 
 /// A channel's name as the table has it, for one typed the way its site is
-/// written, such as "Hacker News".
+/// written, such as "Hacker News", or by another name that it goes by.
 pub fn channel_name(typed: &str) -> String {
     let letters = typed.chars().filter(|one| !one.is_whitespace());
-    letters.collect::<String>().to_ascii_lowercase()
+    let name = letters.collect::<String>().to_ascii_lowercase();
+    let known = match name.as_str() {
+        "crates.io" => "crates",
+        "googledrive" | "googlesheets" | "googleslides" => "googledocs",
+        "stackexchange" => "stackoverflow",
+        "twitter" => "x",
+        _ => return name,
+    };
+    known.to_string()
 }
 
 /// Whether a link is on one of a channel's sites, whatever page it is.
@@ -400,6 +549,10 @@ pub fn lead(
     answered: &Url,
     page: &str,
 ) -> Option<(Action, Url)> {
+    if let Some(file) = drive_file(answered, page) {
+        let at = file.text_at()?;
+        return Some((for_url(table, &at)?, at));
+    }
     let detour = |url: &Url| stands_in(table, shared, url) || asks_first(table, url);
     let absolute = |link: String| answered.join(&link).ok();
     // The site can answer at another form of the link, such as the one for a
@@ -431,6 +584,12 @@ pub fn lead(
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .find(|url| !same(url, asked) && !detour(url))?;
     Some((for_url(table, &page)?, page))
+}
+
+/// The file that a page shows, when it is a page of Google Drive.
+pub fn drive_file(url: &Url, page: &str) -> Option<DriveFile> {
+    let drive = url.host_str() == Some("drive.google.com");
+    drive.then(|| DriveFile::shown(page)).flatten()
 }
 
 /// Whether two addresses are one page, which can be written with or without
@@ -475,6 +634,33 @@ fn begins_with(url: &Url, paths: &[&str]) -> bool {
 /// link was for.
 pub fn stands_in(table: &[Action], shared: &Action, url: &Url) -> bool {
     begins_with(url, &STAND_INS) && own(table, &shared.channel, url)
+}
+
+/// Whether an address is on one of the sites that run GitLab.
+///
+/// It asks for a sign-in on whatever is not open to everyone, each time and by
+/// all ways. Other sites ask that of a visitor whom they show the page later.
+pub fn on_gitlab(table: &[Action], url: &Url) -> bool {
+    own(table, "gitlab", url)
+}
+
+/// Whether a page is the one that GitLab asks for a sign-in on. A browser
+/// brings it back with the address that was asked for.
+pub fn gitlab_asks(page: &str) -> bool {
+    page.trim_start().lines().next().unwrap_or_default().trim() == GITLAB_SIGN_IN
+}
+
+/// What to say about a page that came from here, where its site asks for
+/// something first, in place of the one that an action is for.
+pub fn shut(table: &[Action], action: &Action, at: &Url) -> &'static str {
+    let google = at.host_str() == Some("accounts.google.com");
+    if action.channel == "googledocs" && google {
+        GOOGLE_CLOSED
+    } else if on_gitlab(table, at) && asks_first(table, at) {
+        GITLAB_CLOSED
+    } else {
+        WALLED
+    }
 }
 
 /// Whether an address is where one of the sites asks its visitor for something
@@ -542,6 +728,72 @@ pub fn on_host(host: &str, known: &str) -> bool {
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
+/// Whether a host is one that a row with this host in its shapes reads.
+fn on_site(host: &str, known: &str) -> bool {
+    if EXACT.contains(&known) {
+        host.strip_prefix("www.").unwrap_or(host) == known
+    } else {
+        on_host(host, known)
+    }
+}
+
+/// A link to one of Google's documents without the parts that say who opened
+/// it, such as `/u/1`. The same document is at the same place without them.
+fn tidy(url: &Url) -> Cow<'_, Url> {
+    if url.host_str() != Some("docs.google.com") {
+        return Cow::Borrowed(url);
+    }
+    let parts: Vec<&str> = url.path().trim_start_matches('/').split('/').collect();
+    let parts = match parts.as_slice() {
+        ["a", _, rest @ ..] => rest,
+        all => all,
+    };
+    let (kind, rest) = match parts {
+        [kind, "u", _, rest @ ..] => (*kind, rest),
+        [kind, rest @ ..] => (*kind, rest),
+        [] => return Cow::Borrowed(url),
+    };
+    let mut clean = url.clone();
+    clean.set_path(&[&[kind], rest].concat().join("/"));
+    Cow::Owned(clean)
+}
+
+/// The gist a link is for, as its owner, its id and its version, as far as the
+/// link says them. An id has numbers and the first letters, so a page such as a
+/// person's list of stars is none.
+fn gist(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let mut parts: Vec<&str> = url.path_segments()?.filter(|one| !one.is_empty()).collect();
+    let own = on_host(host, "gist.github.com");
+    if !own {
+        parts = parts.split_first()?.1.to_vec();
+    }
+    let coded = |one: &str| !one.is_empty() && one.chars().all(|one| one.is_ascii_hexdigit());
+    let bare = |one: &str| {
+        let ends = [".js", ".git", ".json", ".pibb"];
+        let bare = ends.iter().find_map(|end| one.strip_suffix(end));
+        bare.unwrap_or(one).to_string()
+    };
+    // A name can look like an id too, and only a long one is surely none.
+    let alone =
+        |one: &str| coded(one) && (one.len() >= 20 || one.chars().all(|one| one.is_ascii_digit()));
+    match parts.as_slice() {
+        [id] => Some(bare(id)).filter(|id| alone(id)),
+        [id, version] if alone(id) && alone(version) => Some(format!("{id}/{version}")),
+        [name, id, rest @ ..] => {
+            let id = bare(id);
+            let version = rest.first().filter(|one| coded(one));
+            // Any other page below it is about the gist and not the gist.
+            let other = own && !rest.is_empty() && version.is_none();
+            (coded(&id) && !other).then(|| match version {
+                Some(version) => format!("{name}/{id}/{version}"),
+                None => format!("{name}/{id}"),
+            })
+        }
+        [] => None,
+    }
+}
+
 /// The host a link's shape begins with.
 fn host_of(shape: &str) -> &str {
     shape.split(['/', '?']).next().unwrap_or(shape)
@@ -549,8 +801,9 @@ fn host_of(shape: &str) -> &str {
 
 /// The parts of a link that has a shape, or nothing when it has another.
 fn fit(shape: &str, url: &Url) -> Option<Fit> {
+    let url = tidy(url);
     let host = host_of(shape);
-    if !on_host(url.host_str()?, host) {
+    if !on_site(url.host_str()?, host) {
         return None;
     }
     let shape = shape.get(host.len()..)?;
@@ -580,6 +833,44 @@ fn fit(shape: &str, url: &Url) -> Option<Fit> {
     })
 }
 
+/// A field of a link, which some sites write after its `#`.
+fn field(url: &Url, name: &str) -> Option<String> {
+    let after = url.fragment().unwrap_or_default().as_bytes();
+    let mut fields = url
+        .query_pairs()
+        .chain(url::form_urlencoded::parse(after))
+        .filter(|(field, _)| field == name);
+    fields.next().map(|(_, value)| value.into_owned())
+}
+
+/// How far into a list a link is, from a field with the number of a page and
+/// how many entries one has, as in `page*20`.
+fn part(url: &Url, of: &str) -> Option<u64> {
+    let (name, size) = of.split_once('*')?;
+    let page: u64 = field(url, name)?.parse().ok()?;
+    let at = page.checked_mul(size.parse().ok()?)?;
+    (at > 0).then_some(at)
+}
+
+/// An address without an ending that its link has already. What a site gives for
+/// `.patch` is not the same as for `.diff`.
+fn ended(mut address: String, link: &str) -> String {
+    for end in [".diff", ".md"] {
+        let Some(before) = address.strip_suffix(end) else {
+            continue;
+        };
+        if link.ends_with(".patch") && end == ".diff" {
+            let before = before.strip_suffix(".patch").unwrap_or(before);
+            return format!("{before}.patch");
+        }
+        if before.ends_with(end) {
+            address.truncate(before.len());
+            return address;
+        }
+    }
+    address
+}
+
 /// Text for one part of an address, in its path or its query.
 fn escaped(text: &str) -> String {
     url::form_urlencoded::byte_serialize(text.as_bytes())
@@ -589,7 +880,8 @@ fn escaped(text: &str) -> String {
 
 /// What each star of a shape stands for in a path, when the path has that
 /// shape. Segments past the end of the shape are allowed only when the shape
-/// ends in a star.
+/// ends in a star, and not when that has a slash after it. Two stars stand for
+/// all that is left, or for all before the part that comes next in the shape.
 fn matches(shape: &str, path: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let mut at = 0;
     let mut have = path
@@ -600,20 +892,41 @@ fn matches(shape: &str, path: &str) -> Option<Vec<std::ops::Range<usize>>> {
             (from, part)
         })
         .skip(1)
-        .filter(|(_, part)| !part.is_empty());
-    let mut want = shape.split('/').skip(1).peekable();
+        .filter(|(_, part)| !part.is_empty())
+        .peekable();
+    let whole = shape.ends_with('/');
+    let want = shape.trim_end_matches('/').split('/').skip(1);
+    let mut want = want.peekable();
     let mut stars = Vec::new();
     let mut open = false;
     while let Some(part) = want.next() {
         let (from, got) = have.next()?;
-        match part.strip_suffix('*') {
-            Some(start) if got.len() > start.len() && got.starts_with(start) => {
-                stars.push(from + start.len()..from + got.len());
+        if part == "**" {
+            let Some(next) = want.peek() else {
+                stars.push(from..path.len());
+                return Some(stars);
+            };
+            let mut end = from + got.len();
+            while let Some((from, got)) = have.next_if(|(_, got)| got != next) {
+                end = from + got.len();
+            }
+            stars.push(from..end);
+            continue;
+        }
+        match part.split_once('*') {
+            Some((start, end)) => {
+                let star = got.strip_prefix(start)?.strip_suffix(end)?;
+                if star.is_empty() {
+                    return None;
+                }
+                let from = from + start.len();
+                stars.push(from..from + star.len());
             }
             None if got == part => {}
             _ => return None,
         }
-        open = want.peek().is_none() && part == "*" && shape.matches('/').count() > 2;
+        let last = want.peek().is_none() && !whole;
+        open = last && part == "*" && shape.matches('/').count() > 2;
     }
     (open || have.next().is_none()).then_some(stars)
 }
@@ -622,12 +935,43 @@ impl Action {
     /// Whether a host is one of its site, or one of a short name for it.
     fn has(&self, host: &str) -> bool {
         let mut shapes = self.links.iter().chain(&self.shared);
-        shapes.any(|shape| on_host(host, host_of(shape)))
+        shapes.any(|shape| on_site(host, host_of(shape)))
     }
 
     /// Whether it is the action for a link to a page.
     pub fn reads(&self, url: &Url) -> bool {
-        self.links.iter().any(|shape| fit(shape, url).is_some())
+        self.links
+            .iter()
+            .any(|shape| self.fit(shape, url).is_some())
+    }
+
+    /// The parts of a link that has a shape of this row and is one for it.
+    fn fit(&self, shape: &str, url: &Url) -> Option<Fit> {
+        let passed = |mark: &String| match (mark.strip_prefix('#'), mark.strip_prefix('?')) {
+            (Some(mark), _) => url.fragment().is_some_and(|at| at.starts_with(mark)),
+            (_, Some(mark)) => url
+                .query()
+                .is_some_and(|at| at.split('&').any(|one| one == mark)),
+            _ => url.path().contains(mark.as_str()),
+        };
+        if self.passes.iter().any(passed) {
+            return None;
+        }
+        let fit = fit(shape, url)?;
+        // What comes after the name of a package is its version, and any other
+        // page below it is not the package.
+        let package = |(_, between): &(String, String)| {
+            let (name, version) = fit
+                .id
+                .split_once(between.as_str())
+                .unwrap_or((&fit.id, "1"));
+            let scoped = name.starts_with('@') || name.starts_with("%40");
+            let parts = name.matches('/').count();
+            parts == usize::from(scoped) && !version.is_empty() && !version.contains('/')
+        };
+        let whole = self.version.as_ref().is_none_or(package);
+        let known = self.reader != Some(Reader::Gist) || gist(url).is_some();
+        (whole && known).then_some(fit)
     }
 
     /// Whether a link is one that the site's app makes to share such a page.
@@ -653,10 +997,17 @@ impl Action {
             let mut rows = table.iter().filter(|one| one.channel == self.channel);
             rows.any(|one| one.has(host))
         };
-        // A person leaves the scheme off, and a name has no host in front.
+        // A person leaves the scheme off, and a name has no host in front. An
+        // account on Bluesky has the name of a host, and its own is bsky.app.
         let host = typed.split(['/', '?']).next().unwrap_or_default();
-        let link = if ours(&host.to_ascii_lowercase()) {
+        let account = self.channel == "bluesky" && host == typed;
+        // Another index on a host below the one that is read is a link as well.
+        let host = host.to_ascii_lowercase();
+        let near = |one: &&str| on_host(&host, one) && ours(one);
+        let link = if (ours(&host) || EXACT.iter().any(near)) && !account {
             Url::parse(&format!("https://{typed}"))
+        } else if self.channel == "web" {
+            crate::setup::address(typed)
         } else {
             Url::parse(typed)
         };
@@ -689,7 +1040,10 @@ impl Action {
                 self.channel, self.action, self.example
             ));
         }
-        let name = typed.trim_start_matches(['@', '/', '#']);
+        // Some packages have that mark in their name, as in "@types/node".
+        let scoped = self.version.as_ref().is_some_and(|(mark, _)| mark == "@");
+        let name =
+            typed.trim_start_matches(|one| matches!(one, '/' | '#') || (one == '@' && !scoped));
         // "r/rust" names the same thing as "rust", because the r is already in
         // the address.
         let before = template.split("{}").next().unwrap_or_default();
@@ -697,6 +1051,12 @@ impl Action {
         let name = before
             .and_then(|part| name.strip_prefix(part)?.strip_prefix('/'))
             .unwrap_or(name);
+        let versioned = self.version.as_ref().and_then(|(mark, between)| {
+            let at = name.rfind(mark.as_str()).filter(|at| *at > 0)?;
+            let (name, version) = (name.get(..at)?, name.get(at + mark.len()..)?);
+            Some(format!("{name}{between}{version}"))
+        });
+        let name = versioned.as_deref().unwrap_or(name);
         // A site that asks for a place fills in the reader's own when it gets
         // none, which here is wherever the remote browser is.
         let (query, place) = match typed.split_once(',') {
@@ -743,12 +1103,21 @@ impl Action {
     /// Only the parts of the link that its shape describes cross over, and the
     /// host is the table's, so a link cannot send the request anywhere else.
     pub fn source(&self, page: &Url) -> Result<Url, String> {
-        let Some(from) = self.from.as_ref().filter(|_| !self.shares(page)) else {
-            return Ok(page.clone());
+        let (from, shapes) = if self.shares(page) {
+            (self.opens.as_ref(), &self.shared)
+        } else {
+            let sheet = self
+                .named
+                .as_ref()
+                .filter(|_| field(page, "sheet").is_some());
+            (sheet.or(self.from.as_ref()), &self.links)
+        };
+        let Some(from) = from else {
+            return Ok(tidy(page).into_owned());
         };
         let mut address = from.clone();
         if from.contains('{') {
-            let fit = self.links.iter().find_map(|shape| fit(shape, page));
+            let fit = shapes.iter().find_map(|shape| self.fit(shape, page));
             let fit = fit.ok_or_else(|| self.other(page))?;
             let rest = match page.query() {
                 Some(query) => format!("{}?{query}", page.path()),
@@ -756,13 +1125,32 @@ impl Action {
             };
             let star = |at: usize| fit.stars.get(at).map_or("", String::as_str);
             let host = page.host_str().unwrap_or_default();
+            let (name, version) = fit.id.split_once("/v/").unwrap_or((&fit.id, "latest"));
             address = from
+                .replace("{name}", name)
+                .replace("{version}", version)
                 .replace("{id}", &fit.id)
                 .replace("{1}", star(0))
                 .replace("{2}", star(1))
                 .replace("{path}", &fit.path)
                 .replace("{host}", host.strip_prefix("www.").unwrap_or(host))
+                .replace("{gist}", &gist(page).unwrap_or_default())
                 .replace("{rest}", &escaped(&rest));
+            let holes = from.split("{&").skip(1);
+            for hole in holes.filter_map(|rest| Some(rest.split_once('}')?.0)) {
+                let value = match hole.split_once('=') {
+                    Some((name, of)) => part(page, of).map(|value| format!("&{name}={value}")),
+                    // Google writes the first tab of a document into every link
+                    // to it, and the document without one is all of its tabs.
+                    None => field(page, hole)
+                        .filter(|one| !matches!(one.as_str(), "" | "t.0"))
+                        .map(|value| format!("&{hole}={}", escaped(&value))),
+                };
+                address = address.replace(&format!("{{&{hole}}}"), &value.unwrap_or_default());
+            }
+            address = address.replace("?&", "?");
+            address.truncate(address.trim_end_matches('?').len());
+            address = ended(address, page.path());
         }
         Url::parse(&address).map_err(|error| format!("{address} is not an address: {error}"))
     }
@@ -783,7 +1171,13 @@ impl Action {
     /// and again by its title is kept once. Markup that does not close is left
     /// as it came.
     pub fn leaned(&self, text: &str) -> Option<String> {
-        let titles = self.lean.as_deref()? == "titles";
+        let lean = self.lean.as_deref()?;
+        if lean == "data" {
+            // They are at its end, each after the name it has in the text.
+            let held = |line: &&str| !(line.starts_with('[') && line.contains("]: <data:"));
+            return Some(text.split_inclusive('\n').filter(held).collect());
+        }
+        let titles = lean == "titles";
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
         while let Some(found) = cut(text, at..text.len()).find("![") {
@@ -851,15 +1245,107 @@ impl Action {
         text
     }
 
-    /// Whether it takes more than the page itself, such as a script run in it
-    /// or a file that it names. A browser session reads the page alone.
+    /// Whether it takes more than the words on the page itself, such as a script
+    /// run in it or a file that it names. A browser session reads those alone.
     pub fn in_parts(&self) -> bool {
-        self.script.is_some() || self.reader.is_some_and(Reader::names_a_file)
+        self.painted || self.script.is_some() || self.reader.is_some_and(Reader::names_a_file)
+    }
+
+    /// What stands at a link where a file was asked for and there is none.
+    pub fn no_file(&self, came: &str) -> Option<&'static str> {
+        // As in "Google Drive - Virus scan warning", which the page is called. A
+        // document can begin with the name of the program too.
+        let asks = "Google Drive - ";
+        let first = came.trim_start().lines().next().unwrap_or_default();
+        let first = first.trim_start_matches(['#', ' ']).strip_prefix(asks);
+        let says = first.is_some_and(|says| DRIVE_SAYS.contains(&says.trim()));
+        let titled = is_markup(came) && came.contains(&format!("<title>{asks}"));
+        if self.channel == "googledocs" && (says || titled) {
+            return Some("Google Drive has a page there and not the file. It asks a person first when a file is very large, and it stops for a while when many people open one");
+        }
+        // A file can be a page too, and only a site's own say this of themselves.
+        // GitLab's is the one to sign in on, whatever language it is in.
+        let own = match self.channel.as_str() {
+            "github" => "<meta name=\"route-pattern\"",
+            "gitlab" => "data-page=\"sessions:new\"",
+            _ => return None,
+        };
+        let page = came.trim_start().starts_with("<!DOCTYPE html>") && came.contains(own);
+        page.then_some(if self.channel == "gitlab" {
+            GITLAB_CLOSED
+        } else if matches!(self.action.as_str(), "file" | "notebook") {
+            "GitHub has a page at this link and no file. A link to a folder has tree in it, where one to a file has blob"
+        } else {
+            "GitHub has a page at this link and no list of changes. It gives none when there are too many at once"
+        })
+    }
+
+    /// Why a page of markup that came back for a file with this name is not the
+    /// file. A site can answer with one that asks to wait, or with a check of
+    /// who asks, and say that all is well.
+    pub fn no_page(&self, name: &str, came: &str) -> Option<&'static str> {
+        if !is_markup(came) {
+            return None;
+        }
+        // It can come back under the address that was asked for.
+        if self.channel == "googledocs" && came.contains(GOOGLE_SIGN_IN) {
+            return Some(GOOGLE_CLOSED);
+        }
+        // GitHub has neither of them, and keeps the code of both.
+        if self.channel != "github" && stands(came) {
+            return Some(WALLED);
+        }
+        let end = ending(name);
+        let other = matches!(self.raw, Some(Raw::Csv | Raw::Markdown))
+            || matches!(self.action.as_str(), "commit" | "diff");
+        let can = if self.channel == "googledocs" {
+            matches!(end.as_str(), "htm" | "html" | "xhtml")
+        } else {
+            !other && !end.is_empty() && !NO_PAGE.contains(&end.as_str())
+        };
+        (!can).then_some(
+            "the site answered with a page of its own and not with the file. Ask again in a moment",
+        )
+    }
+
+    /// What a site says with a status that is its own, for the last page that
+    /// came back.
+    pub fn unopened(&self, made: &[Attempt]) -> Option<&'static str> {
+        let last = made.iter().rev().find_map(|attempt| attempt.page)?;
+        let large = self.channel == "googledocs" && last.code() == 432;
+        large.then_some("Google says that this file is too large for it to open")
+    }
+
+    /// The places a record's long text can be, the likeliest first, and what the
+    /// record says without it.
+    pub fn readmes(&self, page: &str) -> Vec<(Url, Record)> {
+        if self.readme.is_empty() {
+            return Vec::new();
+        }
+        let Some(about) = self.records(page, 1).into_iter().next() else {
+            return Vec::new();
+        };
+        let fact = |name: &str| about.text(name).unwrap_or_default().to_string();
+        let (name, version) = (fact("name"), fact("version"));
+        let at = |place: &String| {
+            let at = place
+                .replace("{name}", &name)
+                .replace("{version}", &version);
+            Some((Url::parse(&at).ok()?, about.clone()))
+        };
+        self.readme.iter().filter_map(at).collect()
     }
 
     /// Whether the page is read for its facts, and not handed over as it came.
     pub fn has_records(&self) -> bool {
         self.reader.is_some() || !self.rows.is_empty()
+    }
+
+    /// Whether what it reads is a file or the facts of a page. Those are what
+    /// there is, however little of it, and a page can be short because it did
+    /// not load.
+    pub fn is_whole(&self) -> bool {
+        self.has_records() || self.wants_metadata() || self.raw.is_some()
     }
 
     /// The facts a page states, for an action that reads them. `most` caps the
@@ -957,6 +1443,10 @@ impl Action {
     fn row(&self, one: &Value) -> Record {
         self.rows.iter().fold(Record::default(), |record, row| {
             let (name, field) = row.split_once('=').unwrap_or((row, row));
+            // A fact can be in one of two places, and the first is the better.
+            if record.has(name) {
+                return record;
+            }
             let value = match field.split_once('{').zip(field.split_once('}')) {
                 Some(((before, _), (inside, after))) => inside
                     .get(before.len() + 1..)
@@ -983,7 +1473,7 @@ impl Action {
             return Some(WALLED);
         }
         let title = text.lines().next().unwrap_or_default().trim();
-        if text.len() > WALL_BYTES && !WALLS.contains(&title) {
+        if text.len() > WALL_BYTES && !walls_off(title) {
             return None;
         }
         walled(text).then_some(WALLED)
@@ -996,6 +1486,10 @@ impl Action {
     /// YouTube has something to list for almost any address, so a page of its
     /// lists with nothing in it is asked for again as well.
     pub fn turned_away(&self, page: &str) -> bool {
+        // A file can say anything.
+        if self.raw.is_some() {
+            return page.is_empty();
+        }
         if let Some(answered) = self.reader.and_then(|reader| reader.answered(page)) {
             return !answered;
         }
@@ -1017,21 +1511,27 @@ impl Action {
             self.reader,
             Some(Reader::TiktokVideo | Reader::TiktokTranscript)
         );
+        let answered = self.reader.and_then(|reader| reader.answered(page));
         if tiktok && refused {
             "TikTok shows no video at this link. It may be private, removed or not open to the country it was read from"
         } else if self.reader == Some(Reader::Bluesky) && page.contains(readers::MEMBERS_ONLY) {
             "the person asked Bluesky to show their posts only to people who are signed in"
         } else if walled(page) {
             WALLED
+        } else if answered == Some(true) {
+            // This comes before the check for a blank page, because TikTok
+            // draws a video with scripts and the body has no words in it.
+            if tiktok {
+                "TikTok has no captions for this video, so there is nothing to read of what is said in it"
+            } else {
+                "YouTube shows no transcript for this video. It may have no captions, or be private or removed"
+            }
         } else if page.trim().is_empty() || readers::blank(page) {
             "the page came back empty"
+        } else if answered == Some(false) {
+            "the page came back without its transcript. Ask again in a moment"
         } else {
-            match self.reader.and_then(|reader| reader.answered(page)) {
-                Some(true) if tiktok => "TikTok has no captions for this video, so there is nothing to read of what is said in it",
-                Some(true) => "YouTube shows no transcript for this video. It may have no captions, or be private or removed",
-                Some(false) => "the page came back without its transcript. Ask again in a moment",
-                None => "the page came back without its content. It may be private, removed or mistyped",
-            }
+            "the page came back without its content. It may be private, removed or mistyped"
         }
     }
 
@@ -1049,17 +1549,68 @@ impl Action {
 
 /// Whether a page with this title is a wall.
 pub fn walls_off(title: &str) -> bool {
-    WALLS.contains(&title.trim())
+    let title = title.trim();
+    WALLS.contains(&title) || TITLED.contains(&title)
 }
 
 /// Whether a page carries a line that only a wall has.
 fn walled(page: &str) -> bool {
-    WALLS.iter().any(|line| page.contains(line))
+    WALLS.iter().any(|line| page.contains(line)) || stands(page)
 }
 
-/// The value a dotted name reaches in nested objects.
+/// Whether a page is a check or a place to sign in, by where it has the words
+/// of one. A page about such a check has them in the middle of its own.
+fn stands(page: &str) -> bool {
+    let mut lines = page.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    if TITLED.contains(&first.trim_start_matches(['#', ' '])) || first.starts_with(DEBIAN) {
+        return true;
+    }
+    if lines.take(4).any(|line| line.starts_with(DEBIAN)) {
+        return true;
+    }
+    let head = |title: &&str| {
+        let written = title.replace('\'', "&#39;");
+        let named = |title: &str| page.contains(&format!("<title>{title}</title>"));
+        named(title) || named(&written)
+    };
+    // A picture of its own has that address for its place, with its host or
+    // without.
+    let shown = page.match_indices(ANUBIS).take(8).any(|(at, _)| {
+        let before = page.get(..at).unwrap_or_default();
+        let from = before.rfind(['(', '"', '\'', ' ', '\n']);
+        let mark = from
+            .and_then(|from| before.get(..=from))
+            .unwrap_or_default();
+        mark.ends_with("](") || mark.ends_with("=\"") || mark.ends_with("='")
+    });
+    TITLED.iter().any(head) || shown || (is_markup(page) && page.contains(&format!(">{DEBIAN}")))
+}
+
+/// Whether a text is a whole page of markup, as far as its beginning says.
+fn is_markup(text: &str) -> bool {
+    let begun: String = text.trim_start().chars().take(14).collect();
+    let begun = begun.to_ascii_lowercase();
+    begun == "<!doctype html" || begun.starts_with("<html")
+}
+
+/// What the name of a file ends with, in small letters, or nothing.
+fn ending(name: &str) -> String {
+    let named = name.rsplit_once('.').filter(|(name, _)| !name.is_empty());
+    named.map_or(String::new(), |(_, end)| end.to_ascii_lowercase())
+}
+
+/// Whether the name of a file is that of one with no text in it.
+pub fn has_no_text(name: &str) -> bool {
+    NO_TEXT.contains(&ending(name).as_str())
+}
+
+/// The value a dotted name reaches in nested objects, and in lists by number.
 fn dig<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
-    name.split('.').try_fold(value, |at, key| at.get(key))
+    name.split('.').try_fold(value, |at, key| match at {
+        Value::Array(list) => list.get(key.parse::<usize>().ok()?),
+        _ => at.get(key),
+    })
 }
 
 /// Every host a channel reads pages of.
@@ -1097,6 +1648,14 @@ mod tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count);
+        // `reach channels` and the README list the rows as they come, so the
+        // rows of one site stand together.
+        let mut blocks: Vec<&str> = table.iter().map(|one| one.channel.as_str()).collect();
+        blocks.dedup();
+        let count = blocks.len();
+        blocks.sort_unstable();
+        blocks.dedup();
+        assert_eq!(blocks.len(), count, "{blocks:?}");
         for one in &table {
             assert!(one.url.is_some() != one.search.is_some(), "{one:?}");
             assert!(one.reader.is_none() || one.rows.is_empty(), "{one:?}");
@@ -1128,8 +1687,14 @@ mod tests {
             ("github repo", "github.com/tokio-rs/tokio"),
             ("github issues", "github.com/tokio-rs/tokio/issues"),
             ("github issue", "github.com/tokio-rs/tokio/issues/8083"),
-            ("github pr", "github.com/rust-lang/rust/pull/1 github.com/rust-lang/rust/pull/1/files"),
+            ("github pr", "github.com/rust-lang/rust/pull/1 github.com/rust-lang/rust/pull/1/commits github.com/rust-lang/rust/pull/1/checks"),
+            ("github diff", "github.com/rust-lang/rust/pull/1/files github.com/a/b/pull/1/changes github.com/a/b/pull/1.diff github.com/a/b/compare/main...ann:feat/x?expand=1"),
+            ("github commit", "github.com/a/b/commit/ab12 github.com/a/b/commit/ab12.patch github.com/a/b/commit/ab12.diff github.com/a/b/pull/1/commits/ab12"),
+            ("github file", "github.com/a/b/blob/main/c.rs github.com/a/b/blob/main/c/d/e.rs?plain=1#L1-L2 github.com/a/b/raw/main/c.rs raw.githubusercontent.com/a/b/main/c.rs raw.githubusercontent.com/a/b/refs/heads/main/c/d.rs gist.github.com/ann/12/raw/ab/c.rs gist.githubusercontent.com/ann/12/raw/ab/c.rs"),
+            ("github notebook", "colab.research.google.com/github/a/b/blob/main/c/d.ipynb nbviewer.org/github/a/b/blob/main/d.ipynb nbviewer.jupyter.org/github/a/b/blob/main/d.ipynb"),
+            ("github gist", "gist.github.com/ann/12 gist.github.com/ann/12#file-a-md nbviewer.org/gist/ann/12 nbviewer.org/gist/ann/12/a.ipynb nbviewer.jupyter.org/gist/ann/12 nbviewer.jupyter.org/gist/ann/12/ab/a.ipynb colab.research.google.com/gist/ann/12 colab.research.google.com/gist/ann/12/a.ipynb#scrollTo=b"),
             ("github search", "github.com/search?q=rust&type=repositories"),
+            ("gitlab file", "gitlab.com/a/b/-/blob/main/c.rs gitlab.com/a/b/c/d/-/blob/main/e/f.rs?ref_type=heads#L1-2 gitlab.com/a/b/-/raw/main/c.rs gitlab.gnome.org/a/b/-/blob/main/c.c gitlab.freedesktop.org/a/b/-/blob/main/c.c invent.kde.org/a/b/-/blob/master/c.cpp"),
             ("youtube video", "www.youtube.com/watch?v=abc youtu.be/abc?t=1 www.youtube.com/shorts/abc m.youtube.com/live/abc"),
             ("youtube channel", "www.youtube.com/@name www.youtube.com/@name/videos www.youtube.com/channel/UC1 www.youtube.com/c/name www.youtube.com/user/name/videos"),
             ("youtube tag", "www.youtube.com/hashtag/rust www.youtube.com/hashtag/rust/shorts"),
@@ -1169,6 +1734,20 @@ mod tests {
             ("stackoverflow search", "stackoverflow.com/search?q=a"),
             ("appstore app", "apps.apple.com/us/app/a-b/id1 apps.apple.com/de/app/id1?mt=8"),
             ("appstore search", "apps.apple.com/us/iphone/search?term=a"),
+            ("npm package", "www.npmjs.com/package/react npmjs.com/package/@types/node?activeTab=readme www.npmjs.com/package/react/v/18.2.0"),
+            ("npm search", "www.npmjs.com/search?q=a"),
+            ("pypi package", "pypi.org/project/requests/ pypi.org/project/requests/2.31.0/#description"),
+            ("crates crate", "crates.io/crates/serde"),
+            ("crates search", "crates.io/search?q=a"),
+            ("apple docs", "developer.apple.com/documentation/SwiftUI/View developer.apple.com/documentation/swiftui/ developer.apple.com/design/human-interface-guidelines/buttons"),
+            ("googledocs doc", "docs.google.com/document/d/A1/edit?tab=t.0 docs.google.com/document/d/A1 docs.google.com/document/u/1/d/A1/edit docs.google.com/a/example.org/document/d/A1/view drive.google.com/open?id=A1"),
+            ("googledocs sheet", "docs.google.com/spreadsheets/d/A1/edit#gid=0 docs.google.com/spreadsheets/u/0/d/A1/edit"),
+            ("googledocs notebook", "colab.research.google.com/drive/A1?usp=sharing#scrollTo=b"),
+            ("googledocs slides", "docs.google.com/presentation/d/A1/edit#slide=id.p"),
+            ("googledocs file", "drive.google.com/file/d/A1/view?usp=sharing drive.google.com/file/d/A1 drive.google.com/file/u/1/d/A1/edit drive.google.com/uc?export=download&id=A1 drive.usercontent.google.com/download?id=A1&export=download drive.usercontent.google.com/uc?id=A1&export=download#a.pdf"),
+            ("googledocs folder", "drive.google.com/drive/folders/A1?usp=sharing drive.google.com/drive/u/0/folders/A1"),
+            ("googledocs published", "docs.google.com/document/d/e/2PACX-1/pub docs.google.com/document/d/A1/pub docs.google.com/presentation/d/e/2PACX-1/pub?start=false"),
+            ("googledocs published-sheet", "docs.google.com/spreadsheets/d/e/2PACX-1/pubhtml?gid=5&single=true docs.google.com/spreadsheets/d/A1/pubhtml"),
             ("facebook page", "www.facebook.com/NASA www.facebook.com/profile.php?id=1"),
             ("facebook post", "www.facebook.com/NASA/posts/1 www.facebook.com/NASA/videos/a/1/ www.facebook.com/watch/?v=1 www.facebook.com/reel/1 m.facebook.com/story.php?story_fbid=1&id=2 www.facebook.com/share/a1/ www.facebook.com/share/p/a1/?mibextid=b fb.watch/a1/ fb.me/NASA"),
             ("facebook group", "www.facebook.com/groups/a www.facebook.com/groups/a/posts/1/ www.facebook.com/groups/a/permalink/1/?x=2"),
@@ -1189,7 +1768,7 @@ mod tests {
             ("xiaohongshu note", "www.xiaohongshu.com/explore/a1?xsec_token=b www.xiaohongshu.com/discovery/item/a1 www.rednote.com/explore/a1 xhslink.com/a/a1"),
             ("xiaohongshu profile", "www.xiaohongshu.com/user/profile/a1"),
             ("boss jobs", "www.zhipin.com/job_detail/a1.html"),
-            ("web read", "news.ycombinator.com/user?id=a example.com/a/b notx.com/NASA github.com.example.com/a/b www.linkedin.com/pulse/a www.youtube.com/ www.youtube.com/@name/posts stackoverflow.com/users/1 bsky.app/ bsky.app/profile/ann.example/feed/a apps.apple.com/us/charts/iphone xueqiu.com/hq"),
+            ("web read", "www.npmjs.com/package/a?activeTab=versions www.npmjs.com/package/@a/b?x=1&activeTab=dependents www.npmjs.com/package/a?activeTab=dependencies www.npmjs.com/package/a?activeTab=code news.ycombinator.com/user?id=a example.com/a/b notx.com/NASA github.com.example.com/a/b www.linkedin.com/pulse/a www.youtube.com/ www.youtube.com/@ www.youtube.com/@name/posts stackoverflow.com/users/1 bsky.app/ bsky.app/profile/ann.example/feed/a apps.apple.com/us/charts/iphone xueqiu.com/hq github.com/a/b/tree/main/c github.com/a/b/wiki/c github.com/ann gist.github.com/ann gist.github.com/ann/12/revisions gist.github.com/ann/12/raw www.npmjs.com/~ann crates.io/crates/serde/1.0.0 pypi.org/search/?q=a developer.apple.com/documentation docs.google.com/forms/d/e/A1/viewform docs.google.com/document/u/0/ drive.google.com/drive/my-drive drive.google.com/uc colab.research.google.com/ colab.research.google.com/gist/ann nbviewer.org/gist/ann nbviewer.org/github/a/b/tree/main/ gitlab.com/a/b gitlab.com/a/b/-/tree/main/c gitlab.com/a/b/-/issues/1 gitlab.com/a/b/-/blob/ gitlab.com/-/blob/main/c.rs gitlab.com/a/b/blob/main/c.rs"),
         ] {
             for link in links.split(' ') {
                 assert_eq!(pick(&format!("https://{link}")), want, "{link}");
@@ -1215,6 +1794,7 @@ mod tests {
             r#"<noscript><meta http-equiv="refresh" content="0;url=/consent/a/"></noscript>"#;
         let front = r#"<meta http-equiv="refresh" content="1;url=https://www.linkedin.com">"#;
         let both = format!(r#"{consent}<link rel="canonical" href="https://example.org/b">"#);
+        let drive = r#"itemJson: [null,"a.pdf","application/pdf","https://drive.usercontent.google.com/uc?id\u003dA1\u0026export\u003ddownload"]"#.to_string();
         for (asked, answered, page, want) in [
             (
                 "vm.tiktok.com/a1",
@@ -1319,6 +1899,38 @@ mod tests {
                 "www.instagram.com/reel/b1/?igsh=c",
                 "",
                 "instagram post https://www.instagram.com/reel/b1/?igsh=c",
+            ),
+            // The page of a file in Google Drive says what kind of file it is,
+            // and anyone can write such a thing on a page of their own.
+            (
+                "drive.google.com/open?id=A1",
+                "drive.google.com/file/d/A1/view",
+                &drive,
+                "googledocs file https://drive.usercontent.google.com/uc?id=A1&export=download#a.pdf",
+            ),
+            (
+                "drive.google.com/file/d/A1/view",
+                "drive.google.com/file/d/A1/view",
+                &drive.replace("application/pdf", "application/msword"),
+                "googledocs doc https://docs.google.com/document/d/A1/edit",
+            ),
+            (
+                "drive.google.com/file/d/A1/view",
+                "drive.google.com/file/d/A1/view",
+                &drive.replace("a.pdf", "a.zip").replace("/pdf", "/zip"),
+                "",
+            ),
+            (
+                "drive.google.com/open?id=A1",
+                "drive.google.com/drive/folders/A1",
+                "",
+                "googledocs folder https://drive.google.com/drive/folders/A1",
+            ),
+            (
+                "t.co/a1",
+                "example.com/a",
+                &drive,
+                "web read https://example.com/a",
             ),
             (
                 "b23.tv/a1",
@@ -1516,12 +2128,109 @@ mod tests {
             let (asked, answered) = (link(asked), link(answered));
             let shared = for_url(&table, &asked).unwrap();
             assert!(shared.shares(&asked), "{asked}");
-            assert_eq!(shared.source(&asked).unwrap(), asked);
+            let opened = shared.source(&asked).unwrap();
+            assert!(same(&opened, &asked), "{opened}");
             assert_eq!(shared.address(asked.as_str()).unwrap(), asked);
             let found = lead(&table, &shared, &asked, &answered, page);
             let found = found.map(|(one, to)| format!("{} {} {to}", one.channel, one.action));
             assert_eq!(found.unwrap_or_default(), want, "{asked}");
         }
+    }
+
+    /// A record with a name and a version says where its long text is.
+    #[test]
+    fn a_package_says_where_its_readme_is() {
+        let places = |name: &str, body: &str| -> Vec<String> {
+            let (channel, action) = name.split_once(' ').unwrap();
+            let readmes = named(channel, action).unwrap().readmes(body);
+            readmes.iter().map(|(at, _)| at.to_string()).collect()
+        };
+        let npm = r#"{"name":"@a/b","version":"1.0.0-rc.1","description":"D","deprecated":false}"#;
+        assert_eq!(
+            places("npm package", npm),
+            [
+                "https://cdn.jsdelivr.net/npm/@a/b@1.0.0-rc.1/README.md",
+                "https://cdn.jsdelivr.net/npm/@a/b@1.0.0-rc.1/readme.md",
+                "https://cdn.jsdelivr.net/npm/@a/b@1.0.0-rc.1/Readme.md"
+            ]
+        );
+        let crates = r#"{"crate":{"name":"a_b"},"versions":[{"num":"0.3.0","features":{"x":[],"default":["x"]}}]}"#;
+        assert_eq!(
+            places("crates crate", crates),
+            ["https://static.crates.io/readmes/a_b/a_b-0.3.0.html"]
+        );
+        let about = named("crates", "crate").unwrap().records(crates, 1);
+        assert_eq!(
+            readers::written(&about),
+            "name: a_b\nversion: 0.3.0\nfeatures: default, x\nurl: https://crates.io/crates/a_b"
+        );
+        // An answer without them has no readme, and a page of PyPI has its own.
+        assert!(places("npm package", r#""Not Found""#).is_empty());
+        assert!(places("pypi package", r#"{"info":{"name":"a","version":"1"}}"#).is_empty());
+    }
+
+    /// A file can have anything in it, and only the words of a wall on a page
+    /// of the site's own say that there is none.
+    #[test]
+    fn a_file_is_not_taken_for_a_wall() {
+        let file = named("github", "file").unwrap();
+        let quoted = format!("{}\n", WALLS.first().unwrap());
+        assert!(!file.turned_away(&quoted));
+        assert!(named("web", "read").unwrap().wall(&quoted).is_some());
+        assert!(file.turned_away(""));
+        let page = "\n\n<!DOCTYPE html>\n<html><head><meta name=\"route-pattern\" content=\"/:user_id\"></head></html>";
+        assert!(file.no_file(page).unwrap().contains("tree"));
+        let diff = named("github", "diff").unwrap();
+        assert!(diff.no_file(page).unwrap().contains("too many"));
+        let book = named("github", "notebook").unwrap();
+        assert!(book.no_file(page).unwrap().contains("no file"));
+        assert!(file.no_file("<!DOCTYPE html><html></html>").is_none());
+        assert!(file.no_file(&format!("// {page}")).is_none());
+        assert!(named("apple", "docs").unwrap().no_file(page).is_none());
+        // GitLab's own is its sign-in page, which a browser brings back with
+        // the address of the file.
+        let gitlab = named("gitlab", "file").unwrap();
+        let login =
+            "<!DOCTYPE html><html lang=\"de\"><body data-page=\"sessions:new\"></body></html>";
+        assert!(gitlab.no_file(login).unwrap().contains("sign-in"));
+        assert!(gitlab.no_file(page).is_none());
+        assert!(file.no_file(login).is_none());
+        assert!(gitlab.no_file(&format!("// {login}")).is_none());
+        // Google asks a person first, on a page that is read either way.
+        let drive = named("googledocs", "file").unwrap();
+        let asks = "Google Drive - Virus scan warning";
+        for page in [
+            format!("<!DOCTYPE html><html><head><title>{asks}</title>"),
+            format!("{asks}\nGoogle Drive can't scan this file for viruses."),
+        ] {
+            assert!(drive.no_file(&page).unwrap().contains("very large"));
+            assert!(file.no_file(&page).is_none());
+        }
+        assert!(drive.no_file(&format!("About {asks}")).is_none());
+        // The pictures of a document come after its words.
+        let text =
+            "# A\n![][image1]\n[b]: https://b.example\n[image1]: <data:image/png;base64,AAAA>\n";
+        let doc = named("googledocs", "doc").unwrap();
+        assert_eq!(
+            doc.leaned(text).unwrap(),
+            "# A\n![][image1]\n[b]: https://b.example\n"
+        );
+        assert!(file.leaned(text).is_none());
+        // What a browser shows of it is painted.
+        for action in [
+            "doc",
+            "sheet",
+            "notebook",
+            "slides",
+            "published-sheet",
+            "file",
+        ] {
+            assert!(named("googledocs", action).unwrap().in_parts(), "{action}");
+        }
+        assert!(book.in_parts());
+        assert!(!named("googledocs", "published").unwrap().in_parts());
+        assert!(!named("googledocs", "folder").unwrap().in_parts());
+        assert!(!file.in_parts());
     }
 
     /// A door on a site that is not in the table would never be looked at, and
@@ -1530,7 +2239,9 @@ mod tests {
     fn a_place_to_sign_in_is_on_a_site_of_the_table_and_is_no_page_of_it() {
         let table = all();
         for (site, paths) in DOORS {
-            assert!(table.iter().any(|one| one.has(site)), "{site}");
+            // Google's is for the documents it keeps on another host.
+            let known = site == "accounts.google.com" || table.iter().any(|one| one.has(site));
+            assert!(known, "{site}");
             for path in paths {
                 let door = Url::parse(&format!("https://{site}/{path}?a=b")).unwrap();
                 assert!(asks_first(&table, &door), "{door}");
@@ -1544,6 +2255,49 @@ mod tests {
             };
             assert!(!asks_first(&table, &page), "{page}");
         }
+    }
+
+    /// Who is told that a page is not open to everyone does not ask again, so
+    /// that is said only of a page to sign in on.
+    #[test]
+    fn what_is_said_of_a_closed_page_is_said_at_a_place_to_sign_in() {
+        let table = all();
+        let said = |channel: &str, action: &str, at: &str| {
+            let at = Url::parse(at).unwrap();
+            shut(&table, &named(channel, action).unwrap(), &at)
+        };
+        let doc = said(
+            "googledocs",
+            "doc",
+            "https://accounts.google.com/v3/signin/identifier",
+        );
+        assert!(doc.starts_with("Google asks for a sign-in"), "{doc}");
+        assert_eq!(
+            said(
+                "googledocs",
+                "doc",
+                "https://consent.google.com/m?continue=a"
+            ),
+            WALLED
+        );
+        assert_eq!(
+            said("web", "read", "https://accounts.google.com/ServiceLogin"),
+            WALLED
+        );
+        for host in ["gitlab.com", "gitlab.gnome.org", "invent.kde.org"] {
+            let door = format!("https://{host}/users/sign_in");
+            assert_eq!(said("gitlab", "file", &door), GITLAB_CLOSED);
+            assert_eq!(said("web", "read", &door), GITLAB_CLOSED);
+            assert_eq!(said("web", "read", &format!("https://{host}/g/p")), WALLED);
+        }
+        assert_eq!(
+            said("web", "read", "https://example.com/users/sign_in"),
+            WALLED
+        );
+        assert!(gitlab_asks(
+            "\n Sign in \u{b7} GitLab \n# Sign in to GitLab"
+        ));
+        assert!(!gitlab_asks("How to sign in\nSign in \u{b7} GitLab"));
     }
 
     /// Sites send their visitors out through an address of their own, and
@@ -1601,6 +2355,7 @@ mod tests {
             ("tiktok video", "12", "https://www.tiktok.com/@_/video/12", "https://www.tiktok.com/@_/video/12"),
             ("tiktok transcript", "m.tiktok.com/@ann/video/12?a=b", "https://m.tiktok.com/@ann/video/12?a=b", "https://www.tiktok.com/@_/video/12"),
             ("bluesky profile", "@ann.example", "https://bsky.app/profile/ann.example", "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=ann.example"),
+            ("bluesky profile", "bsky.app", "https://bsky.app/profile/bsky.app", "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=bsky.app"),
             ("bluesky posts", "bsky.app/profile/did:plc:a1", "https://bsky.app/profile/did:plc:a1", "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=did:plc:a1&filter=posts_and_author_threads&limit=25"),
             ("bluesky post", "bsky.app/profile/ann.example/post/3a?x=1", "https://bsky.app/profile/ann.example/post/3a?x=1", "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://ann.example/app.bsky.feed.post/3a&depth=1&parentHeight=0"),
             ("bluesky post", "bsky.app/profile/a&b/post/3a", "https://bsky.app/profile/a&b/post/3a", "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://a%26b/app.bsky.feed.post/3a&depth=1&parentHeight=0"),
@@ -1615,6 +2370,54 @@ mod tests {
             ("appstore reviews", "apps.apple.com/de/app/a-b/id7?see-all=reviews", "https://apps.apple.com/de/app/a-b/id7?see-all=reviews", "https://itunes.apple.com/de/rss/customerreviews/page=1/id=7/sortby=mostrecent/json"),
             ("appstore search", "news & radio", "https://apps.apple.com/us/iphone/search?term=news+%26+radio", "https://itunes.apple.com/search?media=software&limit=20&country=us&term=news%20%26%20radio"),
             ("xueqiu hot", "", "https://xueqiu.com/", "https://xueqiu.com/"),
+            ("github file", "github.com/a/b/blob/main/c%20d/e.rs?plain=1#L3-L9", "https://github.com/a/b/blob/main/c%20d/e.rs?plain=1#L3-L9", "https://github.com/a/b/blob/main/c%20d/e.rs?raw=true"),
+            ("github file", "https://raw.githubusercontent.com/a/b/main/c&d.md?token=A1&x=2", "https://raw.githubusercontent.com/a/b/main/c&d.md?token=A1&x=2", "https://raw.githubusercontent.com/a/b/main/c&d.md?raw=true&token=A1"),
+            ("github file", "gist.github.com/ann/12/raw/ab/c.rs", "https://gist.github.com/ann/12/raw/ab/c.rs", "https://gist.github.com/ann/12/raw/ab/c.rs?raw=true"),
+            ("github notebook", "https://colab.research.google.com/github/a/b/blob/main/c%20d/e&f.ipynb?hl=de#scrollTo=x", "https://colab.research.google.com/github/a/b/blob/main/c%20d/e&f.ipynb?hl=de#scrollTo=x", "https://github.com/a/b/blob/main/c%20d/e%26f.ipynb?raw=true"),
+            ("googledocs notebook", "A1", "https://colab.research.google.com/drive/A1", "https://drive.google.com/uc?export=download&id=A1"),
+            ("googledocs notebook", "https://colab.research.google.com/drive/A1?usp=sharing", "https://colab.research.google.com/drive/A1?usp=sharing", "https://drive.google.com/uc?export=download&id=A1"),
+            ("github diff", "github.com/a/b/pull/12/files?w=1#diff-a1R2", "https://github.com/a/b/pull/12/files?w=1#diff-a1R2", "https://github.com/a/b/pull/12.diff"),
+            ("github diff", "github.com/a/b/pull/12.diff", "https://github.com/a/b/pull/12.diff", "https://github.com/a/b/pull/12.diff"),
+            ("github diff", "github.com/a/b/compare/v1.0...ann:feat/x?expand=1", "https://github.com/a/b/compare/v1.0...ann:feat/x?expand=1", "https://github.com/a/b/compare/v1.0...ann:feat/x.diff"),
+            ("github commit", "github.com/a/b/commit/ab12#diff-a1", "https://github.com/a/b/commit/ab12#diff-a1", "https://github.com/a/b/commit/ab12.patch"),
+            ("github commit", "github.com/a/b/commit/ab12.diff", "https://github.com/a/b/commit/ab12.diff", "https://github.com/a/b/commit/ab12.patch"),
+            ("github commit", "github.com/a/b/pull/12/commits/ab12", "https://github.com/a/b/pull/12/commits/ab12", "https://github.com/a/b/commit/ab12.patch"),
+            ("github gist", "gist.github.com/ann/12#file-a-md", "https://gist.github.com/ann/12#file-a-md", "https://gist.github.com/ann/12.json"),
+            ("github gist", "nbviewer.org/gist/ann/12/ab/a.ipynb", "https://nbviewer.org/gist/ann/12/ab/a.ipynb", "https://gist.github.com/ann/12/ab.json"),
+            ("github gist", "colab.research.google.com/gist/ann/12/a.ipynb", "https://colab.research.google.com/gist/ann/12/a.ipynb", "https://gist.github.com/ann/12.json"),
+            ("npm package", "react", "https://www.npmjs.com/package/react", "https://registry.npmjs.org/react/latest"),
+            ("npm package", "socket.io", "https://www.npmjs.com/package/socket.io", "https://registry.npmjs.org/socket.io/latest"),
+            ("web read", "example.com/a", "https://example.com/a", "https://example.com/a"),
+            ("npm package", "react@18.2.0", "https://www.npmjs.com/package/react/v/18.2.0", "https://registry.npmjs.org/react/18.2.0"),
+            ("npm package", "@types/node", "https://www.npmjs.com/package/%40types/node", "https://registry.npmjs.org/%40types/node/latest"),
+            ("npm package", "@types/node@20.1.0", "https://www.npmjs.com/package/%40types/node/v/20.1.0", "https://registry.npmjs.org/%40types/node/20.1.0"),
+            ("npm package", "npmjs.com/package/@types/node/v/20.1.0?a=b", "https://npmjs.com/package/@types/node/v/20.1.0?a=b", "https://registry.npmjs.org/@types/node/20.1.0"),
+            ("npm search", "a & b", "https://www.npmjs.com/search?q=a+%26+b", "https://registry.npmjs.org/-/v1/search?size=20&text=a%20%26%20b"),
+            ("pypi package", "requests", "https://pypi.org/project/requests/", "https://pypi.org/pypi/requests/json"),
+            ("pypi package", "requests==2.31.0", "https://pypi.org/project/requests/2.31.0/", "https://pypi.org/pypi/requests/2.31.0/json"),
+            ("crates crate", "serde", "https://crates.io/crates/serde", "https://crates.io/api/v1/crates/serde?include=default_version"),
+            ("crates search", "a b", "https://crates.io/search?q=a+b", "https://crates.io/api/v1/crates?per_page=20&q=a%20b"),
+            ("apple docs", "swiftui/view", "https://developer.apple.com/documentation/swiftui/view", "https://developer.apple.com/documentation/swiftui/view.md"),
+            ("apple docs", "developer.apple.com/design/human-interface-guidelines/c/?d=e#f", "https://developer.apple.com/design/human-interface-guidelines/c/?d=e#f", "https://developer.apple.com/design/human-interface-guidelines/c.md"),
+            // The first tab is in every link, and the whole document has all of
+            // them.
+            ("googledocs doc", "A1", "https://docs.google.com/document/d/A1/edit", "https://docs.google.com/document/d/A1/export?format=md"),
+            ("googledocs doc", "docs.google.com/document/d/A1/edit?tab=t.0#heading=h.1", "https://docs.google.com/document/d/A1/edit?tab=t.0#heading=h.1", "https://docs.google.com/document/d/A1/export?format=md"),
+            ("googledocs doc", "docs.google.com/document/u/1/d/A1/edit?usp=sharing&tab=t.b2", "https://docs.google.com/document/u/1/d/A1/edit?usp=sharing&tab=t.b2", "https://docs.google.com/document/d/A1/export?format=md&tab=t.b2"),
+            ("googledocs sheet", "docs.google.com/spreadsheets/d/A1/edit?usp=sharing", "https://docs.google.com/spreadsheets/d/A1/edit?usp=sharing", "https://docs.google.com/spreadsheets/d/A1/export?format=csv"),
+            ("googledocs sheet", "docs.google.com/spreadsheets/d/A1/edit#gid=12", "https://docs.google.com/spreadsheets/d/A1/edit#gid=12", "https://docs.google.com/spreadsheets/d/A1/export?format=csv&gid=12"),
+            ("googledocs sheet", "docs.google.com/spreadsheets/d/A1/edit?gid=7#gid=12", "https://docs.google.com/spreadsheets/d/A1/edit?gid=7#gid=12", "https://docs.google.com/spreadsheets/d/A1/export?format=csv&gid=7"),
+            ("googledocs sheet", "docs.google.com/spreadsheets/d/A1/edit#gid=", "https://docs.google.com/spreadsheets/d/A1/edit#gid=", "https://docs.google.com/spreadsheets/d/A1/export?format=csv"),
+            ("googledocs sheet", "docs.google.com/spreadsheets/d/A1/edit?gid=1%26format%3Dpdf", "https://docs.google.com/spreadsheets/d/A1/edit?gid=1%26format%3Dpdf", "https://docs.google.com/spreadsheets/d/A1/export?format=csv&gid=1%26format%3Dpdf"),
+            ("googledocs file", "A1", "https://drive.google.com/file/d/A1/view", "https://drive.google.com/file/d/A1/view?usp=sharing"),
+            ("googledocs file", "drive.google.com/uc?export=download&id=A1", "https://drive.google.com/uc?export=download&id=A1", "https://drive.google.com/file/d/A1/view?usp=sharing"),
+            ("googledocs file", "drive.google.com/file/d/A1/edit?a=b&resourcekey=0-c", "https://drive.google.com/file/d/A1/edit?a=b&resourcekey=0-c", "https://drive.google.com/file/d/A1/view?usp=sharing&resourcekey=0-c"),
+            ("googledocs file", "https://drive.usercontent.google.com/uc?id=A1&export=download#a.pdf", "https://drive.usercontent.google.com/uc?id=A1&export=download#a.pdf", "https://drive.usercontent.google.com/uc?id=A1&export=download#a.pdf"),
+            ("googledocs folder", "A1", "https://drive.google.com/drive/folders/A1", "https://drive.google.com/embeddedfolderview?hl=en&id=A1"),
+            ("googledocs folder", "drive.google.com/drive/u/0/folders/A1?resourcekey=0-b", "https://drive.google.com/drive/u/0/folders/A1?resourcekey=0-b", "https://drive.google.com/embeddedfolderview?hl=en&id=A1&resourcekey=0-b"),
+            ("googledocs slides", "docs.google.com/presentation/d/A1/edit", "https://docs.google.com/presentation/d/A1/edit", "https://docs.google.com/presentation/d/A1/export/txt"),
+            ("googledocs published", "docs.google.com/document/d/e/2PACX-1/pub", "https://docs.google.com/document/d/e/2PACX-1/pub", "https://docs.google.com/document/d/e/2PACX-1/pub"),
+            ("googledocs published-sheet", "docs.google.com/spreadsheets/d/e/2PACX-1/pubhtml?gid=5&single=true", "https://docs.google.com/spreadsheets/d/e/2PACX-1/pubhtml?gid=5&single=true", "https://docs.google.com/spreadsheets/d/e/2PACX-1/pub?output=csv&gid=5"),
             ("instagram tag", "#rust", "https://www.instagram.com/explore/tags/rust/", "https://www.instagram.com/explore/tags/rust/"),
             ("facebook group", "ann.b", "https://www.facebook.com/groups/ann.b", "https://www.facebook.com/groups/ann.b"),
             ("youtube tag", "#rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
@@ -1727,6 +2530,194 @@ mod tests {
         }
     }
 
+    /// A link that has the shape of a row can still be for something that the
+    /// row does not read, and then its page is what there is.
+    #[test]
+    fn a_link_for_something_else_on_the_page_is_read_as_that_page() {
+        for link in [
+            "https://gist.github.com/ann/12#gistcomment-5",
+            "https://gist.github.com/ann/starred",
+            "https://gist.github.com/ann/12/revisions",
+            "https://gist.github.com/discover",
+            "https://gist.github.com/ann",
+            "https://github.com/a/b/pull/12/files#r1",
+            "https://github.com/a/b/pull/12/files#discussion_r1",
+            "https://github.com/a/b/commit/ab12#commitcomment-1",
+            "https://github.com/a/b/commit/ab12/checks",
+            "https://pypi.org/project/requests/#history",
+            "https://pypi.org/project/requests/#files",
+            "https://test.pypi.org/project/requests/",
+            "https://www.npmjs.com/package/react/a/b",
+            "https://developer.apple.com/design/awards/",
+            "https://docs.google.com/spreadsheets/d/e/2PACX-1/pubchart?oid=1",
+            "https://docs.github.com/en/rest",
+        ] {
+            let picked = pick(link);
+            // What people say about a change is on the page of the change.
+            let page = picked.ends_with(" read") || picked == "github pr";
+            assert!(page, "{link}: {picked}");
+        }
+        // Without a scheme too, and the host is not the package's name.
+        assert!(named("pypi", "package")
+            .unwrap()
+            .address("test.pypi.org/project/a")
+            .is_err());
+        assert!(named("npm", "package")
+            .unwrap()
+            .address("registry.npmjs.org/a")
+            .is_err());
+    }
+
+    #[test]
+    fn what_a_link_says_goes_into_the_address_that_is_read() {
+        let sheet = "https://docs.google.com/spreadsheets/d/A1";
+        let gist = "https://gist.github.com";
+        let id = "0123456789abcdef0123";
+        for (link, from) in [
+            (
+                format!("{sheet}/edit?resourcekey=0-b#gid=3&range=A1:B2"),
+                format!("{sheet}/export?format=csv&gid=3&range=A1%3AB2&resourcekey=0-b"),
+            ),
+            (
+                format!("{sheet}/edit?sheet=My%20tab&range=A1"),
+                format!("{sheet}/gviz/tq?tqx=out:csv&sheet=My%20tab&range=A1"),
+            ),
+            (
+                "https://docs.google.com/a/b.example/document/u/2/d/A1/edit?resourcekey=0-b".into(),
+                "https://docs.google.com/document/d/A1/export?format=md&resourcekey=0-b".into(),
+            ),
+            (
+                "https://docs.google.com/presentation/u/0/d/A1/edit?resourcekey=0-b".into(),
+                "https://docs.google.com/presentation/d/A1/export/txt?resourcekey=0-b".into(),
+            ),
+            (
+                "https://colab.research.google.com/drive/A1?resourcekey=0-b".into(),
+                "https://drive.google.com/uc?export=download&id=A1&resourcekey=0-b".into(),
+            ),
+            (
+                "https://www.npmjs.com/search?q=a&page=2".into(),
+                "https://registry.npmjs.org/-/v1/search?size=20&text=a&from=40".into(),
+            ),
+            (
+                "https://www.npmjs.com/search?q=a&page=0".into(),
+                "https://registry.npmjs.org/-/v1/search?size=20&text=a".into(),
+            ),
+            (
+                "https://crates.io/search?q=a&page=2&sort=downloads".into(),
+                "https://crates.io/api/v1/crates?per_page=20&q=a&page=2&sort=downloads".into(),
+            ),
+            (
+                "https://npmjs.org/package/react".into(),
+                "https://registry.npmjs.org/react/latest".into(),
+            ),
+            (
+                "https://github.com/a/b/pull/12.patch".into(),
+                "https://github.com/a/b/pull/12.patch".into(),
+            ),
+            (
+                "https://github.com/a/b/compare/v1...v2.diff".into(),
+                "https://github.com/a/b/compare/v1...v2.diff".into(),
+            ),
+            (
+                "https://github.com/a/b/compare/v1...v2.patch".into(),
+                "https://github.com/a/b/compare/v1...v2.patch".into(),
+            ),
+            (
+                "https://developer.apple.com/documentation/swiftui/view.md".into(),
+                "https://developer.apple.com/documentation/swiftui/view.md".into(),
+            ),
+            (format!("{gist}/{id}"), format!("{gist}/{id}.json")),
+            (
+                format!("{gist}/ann/{id}.git"),
+                format!("{gist}/ann/{id}.json"),
+            ),
+            (
+                format!("{gist}/ann/{id}.js"),
+                format!("{gist}/ann/{id}.json"),
+            ),
+            (
+                format!("{gist}/ann/{id}/{id}"),
+                format!("{gist}/ann/{id}/{id}.json"),
+            ),
+        ] {
+            let page = Url::parse(&link).unwrap();
+            let action = for_url(&all(), &page).unwrap();
+            assert_eq!(action.source(&page).unwrap().as_str(), from, "{link}");
+        }
+    }
+
+    /// People write about the pages that stand before a site, and what they
+    /// write is not one.
+    #[test]
+    fn a_page_about_a_check_is_not_the_check() {
+        let filler = "Words of a page that somebody wrote. ".repeat(4);
+        for page in [
+            format!("# Ticket 9\n\n{filler}\n\nIt says: Making sure you're not a bot!"),
+            format!("# How it works\n\n{filler}\n\n/.within.website/x/cmd/anubis/static/a.js is its script"),
+            format!("# Ticket 9\n\n{filler}\n\na\n\nb\n\nc\n\nThis site checks that its visitors are people"),
+        ] {
+            assert!(!walled(&page), "{page}");
+        }
+        for page in [
+            "Making sure you're not a bot!\n\nLoading...",
+            "# Making sure you're not a bot!",
+            "<!doctype html><html><head><title>Making sure you&#39;re not a bot!</title>",
+            "Un momento\n\n![](https://a.example/.within.website/x/cmd/anubis/static/img/pensive.webp)",
+            "<html><body><img src=\"/.within.website/x/cmd/anubis/static/img/pensive.webp\">",
+            "Checking\n\nDebian\n\nThis site checks that its visitors are people, and not",
+        ] {
+            assert!(walled(page), "{page}");
+        }
+    }
+
+    /// A site can answer for a file with a page of its own and say that all is
+    /// well.
+    #[test]
+    fn a_page_is_not_taken_for_a_file() {
+        let page = "\n<!DOCTYPE html><html><body>Too many requests</body></html>";
+        let of = |name: &str| {
+            let (channel, action) = name.split_once(' ').unwrap();
+            named(channel, action).unwrap()
+        };
+        for (row, name, other) in [
+            ("github file", "a.rs", true),
+            ("github file", "data.json", true),
+            ("github file", "LICENSE", true),
+            ("github file", "index.html", false),
+            ("github file", "App.vue", false),
+            ("github notebook", "a.ipynb", true),
+            ("github diff", "12.diff", true),
+            ("github commit", "ab.patch", true),
+            ("googledocs doc", "export", true),
+            ("googledocs sheet", "export", true),
+            ("googledocs file", "a.txt", true),
+            ("googledocs file", "a.html", false),
+        ] {
+            assert_eq!(of(row).no_page(name, page).is_some(), other, "{row} {name}");
+            assert_eq!(of(row).no_page(name, "a <html> b"), None, "{row} {name}");
+        }
+        // Google's page for a closed document says what to do about it, also
+        // for a file that is a page itself.
+        let page = "<!doctype html><html lang=\"en-US\"><head><base href=\"https://accounts.google.com/v3/signin/\">";
+        for row in ["googledocs doc", "googledocs sheet", "googledocs file"] {
+            assert_eq!(of(row).no_page("a.html", page), Some(GOOGLE_CLOSED));
+        }
+        assert_eq!(of("github file").no_page("a.html", page), None);
+    }
+
+    #[test]
+    fn a_site_goes_by_more_than_one_name() {
+        for (typed, name) in [
+            ("Crates.io", "crates"),
+            ("Google Sheets", "googledocs"),
+            ("twitter", "x"),
+            ("Stack Exchange", "stackoverflow"),
+            ("Hacker News", "hackernews"),
+        ] {
+            assert_eq!(channel_name(typed), name);
+        }
+    }
+
     #[test]
     fn a_name_fills_the_template_and_cannot_leave_the_host() {
         let sub = named("reddit", "subreddit").unwrap();
@@ -1759,6 +2750,16 @@ mod tests {
             .is_err());
         assert!(thread.address("not an address").is_err());
         assert!(named("github", "repo").unwrap().address("  ").is_err());
+        // The name of the site itself is a link to its front page. Only on
+        // Bluesky is it an account as well.
+        for (channel, action, typed) in [
+            ("github", "repo", "github.com"),
+            ("instagram", "profile", "www.instagram.com"),
+            ("bluesky", "profile", "bsky.app/"),
+        ] {
+            let row = named(channel, action).unwrap();
+            assert!(row.address(typed).is_err(), "{typed}");
+        }
     }
 
     #[test]
@@ -1769,6 +2770,14 @@ mod tests {
             .is_some());
         assert!(thread.wall("  ").is_some());
         assert!(thread.wall("A post about tokio").is_none());
+        for check in [
+            "Making sure you're not a bot!\n# Making sure you're not a bot!\nLoading...",
+            "Ich stelle sicher, dass du kein Bot bist!\n![](https://example.org/.within.website/x/cmd/anubis/static/img/pensive.webp)",
+            "One moment, please\n# One moment, please\nThis site checks that its visitors are people, so that automated traffic does not overwhelm it.",
+            "Sign in \u{b7} GitLab\n# Sign in to GitLab\nUsername or primary email",
+        ] {
+            assert_eq!(thread.wall(check), Some(WALLED), "{check}");
+        }
         // These words are a wall when a page has no others.
         assert_eq!(thread.wall("Log into Facebook\n"), Some(WALLED));
         assert_eq!(thread.wall("Please wait..."), Some(WALLED));
@@ -1850,8 +2859,9 @@ mod tests {
             assert_eq!(action.missing(blank), "the page came back empty");
         }
         // A video without captions says so each time, and so does a file with
-        // nothing in it.
-        let silent = r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"id":"1"}}}}}</script>"#;
+        // nothing in it. The page's body has scripts in it and no words.
+        let silent = r#"<html><head></head><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"id":"1"}}}}}</script><div id="app"></div></body></html>"#;
+        assert!(readers::blank(silent));
         let transcript = named("tiktok", "transcript").unwrap();
         for page in [silent, "WEBVTT\n"] {
             assert!(!transcript.turned_away(page), "{page}");
@@ -2167,6 +3177,21 @@ mod tests {
             readers::written(&read("v2ex profile", member, 5)),
             "name: ann\njoined: 2026-12-30T23:00:00Z"
         );
+        // What a package says of itself comes from lists too, and from the
+        // better of two places.
+        let package = r#"{"info":{"name":"a","version":"2","summary":"S","license":"LONG","license_expression":"MIT","requires_python":">=3.9","requires_dist":["b<3,>=1","c; extra == 'x'"],"project_urls":{"Source":"https://a.example/s"},"package_url":"u","description":"D"},"urls":[{"upload_time_iso_8601":"2026-12-29T12:11:27.5Z"}]}"#;
+        let said = "name: a\nversion: 2\nposted: 2026-12-29T12:11:27Z\nabout: S\nlicense: MIT\npython: >=3.9\nrequires: b<3,>=1\nlinks: Source https://a.example/s\nurl: u\ntext: D";
+        let found = read("pypi package", package, 5);
+        assert_eq!(readers::written(&found), said);
+        let plain = package.replace(r#""MIT""#, "null").replace("LONG", "BSD");
+        let found = read("pypi package", &plain, 5);
+        assert_eq!(readers::written(&found), said.replace("MIT", "BSD"));
+        // Some packages have all the words of their license there.
+        let whole = package
+            .replace(r#""MIT""#, "null")
+            .replace("LONG", &"w ".repeat(60));
+        let found = read("pypi package", &whole, 5);
+        assert_eq!(readers::written(&found), said.replace("license: MIT\n", ""));
         // A browser that opens JSON shows it in a page of its own.
         let shown = r#"<html><head></head><body><pre>[{"title":"a &lt;b&gt; &amp;amp; c","url":"u"}]</pre><div></div></body></html>"#;
         assert_eq!(

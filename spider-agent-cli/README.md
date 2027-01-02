@@ -142,8 +142,19 @@ tools `spider_reach` and `spider_scrape` take it as `max_age`.
 
 `reach read` returns all of a page's text, so use it for a discussion, a package
 page or a list. From a site it has a reader for it returns named facts, and from a
-repository the README. Every other command that loads a page and returns markdown
-or text keeps what the service takes for the article. `--max-tokens` caps either one.
+repository the README. A file on GitHub or GitLab and a Google document come as
+their site keeps them. A link to a PDF or an Office file in Google Drive gives its
+text, and one to a folder there lists what is in it. A notebook comes as Markdown
+without its pictures, and its `note` has the link that gives the file itself. A gist
+comes as its files, and `reach web read` gives its page with the comments. Every other
+command that loads a page and returns markdown or text keeps what the service takes
+for the article. `--max-tokens` caps either one.
+
+Some pages have no text until their scripts have run. When one comes back with little
+more than its title, or says that it is still loading, it is asked for once more in a
+browser, which costs more. Under a cap it needs 100 credits left. If that brings
+nothing more, you get the page as it came, with a `note` that says so. Name a `--mode`
+to leave the second call out.
 
 ## Provider fallback
 

@@ -1,6 +1,6 @@
 ---
 name: spider-reach
-description: Read the live web through a remote browser. Use when the person asks to search the web, read a link, look at a GitHub repo or issue, find a YouTube video, read what is said in a YouTube or TikTok video, read a post, profile or community on Reddit, X, Bluesky, LinkedIn, Instagram, TikTok or Facebook, read a Stack Overflow question or Hacker News, look up an app in the App Store, or read a long list of links. Also use when they want to watch a browser work or let you read a site they sign in to.
+description: Read the live web through a remote browser. Use when the person asks to search the web, read a link, look at a GitHub repo, file, pull request or issue, open a file on GitLab, look up a package on npm, PyPI or crates.io, read a Google Docs document or sheet, a file or folder in Google Drive or a Colab notebook, find a YouTube video, read what is said in a YouTube or TikTok video, read a post, profile or community on Reddit, X, Bluesky, LinkedIn, Instagram, TikTok or Facebook, read a Stack Overflow question or Hacker News, look up an app in the App Store, or read a long list of links. Also use when they want to watch a browser work or let you read a site they sign in to.
 ---
 
 # Spider Reach
@@ -21,7 +21,7 @@ tools, say that this skill does not work in it.
 
 | The person wants | Run |
 | --- | --- |
-| A page, post or profile from a link | `spider-agent reach read URL` |
+| A page, post, file or document from a link | `spider-agent reach read URL` |
 | What is said in a video | `spider-agent reach youtube transcript URL`, or `reach tiktok transcript URL` |
 | A web search | `spider-agent search "QUERY" --json` |
 | A site by name | `spider-agent reach CHANNEL ACTION "WORDS"` |
@@ -47,7 +47,8 @@ no `max_age` takes `cache` as `{"maxAge": 0}`.
 `reach` gives you all of a page's text, and some pages are long. Add `--max-tokens 8000` when the
 first part is enough, or `--limit 10` for the first entries of a list. The cap is a ceiling:
 plain English comes to about a third of it. `[truncated N tokens]` or `[N more left out]` at the
-end means there is more.
+end means there is more. A link to a file on GitHub can end in `#L10-L20` for those lines only,
+and one on GitLab in `#L10-20`.
 
 ## Rules
 

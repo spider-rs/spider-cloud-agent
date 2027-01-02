@@ -3,7 +3,8 @@
 An agent for other agents, on the [Spider Cloud](https://spider.cloud) API.
 
 It picks request settings before spending a call, reads both status planes and
-escalates on its own when a fetch is blocked, and returns only what you asked for.
+escalates on its own when a fetch is blocked or brings a page that its scripts have
+not drawn yet, and returns only what you asked for.
 Every reply is a typed record for a program to read. Deciding what to send costs
 no language model call, so an agent that embeds this pays tokens for the page and
 nothing for the plumbing.

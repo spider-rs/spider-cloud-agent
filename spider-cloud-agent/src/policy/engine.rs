@@ -43,7 +43,8 @@ pub struct Observed {
     pub api: Reached,
     /// The status the site returned, when the call reached one.
     pub page: Option<PageStatus>,
-    /// Whether the body came back with nothing in it.
+    /// Whether the body came back with nothing in it, or with what a page says
+    /// before its scripts have run where a browser can have the rest.
     pub empty_content: bool,
     /// What this attempt cost.
     pub cost: Credits,
@@ -98,7 +99,7 @@ impl Observed {
         }
     }
 
-    /// Mark the body as having come back with nothing in it.
+    /// Mark the body as having come back with nothing in it, or next to nothing.
     pub fn blank(mut self) -> Observed {
         self.empty_content = true;
         self
@@ -344,6 +345,9 @@ pub enum StopReason {
     RetriesExhausted,
     /// Every step on the ladder has been tried.
     LadderExhausted,
+    /// What came is a file that gave no text, such as a picture or an archive.
+    /// It is the same file however it is asked for.
+    NoText,
     /// No rule named what this attempt saw, so nothing further was spent on it.
     Unhandled,
 }
@@ -372,6 +376,7 @@ impl std::fmt::Display for StopReason {
             StopReason::Budget(kind) => write!(f, "budget exceeded: {kind}"),
             StopReason::RetriesExhausted => f.write_str("out of retries"),
             StopReason::LadderExhausted => f.write_str("out of escalation steps"),
+            StopReason::NoText => f.write_str("no text came out of that file"),
             StopReason::Unhandled => f.write_str("no rule for what came back"),
         }
     }

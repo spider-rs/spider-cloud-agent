@@ -27,11 +27,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 
 /// A served page with a first party script and two third party groups, billed
-/// one credit.
+/// one credit. It has text under its title: a title alone is asked for again.
 const SERVED: &str = r#"[{
   "url": "https://collector-page.example/a",
   "status": 200,
-  "content": "The harbour rebuilt pier number four after the winter storms and reopened the ferry.",
+  "content": "Harbour news\n\nThe harbour rebuilt pier number four after the winter storms and reopened the ferry.",
   "response_map": {
     "https://collector-page.example/a": 48213.0,
     "https://collector-page.example/app.js": 40000.0,

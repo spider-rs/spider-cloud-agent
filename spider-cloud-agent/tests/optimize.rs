@@ -35,7 +35,7 @@ use spider_route::{Action, RouteDecision, RouteSource};
 use url::Url;
 
 /// A served page, billed one credit.
-const SERVED: &str = r#"[{"url":"https://example.com/a","status":200,"content":"a page with something to read on it","costs":{"total_cost":0.0001}}]"#;
+const SERVED: &str = r##"[{"url":"https://example.com/a","status":200,"content":"# a page with something to read on it","costs":{"total_cost":0.0001}}]"##;
 
 /// A page the site refused, billed one credit.
 const REFUSED: &str = r#"[{"url":"https://example.com/a","status":403,"content":"denied","costs":{"total_cost":0.0001}}]"#;

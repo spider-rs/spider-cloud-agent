@@ -5,6 +5,75 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.12.0 (2027-01-02)
+
+- A page that comes back as it is before its scripts have run is asked for once more, in a
+  browser. Such a page has its title with next to nothing under it, or a line that asks for
+  JavaScript or says that it is loading. Before, `scrape`, `reach read`, the MCP tools and the
+  library's `scrape` handed it over as the answer. The second call is charged as well. On the
+  pages we tried it cost 3 to 164 credits, where the first one cost about one. Under a cap on
+  credits it needs 100 of them left. It runs when the call names no mode, so `--mode smart` turns
+  it off. `fetch` and `crawl` do not do this.
+- The better of the two pages is the answer. When the browser has nothing more, the page is
+  handed over as it came and the exit code stays 0. Its `note` says that it came back with little
+  text, and the library sets `Page::undrawn`. After two pages in a row that a browser had no more
+  of, later pages of that site are asked for once in the same run.
+- An address that ends like a file, such as `.zip` or `.png`, is asked for with its headers. They
+  say whether it is a file or a page about one.
+- `reach googledocs` reads a document, a sheet or the text of a presentation in Google Docs when
+  anyone with the link can open it. A document comes as Markdown with all its tabs and without
+  its pictures, which its `note` counts. A sheet comes as CSV, and a link that names a range or a
+  sheet gives that. Before, a link to one gave its title and the buttons around it.
+- A link to a file in Google Drive gives its text, whether that is a PDF, an Office file, a
+  notebook or plain text. It takes two calls, because the first one finds out what kind of file
+  it is. A picture, an archive or a video has no text, so it is refused after that one. A link to
+  a folder gives the name, the day and the link of each thing in it. Before, a link to a file gave
+  its name.
+- `reach github` reads a file, a commit, and the changes of a pull request or between two
+  versions. They come as the site keeps them, with every space. A link to a file that ends in
+  `#L10-L20` gives those lines. A link to a comment on a change gives the page with the comments.
+- `reach gitlab file` does the same for a file on gitlab.com and on the GitLab sites of GNOME,
+  freedesktop.org and KDE, where those lines are `#L10-20`. Before, a link to one gave its name
+  and the word Loading.
+- A link into a GitLab project that is not open to everyone is refused after one call, and the
+  error says why. Before, it was asked for up to five times.
+- `reach github gist` gives each file of a gist. GitHub's page of one leaves out what is in a
+  notebook or a table and draws a document without its marks, so up to four of those files are
+  asked for as well, with one call each. A link to lines of one file gives those. Before, a link
+  to a gist gave that page. `reach web read` still does, with the comments.
+- A notebook comes as Markdown, with its text, its code and what the code printed. Its `note`
+  says how many pictures are left out. `reach read` takes a link to one on GitHub, one in a
+  gist, one that opens either in Colab or nbviewer, and a notebook in Colab that anyone with the
+  link can open. The `note` has the link that gives the file itself. Notebooks in the format from
+  before 2015 are read too.
+- `reach npm`, `reach pypi` and `reach crates` read a package: its version, its license, whether
+  that version was yanked, and its readme. npm and PyPI say what it needs as well. npm and
+  crates.io can be searched too. A link to the versions or the dependents of a package on npm
+  gives that page, as before.
+- A page that a site sends in place of a file, such as one that says it is busy, is refused with
+  exit code 5.
+- `reach apple docs` reads Apple's documentation for developers in Markdown.
+- A link that ends on the sign-in page of a site that `reach` knows is refused with exit code 5,
+  and so is one that ends on a check of its visitor by Anubis or by Debian. Before, `reach web
+  read` could hand over the text of such a page.
+- A file that gives no text, such as a picture or an archive, is refused with exit code 5 after
+  one call. Before, the bytes of a picture were handed over as if they were text, and an archive
+  was asked for up to five times and charged each time. The library stops with
+  `StopReason::NoText`.
+- A page that its site says is gone, with status 410, counts as not found. Before, the error said
+  that there was no rule for it.
+- `reach tiktok transcript` says when a video has no captions. In 0.11.0 it said that the page
+  came back empty, which sounds like a read that failed.
+- Every command takes an address without its scheme, as in `spider-agent scrape example.com` or
+  `example.com:8080/a`, and uses https. Before, that was refused. A version such as `0.12.0` and
+  the name of a file, such as `report.pdf`, are still refused, and the error names `--urls-from`.
+- `reach bluesky profile bsky.app` reads Bluesky's own account, and `posts` lists what it posts.
+  Before, that name was taken for a link to the site and refused.
+- `--output-dir` leaves no file for a page that failed without any text. Before, it left an empty
+  one, and with `--force` it emptied the file that an earlier run wrote.
+- With `--max-tokens`, a record that is cut ends in `left_out`, which names the facts that did not
+  fit. A fact with a line break in it is written on one line.
+
 ## 0.11.0 (2027-01-02)
 
 - `reach tiktok transcript` reads what is said in a TikTok video, with times. It takes the

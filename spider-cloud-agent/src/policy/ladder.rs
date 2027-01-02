@@ -104,6 +104,11 @@ impl Step {
         })
     }
 
+    /// Whether this step asks for the page in a browser.
+    pub(crate) fn draws(&self) -> bool {
+        self.rungs.contains(&Rung::Mode(RequestMode::Browser))
+    }
+
     /// Whether this step changes where the request comes from.
     pub fn moves_country(&self) -> bool {
         self.country().is_some()

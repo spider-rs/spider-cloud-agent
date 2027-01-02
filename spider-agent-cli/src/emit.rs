@@ -173,6 +173,9 @@ impl Emitter {
     pub fn write(&mut self, item: Item) -> Run<()> {
         self.count += 1;
         match (&mut self.dest, self.format) {
+            // An empty file would pass for a page with nothing on it, and take
+            // the place of the one an earlier run wrote.
+            (Dest::Dir(_), Format::Text) if item.text.is_none() && item.bytes.is_none() => Ok(()),
             (Dest::Dir(dir), format) => {
                 let name = file_name(item.url.as_ref(), self.count, format, item.extension);
                 let path = dir.join(name);
