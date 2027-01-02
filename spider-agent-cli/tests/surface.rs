@@ -1144,6 +1144,62 @@ fn one_page_that_fails_does_not_end_a_list() {
     }
 }
 
+/// The text format has no record for a page that failed, so each one is said
+/// on stderr with its link, when there is more than one link.
+#[test]
+fn a_list_in_text_names_each_link_that_failed() {
+    let base = stub_each(|call, _| {
+        let url = call["url"].as_str().unwrap_or_default().to_string();
+        let mut page = served(serde_json::json!({ "markdown": "# Read" }));
+        page["status"] = serde_json::json!(if url.contains("shut") { 403 } else { 200 });
+        page["url"] = serde_json::json!(url);
+        page
+    });
+    let links = [
+        "https://example.com/shut-1",
+        "https://example.com/open",
+        "https://example.com/shut-2",
+    ];
+    for words in [&["scrape"][..], &["reach", "read"]] {
+        let run = |links: &[&'static str]| {
+            let output = run_against(&base, &[words, links, &["--attempts", "2"]].concat());
+            assert_eq!(code(&output), 5, "{words:?}: {}", stdout(&output));
+            (stdout(&output), stderr(&output))
+        };
+        let (read, said) = run(&links);
+        assert!(read.contains("# Read"), "{words:?}: {read}");
+        let lines: Vec<&str> = said.lines().collect();
+        assert!(
+            lines[0].starts_with("https://example.com/shut-1: "),
+            "{said}"
+        );
+        assert!(
+            lines[1].starts_with("https://example.com/shut-2: "),
+            "{said}"
+        );
+        assert!(
+            lines[2].starts_with("1 served, 2 refused, 5 calls"),
+            "{said}"
+        );
+        assert_eq!(lines.len(), 3, "{said}");
+        assert_eq!(said.matches("https://").count(), 2, "{said}");
+        // One link needs no name, and its reason comes last.
+        let (_, said) = run(&links[..1]);
+        let lines: Vec<&str> = said.lines().collect();
+        assert!(lines[0].starts_with("0 served, 1 refused"), "{said}");
+        assert!(lines[1].contains("target status 403"), "{said}");
+        assert_eq!(lines.len(), 2, "{said}");
+    }
+    // So is one that nothing is asked for, because its page is known not to load.
+    let school = "https://www.linkedin.com/school/mit/";
+    let output = run_against(&base, &["reach", "read", school, links[1]]);
+    assert_eq!(code(&output), 5);
+    let said = stderr(&output);
+    let reason = format!("{school}: linkedin school does not load through Spider yet");
+    assert!(said.starts_with(&reason), "{said}");
+    assert_eq!(said.matches(school).count(), 1, "{said}");
+}
+
 /// A cap that is not a number is no cap at all, and a caller who typed one
 /// meant to be stopped. Refused at the command line rather than ignored.
 #[test]
@@ -2717,6 +2773,259 @@ fn reach_reads_a_transcript_with_a_script_in_the_page() {
     let output = transcript("lost", &["--attempts", "1"]);
     assert_eq!(code(&output), 5);
     assert_eq!(seen.try_iter().count(), 1);
+}
+
+/// What is said in a TikTok is in a file that the video's page names, and that
+/// is asked for next. The address of the file is signed and good for a day or
+/// two, so the answer names the page instead.
+#[test]
+fn reach_reads_what_is_said_in_a_tiktok() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (sender, seen) = std::sync::mpsc::channel();
+    let late = AtomicUsize::new(0);
+    let base = stub_each(move |call, _| {
+        let asked = call["url"].as_str().unwrap_or_default().to_string();
+        let _ = sender.send(format!(
+            "{asked} {} {}",
+            call["request"].as_str().unwrap_or("smart"),
+            call["return_format"].as_str().unwrap_or("raw"),
+        ));
+        let page = |id: &str, file: Option<&str>| {
+            let files: Vec<serde_json::Value> = file
+                .map(|name| serde_json::json!({ "Format": "webvtt", "Source": "ASR", "LanguageCodeName": "eng-US", "Url": format!("https://v16.tiktokcdn.com/{name}?sign=SECRET") }))
+                .into_iter()
+                .collect();
+            let video = serde_json::json!({ "id": id, "desc": "Cat", "author": { "uniqueId": "ann" }, "video": { "duration": 84, "subtitleInfos": files } });
+            let state = serde_json::json!({ "__DEFAULT_SCOPE__": { "webapp.video-detail": { "itemInfo": { "itemStruct": video } } } });
+            format!("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">{state}</script>")
+        };
+        let words = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello &amp; bye\n";
+        let (at, content) = match asked.split_once("://").map_or("", |(_, link)| link) {
+            "www.tiktok.com/@_/video/1" => (asked.as_str(), page("1", Some("said"))),
+            "www.tiktok.com/@_/video/2" => (asked.as_str(), page("2", None)),
+            "www.tiktok.com/@_/video/3" => (asked.as_str(), page("3", Some("late"))),
+            "www.tiktok.com/@_/video/4" => (asked.as_str(), page("4", Some("lost"))),
+            "vm.tiktok.com/said" => (
+                "https://www.tiktok.com/@ann/video/1?_r=1",
+                page("1", Some("said")),
+            ),
+            "vm.tiktok.com/silent" => ("https://www.tiktok.com/@ann/video/2?_r=1", page("2", None)),
+            "v16.tiktokcdn.com/said?sign=SECRET" => (asked.as_str(), words.to_string()),
+            "v16.tiktokcdn.com/late?sign=SECRET" if late.fetch_add(1, Ordering::SeqCst) > 0 => {
+                (asked.as_str(), words.to_string())
+            }
+            _ => (asked.as_str(), String::new()),
+        };
+        let mut reply = served(content);
+        reply["url"] = serde_json::json!(at);
+        reply
+    });
+    let transcript = |link: &str, more: &[&str]| {
+        let args = ["reach", "tiktok", "transcript", link];
+        run_against(&base, &[&args[..], more].concat())
+    };
+    let output = transcript("https://www.tiktok.com/@ann/video/1?lang=en", &[]);
+    assert_eq!(
+        (code(&output), stdout(&output).as_str()),
+        (
+            0,
+            "author: ann\nlength: 1:24\nlanguage: eng-US\nurl: https://www.tiktok.com/@ann/video/1\ntext: 0:01 Hello & bye\n"
+        )
+    );
+    let file = |name: &str| format!("https://v16.tiktokcdn.com/{name}?sign=SECRET http raw");
+    let page = |id: u32| format!("https://www.tiktok.com/@_/video/{id} http raw");
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [page(1), file("said")]);
+
+    // A link from the app leads to the same file, or to a video without one.
+    for (link, leaves, from, to, calls) in [
+        (
+            "https://www.tiktok.com/@ann/video/1",
+            0,
+            Some("https://www.tiktok.com/@_/video/1"),
+            None,
+            vec![page(1), file("said")],
+        ),
+        (
+            "https://vm.tiktok.com/said",
+            0,
+            Some("https://www.tiktok.com/@_/video/1"),
+            Some("https://www.tiktok.com/@ann/video/1?_r=1"),
+            vec![
+                "https://vm.tiktok.com/said http raw".to_string(),
+                file("said"),
+            ],
+        ),
+        (
+            "https://vm.tiktok.com/silent",
+            5,
+            None,
+            None,
+            vec!["https://vm.tiktok.com/silent http raw".to_string()],
+        ),
+        (
+            "https://www.tiktok.com/@ann/video/2",
+            5,
+            None,
+            None,
+            vec![page(2)],
+        ),
+        // A file that comes back empty is asked for again, and never by a
+        // browser.
+        (
+            "https://www.tiktok.com/@ann/video/3",
+            0,
+            Some("https://www.tiktok.com/@_/video/3"),
+            None,
+            vec![page(3), file("late"), file("late")],
+        ),
+        (
+            "https://www.tiktok.com/@ann/video/4",
+            5,
+            None,
+            None,
+            vec![
+                page(4),
+                file("lost"),
+                file("lost"),
+                file("lost"),
+                file("lost"),
+            ],
+        ),
+    ] {
+        let output = transcript(link, &["--json"]);
+        let text = stdout(&output);
+        assert_eq!(code(&output), leaves, "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        let document = document(&output);
+        let item = &document["items"][0];
+        assert_eq!(item["url"], link);
+        assert_eq!(item["read_from"].as_str(), from, "{item}");
+        assert_eq!(item["leads_to"].as_str(), to, "{item}");
+        if leaves == 0 {
+            assert_eq!(
+                (&item["channel"], &item["action"]),
+                (&"tiktok".into(), &"transcript".into())
+            );
+            assert_eq!(item["records"][0]["text"], "0:01 Hello & bye");
+        } else {
+            let silent = item["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("TikTok has no captions");
+            assert_eq!(silent, calls.len() == 1, "{item}");
+        }
+        assert_eq!(document["report"]["attempts"], calls.len(), "{text}");
+        assert_eq!(document["report"]["cost_credits"], calls.len() as f64);
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), calls, "{link}");
+    }
+
+    // The page and its file are both calls that a link may take.
+    let output = transcript("https://www.tiktok.com/@ann/video/1", &["--attempts", "1"]);
+    let said = stderr(&output);
+    assert_eq!(code(&output), 4, "{said}");
+    assert!(
+        said.contains("before the file that its page names"),
+        "{said}"
+    );
+    assert_eq!(seen.try_iter().count(), 1);
+    // What a browser shows of the page has none of it.
+    let output = transcript("https://www.tiktok.com/@ann/video/1", &["--ip", "mine"]);
+    let said = stderr(&output);
+    assert_eq!(code(&output), 2, "{said}");
+    assert!(said.contains("works without --ip mine"), "{said}");
+}
+
+/// Sites send their visitors out through an address that says where it goes,
+/// and that page is read without opening the one in between.
+#[test]
+fn reach_reads_the_page_that_a_way_out_goes_to() {
+    let (base, seen) = shared_links();
+    let post = "https://publish.x.com/oembed?omit_script=1&url=https%3A%2F%2Fx.com%2Fi%2Fstatus%2F20 http raw 600";
+    for (link, row, to, calls) in [
+        (
+            "https://l.facebook.com/l.php?h=AT0&u=https%3A%2F%2Fx.com%2Fann%2Fstatus%2F20",
+            "x post",
+            "https://x.com/ann/status/20",
+            vec![post],
+        ),
+        (
+            "https://www.youtube.com/redirect?q=https%3A%2F%2Fexample.org%2F",
+            "web read",
+            "https://example.org/",
+            vec!["https://example.org/ smart markdown 600"],
+        ),
+        // The page it goes to can be a link from an app's share button.
+        (
+            "https://www.google.com/url?q=https%3A%2F%2Fvm.tiktok.com%2Fvideo",
+            "tiktok video",
+            "https://www.tiktok.com/@/video/7?_r=1",
+            vec!["https://vm.tiktok.com/video http raw 0"],
+        ),
+    ] {
+        let output = run_against(&base, &["reach", "read", link, "--json"]);
+        let page = &document(&output)["items"][0];
+        assert_eq!(code(&output), 0, "{page}");
+        let read = format!("{} {}", page["channel"], page["action"]).replace('"', "");
+        assert_eq!(read, row, "{page}");
+        assert_eq!(
+            (&page["url"], &page["leads_to"]),
+            (&link.into(), &to.into())
+        );
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), calls, "{link}");
+    }
+    // A page that does not load says so, and where that is.
+    let link = "https://l.facebook.com/l.php?u=https%3A%2F%2Fx.com%2FNASA";
+    let output = run_against(&base, &["reach", "read", link]);
+    let said = stderr(&output);
+    assert_eq!(code(&output), 5, "{said}");
+    assert!(
+        said.contains("it leads to https://x.com/NASA, and x profile does not load"),
+        "{said}"
+    );
+    assert_eq!(seen.try_iter().count(), 0);
+}
+
+/// Some pages have nothing on them until a browser draws them, so a browser is
+/// asked for right away, and no stored copy is: it can be from before that. The
+/// browser waits for what the page shows last. What a caller types still wins. A
+/// page without its results is asked for once more. Xueqiu puts its sign-in form
+/// above the page, and that is left out.
+#[test]
+fn reach_opens_a_page_in_a_browser_where_the_table_says_so() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let age = &call["cache"]["maxAge"];
+        let wait = &call["wait_for"]["selector"];
+        let wait = match wait["timeout"]["secs"].as_u64() {
+            Some(seconds) => format!(" {} {seconds}s", wait["selector"]),
+            None => String::new(),
+        };
+        let _ = sender.send(format!("{}:{age}{wait}", call["request"]).replace('"', ""));
+        let page = if *age == 60_000 {
+            "T\n### Topics"
+        } else {
+            "T\n+86 +1\n![xueqiu_logo](https://a.example/b.png \"xueqiu_logo\")\n[#rust#](https://xueqiu.com/hashtag/rust)"
+        };
+        served(serde_json::json!({ "markdown": page }))
+    });
+    for (more, sent) in [
+        (&[][..], "browser:0 article 15s"),
+        (&["--mode", "smart"], "smart:600000 article 15s"),
+        (&["--mode", "http"], "http:600000"),
+        (
+            &["--max-age", "60"],
+            "browser:60000 article 15s browser:0 article 15s",
+        ),
+    ] {
+        let output = run_against(&base, &[&["reach", "xueqiu", "hot"][..], more].concat());
+        assert_eq!(code(&output), 0, "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            "T\n[#rust#](https://xueqiu.com/hashtag/rust)\n"
+        );
+        assert_eq!(seen.try_iter().collect::<Vec<_>>().join(" "), sent);
+    }
 }
 
 /// A slow link does not hold back the ones after it, and the answers still come

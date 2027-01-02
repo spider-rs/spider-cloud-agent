@@ -100,6 +100,8 @@ pub struct Failure {
     /// Whether the site turned the page away in a way that another try, made
     /// differently, can get past. A page that is not there is not this.
     pub blocked: bool,
+    /// Whether it was printed already, with the link it is about.
+    pub said: bool,
 }
 
 impl Failure {
@@ -111,6 +113,7 @@ impl Failure {
             cap: None,
             closed: false,
             blocked: false,
+            said: false,
         }
     }
 

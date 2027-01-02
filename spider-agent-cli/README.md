@@ -48,6 +48,9 @@ is always a `report`, which says what the run served, refused, and cost.
 buffers until the run ends. The shape does not change with how many results
 came back. `spider-agent schema` prints the whole record contract as JSON.
 
+Plain text has no record for a page that failed. When you give several links, each
+one that fails gets a line on stderr with its address and the reason.
+
 Exit codes:
 
 | code | meaning |

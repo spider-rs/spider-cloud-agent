@@ -47,8 +47,13 @@ impl Log {
     /// A failure. Printed whatever the flags say, because a caller who
     /// silenced progress did not silence what went wrong.
     pub fn failed(&self, message: impl AsRef<str>) {
-        line(message.as_ref());
+        failed(message);
     }
+}
+
+/// The same, for a place that has no flags to read.
+pub fn failed(message: impl AsRef<str>) {
+    line(message.as_ref());
 }
 
 /// How long an answer takes before the wait for it is worth a line. Most pages
