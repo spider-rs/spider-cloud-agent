@@ -395,7 +395,7 @@ mod tests {
 
     /// Every stop reason there is, so a test over them cannot quietly miss one
     /// that a later change adds.
-    const REASONS: [StopReason; 6] = [
+    const REASONS: [StopReason; 7] = [
         StopReason::Rejected {
             hint: Hint::Permanent,
         },
@@ -403,6 +403,7 @@ mod tests {
         StopReason::Budget(BudgetKind::Credits),
         StopReason::RetriesExhausted,
         StopReason::LadderExhausted,
+        StopReason::NoText,
         StopReason::Unhandled,
     ];
 

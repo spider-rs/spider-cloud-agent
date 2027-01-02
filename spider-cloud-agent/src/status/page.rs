@@ -41,7 +41,7 @@ impl PageStatus {
             // Two sites refuse a fetch with a status of their own: Bilibili with
             // 412, and LinkedIn with 999, which HTTP does not define.
             403 | 412 | 999 => PageClass::Blocked,
-            404 => PageClass::NotFound,
+            404 | 410 => PageClass::NotFound,
             429 => PageClass::TargetRateLimited,
             500..=599 => PageClass::ServerError,
             _ => PageClass::Other,
@@ -129,6 +129,7 @@ mod tests {
             (401, PageClass::NeedsLogin),
             (403, PageClass::Blocked),
             (404, PageClass::NotFound),
+            (410, PageClass::NotFound),
             (429, PageClass::TargetRateLimited),
             (500, PageClass::ServerError),
             (502, PageClass::ServerError),

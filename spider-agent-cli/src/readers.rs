@@ -10,6 +10,7 @@
 //! where it was is left out, and a page with none of them has no records. Every
 //! walk is bounded, because the page can be written by anyone.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 
 use serde::Deserialize;
@@ -25,6 +26,16 @@ const TRIES: usize = 8;
 /// The most of a long text a list keeps for a reader, in characters. The
 /// entry's own link reads the rest.
 const BRIEF: usize = 400;
+
+/// The longest name of a license, in characters. What is longer is its text.
+const NAMED: usize = 100;
+
+/// The most features of a package that are named.
+const LISTED: usize = 60;
+
+/// The most of one thing that the code in a notebook printed, in characters.
+/// What is longer is a log, and its two ends say the most.
+const PRINTED: usize = 5_000;
 
 /// How much of a video goes by before a transcript gives the time again, in
 /// seconds. It waits up to as long again for the end of a sentence.
@@ -79,6 +90,17 @@ impl Record {
         self.facts.is_empty()
     }
 
+    /// Whether it states a fact already.
+    pub fn has(&self, name: &str) -> bool {
+        self.facts.iter().any(|(fact, _)| fact == name)
+    }
+
+    /// The words of a fact.
+    pub fn text(&self, name: &str) -> Option<&str> {
+        let (_, value) = self.facts.iter().find(|(fact, _)| fact == name)?;
+        value.as_str()
+    }
+
     /// The record as an object, for a program.
     pub fn json(&self) -> Value {
         Value::Object(self.facts.iter().cloned().collect::<Map<String, Value>>())
@@ -109,6 +131,10 @@ impl Record {
             .iter()
             .map(|(name, value)| match value {
                 Value::String(text) => format!("{name}: {text}"),
+                Value::Array(list) if list.iter().all(Value::is_string) => {
+                    let said: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                    format!("{name}: {}", said.join("; "))
+                }
                 other => format!("{name}: {other}"),
             })
             .collect();
@@ -174,6 +200,51 @@ pub fn fact(name: &str, value: &Value) -> Option<Value> {
             seconds(Some(value)).or_else(written).map(Value::from)
         }
         "length" => clock(value).map(Value::from),
+        // Some packages have all the words of it there.
+        "license" => {
+            let whole = |text: &str| text.chars().count() > NAMED;
+            (!value.as_str().is_some_and(whole)).then(|| value.clone())
+        }
+        // An npm package can name it the way git does, or without its host when
+        // that is GitHub.
+        "repository" => value.as_str().map(|at| {
+            let at = at.strip_prefix("git+").unwrap_or(at);
+            let at = at.strip_suffix(".git").unwrap_or(at);
+            let short = at.strip_prefix("github:").unwrap_or(at);
+            let of_git = ["git://", "ssh://git@"];
+            Value::from(match of_git.iter().find_map(|git| at.strip_prefix(git)) {
+                Some(rest) => format!("https://{rest}"),
+                None if !short.contains(':') && short.matches('/').count() == 1 => {
+                    format!("https://github.com/{short}")
+                }
+                None => at.to_string(),
+            })
+        }),
+        // Names with a version or an address each, or a list of such lines. What
+        // only an extra of a package needs is left out.
+        "requires" | "peers" | "engines" | "links" => {
+            let line = |(name, of): (&String, &Value)| Some(format!("{name} {}", of.as_str()?));
+            let lines: Vec<String> = match value {
+                Value::Object(named) => named.iter().filter_map(line).collect(),
+                list => several(list)
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|one| !one.contains("extra =="))
+                    .map(str::to_string)
+                    .collect(),
+            };
+            (!lines.is_empty()).then(|| Value::from(lines))
+        }
+        "features" => {
+            let names: Vec<&str> = value.as_object()?.keys().map(String::as_str).collect();
+            let more = names.len().saturating_sub(LISTED);
+            let named = names.get(..LISTED).unwrap_or(&names).join(", ");
+            Some(Value::from(if more > 0 {
+                format!("{named} and {more} more")
+            } else {
+                named
+            }))
+        }
         _ => Some(value.clone()),
     }
 }
@@ -183,9 +254,11 @@ pub fn fact(name: &str, value: &Value) -> Option<Value> {
 #[serde(rename_all = "snake_case")]
 pub enum Reader {
     Bluesky,
+    DriveFolder,
     FacebookGroup,
     FacebookPage,
     FacebookPost,
+    Gist,
     Hackernews,
     InstagramPost,
     InstagramProfile,
@@ -217,9 +290,11 @@ impl Reader {
     pub fn read(self, page: &str, most: usize) -> Vec<Record> {
         let found = match self {
             Reader::Bluesky => bluesky(page, most),
+            Reader::DriveFolder => drive_folder(page, most),
             Reader::FacebookGroup => Some(facebook_group(page, most)),
             Reader::FacebookPage => facebook_page(page, most),
             Reader::FacebookPost => facebook_post(page).map(|one| vec![one]),
+            Reader::Gist => gist(page, most),
             Reader::Hackernews => Some(hackernews(page, most)),
             Reader::InstagramPost => instagram_post(page).map(|one| vec![one]),
             Reader::InstagramProfile => instagram_profile(page, most),
@@ -269,6 +344,24 @@ impl Reader {
     /// Whether what was asked for is in a file that the page names.
     pub fn names_a_file(self) -> bool {
         self == Reader::TiktokTranscript
+    }
+
+    /// Whether its page can leave out a file that it has.
+    pub fn leaves_out(self) -> bool {
+        self == Reader::Gist
+    }
+
+    /// The files that its page leaves out and that are worth asking for.
+    pub fn left_out(self, page: &str, most: usize) -> Vec<Url> {
+        if !self.leaves_out() {
+            return Vec::new();
+        }
+        let said = answer(page);
+        let shown = said.as_ref().and_then(|said| said.get("div")?.as_str());
+        let files = GistFile::all(shown.unwrap_or_default()).take(most);
+        let apart = files.filter(GistFile::is_apart);
+        let apart = apart.filter_map(|file| file.url?.parse().ok());
+        apart.take(PARTS).collect()
     }
 
     /// That file, and what the page itself says about the thing.
@@ -330,6 +423,486 @@ fn stated(page: &str, mark: &str, name: &str) -> Option<String> {
 pub fn answer(page: &str) -> Option<Value> {
     let bare = value(page).filter(|value| value.is_object() || value.is_array());
     bare.or_else(|| value(&decoded(inner(page, "<pre")?)))
+}
+
+/// A file as its site keeps it. A browser that opens one makes a page to show
+/// it, and then the file is what that page shows.
+pub fn file(page: &str) -> Cow<'_, str> {
+    let shown = || {
+        let made = "<html><head><meta name=\"color-scheme\" content=\"light dark\">";
+        let (_, shown) = page.strip_prefix(made)?.split_once("<pre")?;
+        let (_, shown) = shown.split_once('>')?;
+        shown.rsplit_once("</pre>").map(|(shown, _)| decoded(shown))
+    };
+    // A mark that some programs put at the start says only how it is written.
+    let bare = |text: &str| text.strip_prefix('\u{feff}').map(str::to_string);
+    match shown() {
+        Some(text) => Cow::Owned(bare(&text).unwrap_or(text)),
+        None => Cow::Borrowed(page.strip_prefix('\u{feff}').unwrap_or(page)),
+    }
+}
+
+/// Whether a file holds text, as far as its beginning says. Text in an old
+/// encoding can have a few marks in it that stand for nothing.
+pub fn is_text(file: &str) -> bool {
+    let (mut seen, mut odd) = (0, 0);
+    for one in file.chars().take(4_000) {
+        let plain = matches!(one, '\n' | '\r' | '\t' | '\u{c}' | '\u{1b}');
+        seen += 1;
+        if one == '\0' {
+            return false;
+        }
+        if one == char::REPLACEMENT_CHARACTER || (one.is_control() && !plain) {
+            odd += 1;
+        }
+    }
+    odd * 20 <= seen
+}
+
+/// The lines that a link to a file points to, as in `L10-L20`, `L10C1-L20C5` or
+/// GitLab's `L10-20`.
+pub fn lines(mark: &str) -> Option<(usize, usize)> {
+    let line = |part: &str| {
+        let number = part.split('C').next()?;
+        number.parse::<usize>().ok().filter(|line| *line > 0)
+    };
+    let mark = mark.strip_prefix('L')?;
+    let (from, to) = mark.split_once('-').unwrap_or((mark, mark));
+    let (from, to) = (line(from)?, line(to.strip_prefix('L').unwrap_or(to))?);
+    Some((from.min(to), from.max(to)))
+}
+
+/// A notebook as Markdown, and how many pictures were in it: its words, its
+/// code, and what the code printed. Another file is not one.
+///
+/// The file itself is JSON that holds each picture as text, and it can be ten
+/// times as long as what a person reads there.
+pub fn notebook(file: &str) -> Option<(String, usize)> {
+    // A file can be long, and one of these says so of itself.
+    if !file.trim_start().starts_with('{') || !file.contains("\"nbformat\"") {
+        return None;
+    }
+    let book: Value = serde_json::from_str(file).ok()?;
+    let cells = book.get("cells")?.as_array()?;
+    let named = |place: &str| book.pointer(place).and_then(Value::as_str);
+    let language = named("/metadata/language_info/name")
+        .or_else(|| named("/metadata/kernelspec/language"))
+        .or_else(|| named("/metadata/kernelspec/name"))
+        .map(|name| name.trim_end_matches(char::is_numeric))
+        .filter(|name| name.chars().all(|one| one.is_alphanumeric() || one == '+'))
+        .unwrap_or_default();
+    let (mut parts, mut pictures) = (Vec::new(), 0);
+    for cell in cells {
+        let source = joined(cell.get("source"));
+        let source = source.trim_matches('\n');
+        if cell.get("cell_type").and_then(Value::as_str) != Some("code") {
+            let (words, held) = pictureless(source);
+            let beside = cell.get("attachments").and_then(Value::as_object);
+            pictures += held + beside.map_or(0, Map::len);
+            parts.push(words);
+            continue;
+        }
+        if !source.trim().is_empty() {
+            parts.push(fenced(language, source));
+        }
+        let outputs = cell.get("outputs").and_then(Value::as_array);
+        for output in outputs.into_iter().flatten() {
+            pictures += usize::from(drawn(output));
+            let said = printed(output);
+            if !said.is_empty() {
+                parts.push(fenced("output", &said));
+            }
+        }
+    }
+    parts.retain(|part| !part.trim().is_empty());
+    Some((parts.join("\n\n"), pictures))
+}
+
+/// A text that a notebook keeps whole or as a list of its lines.
+fn joined(text: Option<&Value>) -> String {
+    match text {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(lines)) => lines.iter().filter_map(Value::as_str).collect(),
+        _ => String::new(),
+    }
+}
+
+/// Whether the code in a notebook answered with a picture or a chart.
+fn drawn(output: &Value) -> bool {
+    let kinds = output.get("data").and_then(Value::as_object);
+    let mut kinds = kinds.into_iter().flat_map(Map::keys);
+    kinds.any(|kind| kind.starts_with("image/") || kind.contains("plotly") || kind.contains("vega"))
+}
+
+/// What the code in a notebook answered, as far as it is words.
+fn printed(output: &Value) -> String {
+    let data = |kind: &str| joined(output.get("data").and_then(|data| data.get(kind)));
+    let bare = data("text/plain");
+    let mut said = vec![joined(output.get("text")), data("text/markdown")];
+    if let Some(name) = output.get("ename").and_then(Value::as_str) {
+        said.push(format!("{name}: {}", joined(output.get("evalue"))));
+    }
+    // Some answers have only a name in words, such as `<IPython.core.display.HTML
+    // object>`, and what they show is there in another kind.
+    if bare.is_empty() || (bare.starts_with('<') && bare.ends_with('>')) {
+        said.extend([plain(&data("text/html"), false), data("text/latex")]);
+    }
+    said.push(bare);
+    let said = said.into_iter().find(|one| !one.trim().is_empty());
+    ends(settled(&said.unwrap_or_default()).trim_matches('\n'))
+}
+
+/// What a terminal shows of a text that goes back over its own line, as a
+/// progress bar does, and without its colors.
+fn settled(text: &str) -> String {
+    if !text.contains(['\r', '\u{8}', '\u{1b}']) {
+        return text.to_string();
+    }
+    let line = |line: &str| {
+        let mut shown: Vec<char> = Vec::new();
+        let mut at = 0_usize;
+        let mut rest = line.chars();
+        while let Some(one) = rest.next() {
+            match one {
+                '\r' => at = 0,
+                '\u{8}' => at = at.saturating_sub(1),
+                '\u{1b}' => {
+                    // A color goes on to the first letter after this.
+                    if rest.as_str().starts_with('[') {
+                        rest.find(char::is_ascii_alphabetic);
+                    }
+                }
+                _ => {
+                    match shown.get_mut(at) {
+                        Some(place) => *place = one,
+                        None => shown.push(one),
+                    }
+                    at += 1;
+                }
+            }
+        }
+        shown.into_iter().collect::<String>()
+    };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// A text, or the two ends of a long one.
+fn ends(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= PRINTED {
+        return text.to_string();
+    }
+    let place = |letter: usize| text.char_indices().nth(letter).map_or(0, |(at, _)| at);
+    let head = text.get(..place(PRINTED * 3 / 5)).unwrap_or_default();
+    let tail = text
+        .get(place(count - PRINTED * 3 / 10)..)
+        .unwrap_or_default();
+    // Each end keeps whole lines, when it has more than one.
+    let head = head.rsplit_once('\n').map_or(head, |(head, _)| head);
+    let tail = tail.split_once('\n').map_or(tail, |(_, tail)| tail);
+    let left = count - head.chars().count() - tail.chars().count();
+    format!("{head}\n[{left} characters left out]\n{tail}")
+}
+
+/// Code, or what it printed, between marks that are longer than any in it.
+fn fenced(kind: &str, text: &str) -> String {
+    let longest = text.split(|one| one != '`').map(str::len).max();
+    let mark = "`".repeat(longest.unwrap_or_default().max(2) + 1);
+    format!("{mark}{kind}\n{text}\n{mark}")
+}
+
+/// A text without the pictures that are in it as text, and how many those are.
+fn pictureless(text: &str) -> (String, usize) {
+    const MARK: &str = "data:image/";
+    let mut pieces = text.split(MARK);
+    let mut out = pieces.next().unwrap_or_default().to_string();
+    let mut count = 0;
+    for piece in pieces {
+        // One ends with the link or the tag that it is in, and what is shorter
+        // than any picture is only a word about them.
+        let end = piece.find([')', '>', '"', '\'', ' ', '\n']);
+        let end = end.unwrap_or(piece.len());
+        if end > 100 {
+            count += 1;
+            out.push_str(piece.get(end..).unwrap_or_default());
+        } else {
+            out.push_str(MARK);
+            out.push_str(piece);
+        }
+    }
+    (out, count)
+}
+
+/// What to put after a file that its site shows the first megabyte of.
+const CUT: &str = "...[the rest is left out here, and the url has all of it]";
+
+/// A gist, as its site gives it to other pages to show: what it is about, and
+/// then each of its files. One that is shown as a table, as a picture, by
+/// another site or not at all has no text in it.
+fn gist(page: &str, most: usize) -> Option<Vec<Record>> {
+    let said = answer(page)?;
+    let shown = said.get("div")?.as_str()?;
+    let about = Record::default()
+        .with("about", said.get("description").cloned())
+        .with("author", said.get("owner").cloned())
+        .with(
+            "posted",
+            said.get("created_at").and_then(|at| fact("posted", at)),
+        );
+    let files = GistFile::all(shown).map(|file| {
+        // Code has an element for each line, and a document is drawn.
+        let code: Vec<&str> = file
+            .shown
+            .split(LINE)
+            .skip(1)
+            .filter_map(|line| line.split_once('>')?.1.split_once("</td>"))
+            .map(|(line, _)| line.trim_end_matches('\n'))
+            .collect();
+        let mut text = if code.is_empty() {
+            inner(file.shown, "<article").map(marked)
+        } else {
+            Some(plain(&format!("<pre>{}</pre>", code.join("\n")), false))
+        };
+        if file.shown.contains("class=\"render-notice") {
+            text = text.map(|text| format!("{text}\n{CUT}"));
+        }
+        Record::default()
+            .with("file", file.name)
+            .with("url", file.url)
+            .with("text", text)
+    });
+    Some(std::iter::once(about).chain(files.take(most)).collect())
+}
+
+/// What a line of code starts with on the page of a gist, up to the end of its
+/// tag.
+const LINE: &str = "blob-code-inner js-file-line\"";
+
+/// A file on the page of a gist.
+struct GistFile<'a> {
+    name: Option<String>,
+    url: Option<String>,
+    /// What the page has of it.
+    shown: &'a str,
+}
+
+impl GistFile<'_> {
+    fn all(page: &str) -> impl Iterator<Item = GistFile<'_>> {
+        page.split("class=\"gist-file\"").skip(1).map(|shown| {
+            // The address of the file itself comes before the one of its place
+            // in the gist, which has its name for its words.
+            let of = |mark: &str| {
+                let mut links = shown.rsplit("<a href=\"");
+                links.find(|link| link.split('"').next().is_some_and(|at| at.contains(mark)))
+            };
+            let name = of("#file-").and_then(|link| link.split_once('>')?.1.split_once('<'));
+            let address = of("/raw/").and_then(|link| link.split('"').next());
+            GistFile {
+                name: name.map(|(name, _)| decoded(name.trim())),
+                url: address.map(decoded),
+                shown,
+            }
+        })
+    }
+
+    /// Whether it is a table or a notebook, whose text is not on the page. A
+    /// map or a picture has none to read, and a file that the page calls too
+    /// big can be of any size.
+    fn is_apart(&self) -> bool {
+        let named = self.name.as_ref();
+        let book = named.is_some_and(|name| name.to_ascii_lowercase().ends_with(".ipynb"));
+        let table = self.shown.contains("class=\"js-csv-data");
+        (book || table) && !self.shown.contains(LINE)
+    }
+}
+
+/// How many such files of a gist are asked for. Each one takes a call.
+const PARTS: usize = 4;
+
+/// Put what is in the files that a page leaves out in the records it has of
+/// them, and say what is not there as it is in the file.
+pub fn completed(records: &mut [Record], parts: &[(Url, String)]) -> Option<String> {
+    let (mut books, mut pictures, mut bare) = (0, 0, 0);
+    for one in records.iter_mut().filter(|one| one.has("file")) {
+        if one.has("text") {
+            continue;
+        }
+        let at = one.url();
+        let Some((_, text)) = parts.iter().find(|(part, _)| Some(part) == at.as_ref()) else {
+            bare += 1;
+            continue;
+        };
+        let text = file(text);
+        let text = match notebook(&text) {
+            Some((text, without)) => {
+                (books, pictures) = (books + 1, pictures + without);
+                text
+            }
+            None => text.into_owned(),
+        };
+        *one = std::mem::take(one).with("text", Some(text));
+    }
+    let without = match pictures {
+        0 => String::new(),
+        1 => ", without its picture".to_string(),
+        many => format!(", without its {many} pictures"),
+    };
+    let book = (books > 0).then(|| format!("What is in a notebook is given as Markdown{without}."));
+    let bare = match bare {
+        0 => None,
+        1 => Some("One of the files has no text here.".to_string()),
+        many => Some(format!("{many} of the files have no text here.")),
+    };
+    let said: Vec<String> = book.into_iter().chain(bare).collect();
+    (!said.is_empty()).then(|| format!("{} The url of a file has the file itself.", said.join(" ")))
+}
+
+/// A file in Google Drive, as the page that shows it describes it.
+pub struct DriveFile {
+    name: String,
+    /// Its type, such as `application/pdf`.
+    kind: String,
+    /// Where Google hands it over.
+    at: Url,
+}
+
+/// The editor that Google has for a file made in an Office program, by what its
+/// type has in it.
+const OFFICE: [(&str, &str); 6] = [
+    ("msword", "document"),
+    ("wordprocessingml", "document"),
+    ("ms-excel", "spreadsheets"),
+    ("spreadsheetml", "spreadsheets"),
+    ("ms-powerpoint", "presentation"),
+    ("presentationml", "presentation"),
+];
+
+/// What is in the type of a file with text in it, or at the end of its name.
+const TEXTS: [&str; 24] = [
+    "csv",
+    "htm",
+    "html",
+    "ipynb",
+    "javascript",
+    "js",
+    "json",
+    "jsonl",
+    "log",
+    "md",
+    "pdf",
+    "py",
+    "sh",
+    "sql",
+    "srt",
+    "subrip",
+    "tex",
+    "toml",
+    "ts",
+    "tsv",
+    "txt",
+    "vtt",
+    "xml",
+    "yaml",
+];
+
+impl DriveFile {
+    /// The file that a page of Google Drive shows.
+    ///
+    /// The page has a list with what Google knows of it and no names for that,
+    /// so each thing is told by how it is written.
+    pub fn shown(page: &str) -> Option<DriveFile> {
+        let (_, about) = page.split_once("itemJson: ")?;
+        let about = value(about)?;
+        let mut said = about.as_array()?.iter().filter_map(Value::as_str);
+        let name = said.next()?;
+        let typed = |one: &str| {
+            let fits = |one: char| one.is_ascii_alphanumeric() || matches!(one, '.' | '+' | '-');
+            let parts = one.split_once('/');
+            parts.is_some_and(|(group, form)| !group.is_empty() && form.chars().all(fits))
+        };
+        let (mut kind, mut at) = (None, None);
+        for one in said {
+            if one.contains("export=download") {
+                at = Url::parse(one).ok();
+            } else if kind.is_none() && typed(one) {
+                kind = Some(one);
+            }
+        }
+        Some(DriveFile {
+            name: name.to_string(),
+            kind: kind?.to_string(),
+            at: at?,
+        })
+    }
+
+    /// The address that its text is read from: the one in Google's own editor,
+    /// or that of the file with its name after the `#`.
+    pub fn text_at(&self) -> Option<Url> {
+        let mut office = OFFICE.iter().filter(|(kind, _)| self.kind.contains(kind));
+        if let Some((_, editor)) = office.next() {
+            let (_, id) = self.at.query_pairs().find(|(name, _)| name == "id")?;
+            return Url::parse(&format!("https://docs.google.com/{editor}/d/{id}/edit")).ok();
+        }
+        let (group, form) = self.kind.split_once('/')?;
+        let end = self.name.rsplit('.').next().unwrap_or_default();
+        let end = end.to_ascii_lowercase();
+        let mut parts = form.split(['+', '-', '.']).chain([end.as_str()]);
+        let drawn = matches!(group, "image" | "audio" | "video");
+        let text = group == "text" || (!drawn && parts.any(|part| TEXTS.contains(&part)));
+        // Not every one is named for what it is.
+        let pdf = form == "pdf" && end != "pdf";
+        let name = format!("{}{}", self.name, if pdf { ".pdf" } else { "" });
+        text.then(|| {
+            let mut at = self.at.clone();
+            at.set_fragment(Some(&name));
+            at
+        })
+    }
+
+    /// What to say about one without text.
+    pub fn no_text(&self) -> String {
+        format!(
+            "there is no text to read in {}, which is {}",
+            self.name, self.kind
+        )
+    }
+}
+
+/// Google's own list of what is in a folder of Google Drive.
+fn drive_folder(page: &str, most: usize) -> Option<Vec<Record>> {
+    let (head, list) = page.split_once("class=\"flip-entries\"")?;
+    let shown = |html: &str, mark: &str| inner(html, mark).map(|name| plain(name, false));
+    let entries = list.split("class=\"flip-entry\"").skip(1);
+    let folder = Record::default()
+        .with("name", shown(head, "<title"))
+        .with("files", Some(entries.clone().count()));
+    let files = entries.take(most).map(|one| {
+        let day = shown(one, "class=\"flip-entry-last-modified\"");
+        let link = attr(one, "href").map(|link| {
+            let bare = link.strip_suffix("?usp=drive_web").unwrap_or(&link);
+            bare.to_string()
+        });
+        Record::default()
+            .with("title", shown(one, "class=\"flip-entry-title\""))
+            .with("updated", day.as_deref().and_then(short_day))
+            .with("url", link)
+    });
+    Some(std::iter::once(folder).chain(files).collect())
+}
+
+/// A day as Google writes it in English, such as 6/26/19 for the 26th of June.
+/// A file that changed today has a time there.
+fn short_day(text: &str) -> Option<String> {
+    let parts: Vec<u32> = text
+        .split('/')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [month @ 1..=12, day @ 1..=31, year @ 0..=99] => {
+            Some(format!("20{year:02}-{month:02}-{day:02}"))
+        }
+        _ => None,
+    }
 }
 
 /// What Bluesky's own service says: a profile, or the posts in a feed, in a
@@ -2335,6 +2908,32 @@ fn attr(page: &str, name: &str) -> Option<String> {
     Some(decoded(value))
 }
 
+/// A piece of a page as text, with Markdown's marks for its headings and its
+/// code. Some sites keep a readme that way.
+pub fn marked(html: &str) -> String {
+    let mut pieces = html.split('<');
+    let mut page = pieces.next().unwrap_or_default().to_string();
+    for piece in pieces {
+        let Some((head, words)) = piece.split_once('>') else {
+            page.push('<');
+            page.push_str(piece);
+            continue;
+        };
+        let name = tag_name(head);
+        let level = name.strip_prefix('h').and_then(|level| level.parse().ok());
+        let (mut before, mut after) = ("", String::new());
+        match (name.as_str(), head.starts_with('/')) {
+            ("pre", false) => after.push_str("```\n"),
+            ("pre", true) if page.ends_with("\n</code>") => before = "```",
+            ("pre", true) => before = "\n```",
+            (_, false) => after.extend(level.map(|level: usize| "#".repeat(level) + " ")),
+            _ => {}
+        }
+        page.push_str(&format!("{before}<{head}>{after}{words}"));
+    }
+    plain(&page, true)
+}
+
 /// Markup as text, with a line where the markup makes one.
 ///
 /// With `links`, a link whose words do not give its address has it after them,
@@ -2947,6 +3546,531 @@ mod tests {
         assert_eq!(posts[0].json()["upvotes"], 7);
         assert_eq!(posts[0].json()["kind"], "gallery");
         assert_eq!(Reader::RedditPosts.read(&page, 1).len(), 1);
+    }
+
+    /// A file of code has an element for each line, and a document is drawn.
+    #[test]
+    fn a_gist_gives_each_of_its_files() {
+        let link = |place: &str, name: &str| {
+            format!(
+                "<div class=\"gist-meta\"><a href=\"https://gist.github.com/ann/12/raw/ab/{name}\" style=\"float:right\">view raw</a><a href=\"https://gist.github.com/ann/12#file-{place}\">{name}</a> hosted by <a href=\"https://github.com\">GitHub</a></div>"
+            )
+        };
+        let line = |at: u32, words: &str| {
+            format!(
+                "<tr><td id=\"file-a-rs-L{at}\" class=\"blob-num js-line-number\" data-line-number=\"{at}\"></td>\n<td id=\"file-a-rs-LC{at}\" class=\"blob-code blob-code-inner js-file-line\">{words}</td></tr>\n"
+            )
+        };
+        let code = format!(
+            "<div class=\"gist-file\"><table>{}{}{}{}</table>{}</div>",
+            line(1, "fn <span class=\"pl-en\">a</span>(b: &amp;str) {"),
+            line(2, "    b"),
+            line(3, "\n"),
+            line(4, "}"),
+            link("a-rs", "a.rs")
+        );
+        let drawn = format!(
+            "<div class=\"gist-file\"><article class=\"markdown-body\" itemprop=\"text\"><h1>T</h1><ul><li>One</li></ul></article>{}</div>",
+            link("read-me", "Read me.md")
+        );
+        let said = json!({
+            "description": "D", "owner": "ann", "created_at": "2014-02-23T00:02:44.000Z",
+            "div": format!("<div class=\"gist\">{code}{drawn}</div>"),
+        });
+        assert_eq!(
+            read(Reader::Gist, &said.to_string()),
+            [
+                json!({ "about": "D", "author": "ann", "posted": "2014-02-23T00:02:44Z" }),
+                json!({
+                    "file": "a.rs", "url": "https://gist.github.com/ann/12/raw/ab/a.rs",
+                    "text": "fn a(b: &str) {\n    b\n\n}",
+                }),
+                json!({
+                    "file": "Read me.md", "url": "https://gist.github.com/ann/12/raw/ab/Read me.md",
+                    "text": "# T\n\n- One",
+                }),
+            ]
+        );
+        assert!(read(Reader::Gist, r#"{"error":"Not Found"}"#).is_empty());
+    }
+
+    /// What GitHub shows of a file that is not code and not a document, as on
+    /// 2027-01-02. What it says in place of a notebook is not in the notebook.
+    fn gist_of(files: &[(&str, &str)]) -> String {
+        let shown: String = files
+            .iter()
+            .map(|(name, shown)| {
+                format!(
+                    "<div class=\"gist-file\" translate=\"no\"><div itemprop=\"text\" class=\"Box-body p-0 blob-wrapper data\">{shown}</div><div class=\"gist-meta\"><a href=\"https://gist.github.com/ann/12/raw/ab/{name}\" style=\"float:right\">view raw</a><a href=\"https://gist.github.com/ann/12#file-a\">{name}</a></div></div>"
+                )
+            })
+            .collect();
+        json!({ "description": "D", "owner": "ann", "div": shown }).to_string()
+    }
+
+    const VIEWER: &str = "<div class=\"render-wrapper \"><span class=\"sr-only\">Loading</span><div class=\"render-viewer-error\">Sorry, something went wrong. <a href=\"https://gist.github.com/ann/12.json\">Reload?</a></div><div class=\"render-viewer-fatal\">Sorry, we cannot display this file.</div><iframe class=\"render-viewer \">Viewer requires iframe.</iframe></div>";
+    const TABLE: &str = "<input aria-label=\"Search this file\"><div class=\"markdown-body\"><table class=\"js-csv-data csv-data\"><tr id=\"file-a-LC1\" class=\"js-file-line\"><td id=\"file-a-L1\" class=\"blob-num\" data-line-number=\"1\"></td><th>x</th><th>y</th></tr></table></div>";
+    const BIG: &str = "<div class=\"text-center\"><a href=\"https://gist.github.com/ann/12/raw/ab/a.csv\">View raw</a><p>(Sorry about that, but we can\u{2019}t show files that are this big right now.)</p></div>";
+    const PICTURE: &str = "<div class=\"text-center\"><span class=\"border-wrap\"><img src=\"https://gist.github.com/ann/12/raw/ab/c.png\" alt=\"c.png\"></span></div>";
+    const LINES: &str = "<table><tr><td class=\"blob-num js-blob-rnum\" data-line-number=\"1\"></td><td class=\"blob-code blob-code-inner js-file-line\">let a = 1;</td></tr></table>";
+
+    #[test]
+    fn a_gist_has_no_text_of_what_is_not_shown_in_it() {
+        let page = gist_of(&[
+            ("a.ipynb", VIEWER),
+            ("b.csv", TABLE),
+            ("c.png", PICTURE),
+            ("d.js", LINES),
+        ]);
+        let files = read(Reader::Gist, &page);
+        let text: Vec<_> = files
+            .iter()
+            .skip(1)
+            .map(|one| one["text"].as_str())
+            .collect();
+        assert_eq!(text, [None, None, None, Some("let a = 1;")]);
+
+        // Only a table and a notebook are worth a call, and only so many of them.
+        let apart = |page: &str, most: usize| -> Vec<String> {
+            let files = Reader::Gist.left_out(page, most);
+            files.iter().map(Url::to_string).collect()
+        };
+        let at = |name: &str| format!("https://gist.github.com/ann/12/raw/ab/{name}");
+        assert_eq!(apart(&page, 9), [at("a.ipynb"), at("b.csv")]);
+        assert_eq!(apart(&page, 1), [at("a.ipynb")]);
+        let names = ["a.IPYNB", "b.tsv", "c.ipynb", "d.csv", "e.ipynb"];
+        let many: Vec<_> = names.iter().map(|name| (*name, TABLE)).collect();
+        let first: Vec<String> = names.iter().take(4).map(|name| at(name)).collect();
+        assert_eq!(apart(&gist_of(&many), 9), first);
+        for (name, shown) in [
+            ("a.json", VIEWER),
+            ("a.py", TABLE.replace("js-csv-data", "a").as_str()),
+            ("a.csv", BIG),
+            ("a.svg", PICTURE),
+            ("a.csv", LINES),
+            ("a.ipynb", LINES),
+        ] {
+            assert!(apart(&gist_of(&[(name, shown)]), 9).is_empty(), "{name}");
+        }
+        assert_eq!(apart(&gist_of(&[("a.ipynb", BIG)]), 9), [at("a.ipynb")]);
+        assert_eq!(apart(&gist_of(&[("a.IPYNB", VIEWER)]), 9), [at("a.IPYNB")]);
+        assert!(Reader::YoutubeVideo.left_out(&page, 9).is_empty());
+    }
+
+    /// What Google Drive's page for a file has in it, among much else.
+    fn on_drive(name: &str, kind: &str) -> String {
+        let about = json!([
+            null,
+            name,
+            "https://drive.google.com/drive-viewer/A\u{3d}s1600",
+            null,
+            "https://drive.google.com/viewer/upload?ds=A",
+            null,
+            kind,
+            6,
+            "ann@example.org",
+            "https://drive.google.com/file/d/A1/view",
+            "https://drive.usercontent.google.com/uc?id=A1&export=download",
+            [null, null, "518522"],
+            name.rsplit('.').next(),
+        ]);
+        format!("<title>{name} - Google Drive</title><script>var a = {{configJson: [], itemJson: {about}}};</script>")
+    }
+
+    /// The kind of a file says where its text is, and its name says little.
+    #[test]
+    fn a_file_in_google_drive_says_where_its_text_is() {
+        let office = "application/vnd.openxmlformats-officedocument";
+        let word = format!("{office}.wordprocessingml.document");
+        let excel = format!("{office}.spreadsheetml.sheet");
+        let slides = format!("{office}.presentationml.presentation");
+        let file = |name: &str| {
+            format!("https://drive.usercontent.google.com/uc?id=A1&export=download#{name}")
+        };
+        let editor = |kind: &str| format!("https://docs.google.com/{kind}/d/A1/edit");
+        for (name, kind, want) in [
+            ("a b.pdf", "application/pdf", file("a%20b.pdf")),
+            ("A.PDF", "application/pdf", file("A.PDF")),
+            ("a/b.epub", "application/pdf", file("a/b.epub.pdf")),
+            ("a.1/2", "application/pdf", file("a.1/2.pdf")),
+            ("a", "application/pdf", file("a.pdf")),
+            ("a.csv", "text/csv", file("a.csv")),
+            ("a", "text/x-rust", file("a")),
+            ("a", "application/ld+json", file("a")),
+            ("a", "application/x-ipynb+json", file("a")),
+            ("a", "application/x-yaml", file("a")),
+            ("a.IPYNB", "application/octet-stream", file("a.IPYNB")),
+            ("a.docx", word.as_str(), editor("document")),
+            ("a.doc", "application/msword", editor("document")),
+            ("a.xlsx", excel.as_str(), editor("spreadsheets")),
+            ("a.xls", "application/vnd.ms-excel", editor("spreadsheets")),
+            ("a.pptx", slides.as_str(), editor("presentation")),
+            (
+                "a.ppt",
+                "application/vnd.ms-powerpoint",
+                editor("presentation"),
+            ),
+        ] {
+            let found = DriveFile::shown(&on_drive(name, kind)).unwrap();
+            let at = found.text_at().map(String::from);
+            assert_eq!(at, Some(want), "{name} {kind}");
+        }
+        for (name, kind) in [
+            ("a.zip", "application/x-zip-compressed"),
+            ("a", "application/octet-stream"),
+            ("json", "image/png"),
+            ("a.svg", "image/svg+xml"),
+            ("a.ts", "video/mp2t"),
+            ("a.txt", "audio/mpeg"),
+        ] {
+            let found = DriveFile::shown(&on_drive(name, kind)).unwrap();
+            assert!(found.text_at().is_none(), "{name} {kind}");
+            let said = format!("there is no text to read in {name}, which is {kind}");
+            assert_eq!(found.no_text(), said);
+        }
+        // Without its type or its address there is nothing to go by.
+        let page = on_drive("a.pdf", "application/pdf");
+        for gone in ["application/pdf", "export=download", "itemJson"] {
+            assert!(
+                DriveFile::shown(&page.replace(gone, "b")).is_none(),
+                "{gone}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_in_google_drive_lists_what_is_in_it() {
+        let entry = |name: &str, link: &str, day: &str| {
+            format!("<div class=\"flip-entry\" id=\"entry-A1\" tabindex=\"0\" role=\"link\"><div class=\"flip-entry-info\"><a href=\"{link}\" target=\"_blank\"><div class=\"flip-entry-visual\"><img src=\"https://lh3.example/a\" alt=\"PDF\"/></div><div class=\"flip-entry-title\">{name}</div></a></div><div class=\"flip-entry-last-modified\"><div>{day}</div></div></div>")
+        };
+        let of = |entries: &[String]| {
+            let entries = entries.concat();
+            format!("<html><head><title>A &amp; B</title></head><body><div class=\"flip-list-last-modified-header\">LAST MODIFIED</div><div class=\"flip-entries\">{entries}</div></body></html>")
+        };
+        let file = "https://drive.google.com/file/d/A1/view?usp=drive_web";
+        let page = of(&[
+            entry("a &amp; b.pdf", file, "6/3/19"),
+            entry("c", &format!("{file}&amp;resourcekey=0-d"), "12/31/26"),
+            entry("d", "https://drive.google.com/drive/folders/A2", "3:14 PM"),
+            entry(
+                "e",
+                "https://docs.google.com/document/d/A3/edit?usp=drive_web",
+                "31.12.26",
+            ),
+        ]);
+        let bare = "https://drive.google.com/file/d/A1/view";
+        assert_eq!(
+            read(Reader::DriveFolder, &page),
+            [
+                json!({ "name": "A & B", "files": 4 }),
+                json!({ "title": "a & b.pdf", "updated": "2019-06-03", "url": bare }),
+                json!({ "title": "c", "updated": "2026-12-31", "url": format!("{bare}?usp=drive_web&resourcekey=0-d") }),
+                json!({ "title": "d", "url": "https://drive.google.com/drive/folders/A2" }),
+                json!({ "title": "e", "url": "https://docs.google.com/document/d/A3/edit" }),
+            ]
+        );
+        // The cap is on what is listed, and the folder says how much there is.
+        let some = Reader::DriveFolder.read(&page, 1);
+        assert_eq!(some.len(), 2);
+        assert_eq!(some.first().unwrap().json()["files"], 4);
+        assert_eq!(
+            read(Reader::DriveFolder, &of(&[])),
+            [json!({ "name": "A & B", "files": 0 })]
+        );
+        assert!(read(Reader::DriveFolder, "<title>Error 500</title>").is_empty());
+        for day in [
+            "13/1/26", "1/32/26", "1/1/2026", "1/1", "1/1/26/1", "a/1/26", "",
+        ] {
+            assert_eq!(short_day(day), None, "{day}");
+        }
+    }
+
+    /// GitHub shows the first megabyte of a file there and says so above it.
+    #[test]
+    fn a_gist_says_when_a_file_goes_on() {
+        let cut = format!("{LINES}<div class=\"render-notice\">This file has been truncated, but you can <a href=\"https://gist.github.com/ann/12/raw/ab/a.txt\">view the full file</a>.</div>");
+        let files = read(Reader::Gist, &gist_of(&[("a.txt", &cut)]));
+        assert_eq!(
+            files[1]["text"],
+            "let a = 1;\n...[the rest is left out here, and the url has all of it]"
+        );
+    }
+
+    #[test]
+    fn a_file_that_a_page_leaves_out_is_put_in_its_place() {
+        let book = |pictures: usize| {
+            let output = json!({ "output_type": "display_data", "data": { "image/png": "aWk=" } });
+            json!({
+                "nbformat": 4, "metadata": { "language_info": { "name": "python" } },
+                "cells": [{ "cell_type": "code", "source": "a()", "outputs": vec![output; pictures] }],
+            })
+            .to_string()
+        };
+        let part = |name: &str, text: String| {
+            let at = format!("https://gist.github.com/ann/12/raw/ab/{name}");
+            (at.parse::<Url>().unwrap(), text)
+        };
+        let filled = |files: &[(&str, &str)], parts: &[(Url, String)]| {
+            let mut found = Reader::Gist.read(&gist_of(files), 9);
+            let said = completed(&mut found, parts);
+            let text = found
+                .iter()
+                .skip(1)
+                .map(|one| one.text("text").map(str::to_string));
+            (text.collect::<Vec<_>>(), said)
+        };
+        let code = Some("```python\na()\n```".to_string());
+        let own = " The url of a file has the file itself.";
+        let (b, d) = (("b.csv", TABLE), ("d.js", LINES));
+        // Each goes where it belongs, whatever came first.
+        let (text, said) = filled(
+            &[("a.ipynb", VIEWER), b, d],
+            &[
+                part("b.csv", "\u{feff}x,y\n1,2\n".into()),
+                part("a.ipynb", book(0)),
+            ],
+        );
+        let line = Some("let a = 1;".to_string());
+        assert_eq!(text, [code.clone(), Some("x,y\n1,2".into()), line.clone()]);
+        let given = "What is in a notebook is given as Markdown";
+        assert_eq!(said, Some(format!("{given}.{own}")));
+
+        for (pictures, without) in [
+            (1, ", without its picture"),
+            (3, ", without its 3 pictures"),
+        ] {
+            let (text, said) = filled(&[("a.ipynb", VIEWER)], &[part("a.ipynb", book(pictures))]);
+            assert_eq!(text, std::slice::from_ref(&code));
+            assert_eq!(said, Some(format!("{given}{without}.{own}")));
+        }
+        // One that did not come, and a picture, say so.
+        let (text, said) = filled(&[b, d], &[]);
+        assert_eq!(text, [None, line.clone()]);
+        assert_eq!(
+            said,
+            Some(format!("One of the files has no text here.{own}"))
+        );
+        let (_, said) = filled(
+            &[b, ("c.png", PICTURE), ("a.ipynb", VIEWER)],
+            &[part("a.ipynb", book(0))],
+        );
+        assert_eq!(
+            said,
+            Some(format!("{given}. 2 of the files have no text here.{own}"))
+        );
+        // Nothing is said of a gist whose page has all of it.
+        assert_eq!(
+            filled(&[d], &[part("d.js", "other".into())]),
+            (vec![line], None)
+        );
+    }
+
+    #[test]
+    fn a_readme_kept_as_a_page_has_markdowns_marks() {
+        let html = "<h1 id=\"a\">A<a href=\"#a\" aria-label=\"Link\"></a></h1>\n<p>One <a href=\"https://b.example/\">two</a>.</p>\n<h2>C</h2><pre><code class=\"language-rust\">let a = &lt;B&gt;::c();\n    d();\n</code></pre><hr><pre>e</pre><header>f</header>";
+        assert_eq!(
+            marked(html),
+            "# A\n\nOne two (https://b.example/).\n\n## C\n\n```\nlet a = <B>::c();\n    d();\n```\n\n```\ne\n```\n\nf"
+        );
+        assert_eq!(marked("a < b"), "a");
+    }
+
+    /// A file comes as it is, and a browser that opens one shows it on a page.
+    #[test]
+    fn a_file_is_told_from_the_page_that_shows_it() {
+        let shown = "<html><head><meta name=\"color-scheme\" content=\"light dark\"></head><body><pre style=\"white-space: pre-wrap;\">a &lt;b&gt; &amp;amp;\n  c</pre></body></html>";
+        assert_eq!(file(shown), "a <b> &amp;\n  c");
+        for whole in ["a <b>\n  c\n", "<html><body><pre>a</pre></body></html>", ""] {
+            assert_eq!(file(whole), whole);
+        }
+        assert_eq!(file("\u{feff}a"), "a");
+        for (held, is) in [
+            ("fn a() {}\n\t\u{1b}[0m", true),
+            ("", true),
+            // One letter of another encoding in a line of words.
+            ("Caf\u{fffd} is a word for a place to drink", true),
+            ("\u{fffd}PNG\r\n\u{1a}\n\u{fffd}\u{1}", false),
+            ("PK\u{3}\u{4}\0\0", false),
+        ] {
+            assert_eq!(is_text(held), is, "{held:?}");
+        }
+        assert!(!is_text(&format!("{}\0", "a".repeat(100))));
+    }
+
+    #[test]
+    fn a_link_to_a_file_can_point_to_some_of_its_lines() {
+        for (mark, said) in [
+            ("L10-L20", Some((10, 20))),
+            ("L20-L10", Some((10, 20))),
+            ("L7", Some((7, 7))),
+            ("L10C1-L20C5", Some((10, 20))),
+            ("L10-20", Some((10, 20))),
+            ("L0", None),
+            ("L10-", None),
+            ("10-20", None),
+            ("readme", None),
+            ("LICENSE-Lines", None),
+            ("", None),
+        ] {
+            assert_eq!(lines(mark), said, "{mark}");
+        }
+    }
+
+    /// A notebook is read as what a person sees in it, and its pictures are
+    /// counted.
+    #[test]
+    fn a_notebook_is_read_as_its_words_its_code_and_its_answers() {
+        let picture = "A".repeat(200);
+        let table = "<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>";
+        let html = "<IPython.core.display.HTML object>";
+        let book = json!({
+            "nbformat": 4,
+            "metadata": { "kernelspec": { "name": "python3" } },
+            "cells": [
+                {
+                    "cell_type": "markdown",
+                    "source": ["# T\n", format!("![p](data:image/png;base64,{picture}) or data:image/png")],
+                    "attachments": { "a.png": { "image/png": picture } },
+                },
+                { "cell_type": "code", "source": [], "outputs": [] },
+                { "cell_type": "markdown", "source": "" },
+                { "cell_type": "code", "source": "\nif a:\n    b()\n", "outputs": [
+                    { "output_type": "stream", "text": ["1\n", "2\n"] },
+                    { "output_type": "display_data", "data": { "image/png": picture, "text/plain": ["<Figure size 1x1>"] } },
+                    { "output_type": "display_data", "data": { "text/html": table, "text/plain": html } },
+                    { "output_type": "execute_result", "data": { "text/html": table, "text/plain": "   a  b\n0  1  2" } },
+                    { "output_type": "display_data", "data": { "text/markdown": "*m*", "text/plain": html } },
+                    { "output_type": "display_data", "data": { "text/latex": "$x$", "text/plain": html } },
+                    { "output_type": "display_data", "data": { "text/html": "<b>alone</b>" } },
+                    { "output_type": "display_data", "data": { "application/vnd.plotly.v1+json": {} } },
+                    { "output_type": "display_data", "data": { "application/vnd.vegalite.v5+json": {} } },
+                    { "output_type": "error", "ename": "KeyError", "evalue": "'a'", "traceback": ["long"] },
+                ] },
+                { "cell_type": "raw", "source": "r" },
+            ],
+        });
+        let (text, pictures) = notebook(&book.to_string()).unwrap();
+        let said = |words: &str| format!("```output\n{words}\n```");
+        assert_eq!(
+            text.split("\n\n").collect::<Vec<_>>(),
+            [
+                "# T\n![p]() or data:image/png",
+                "```python\nif a:\n    b()\n```",
+                &said("1\n2"),
+                &said("<Figure size 1x1>"),
+                &said("a b\n1 2"),
+                &said("   a  b\n0  1  2"),
+                &said("*m*"),
+                &said("$x$"),
+                &said("alone"),
+                &said("KeyError: 'a'"),
+                "r",
+            ]
+        );
+        assert_eq!(pictures, 5);
+
+        for (named, want) in [
+            (json!({ "language_info": { "name": "julia" } }), "julia"),
+            (
+                json!({ "kernelspec": { "language": "R", "name": "ir" } }),
+                "R",
+            ),
+            (json!({ "kernelspec": { "name": "my-env" } }), ""),
+            (json!({}), ""),
+        ] {
+            let book = json!({
+                "nbformat": 4, "metadata": named,
+                "cells": [{ "cell_type": "code", "source": "a = '```'" }],
+            });
+            let said = Some((format!("````{want}\na = '```'\n````"), 0));
+            assert_eq!(notebook(&book.to_string()), said);
+        }
+        for other in [
+            "",
+            "# \"nbformat\"",
+            r#"{"cells":[]}"#,
+            r#"{"nbformat":3,"worksheets":[]}"#,
+            r#"{"nbformat":4,"cells":["#,
+            r#"[{"nbformat":4,"cells":[]}]"#,
+        ] {
+            assert_eq!(notebook(other), None, "{other}");
+        }
+    }
+
+    /// A progress bar writes each of its states over the last one, and a log
+    /// says the most at its two ends.
+    #[test]
+    fn what_code_printed_is_kept_as_a_person_saw_it() {
+        for (sent, shown) in [
+            (" 50%|#   |\r100%|####|\nok", "100%|####|\nok"),
+            ("1/2\u{8}\u{8}\u{8}2/2", "2/2"),
+            ("abc\rX", "Xbc"),
+            ("a\r\nb\r\n", "a\nb\n"),
+            ("\u{8}a", "a"),
+            ("\u{1b}[1;31mred\u{1b}[0m \u{1b}", "red "),
+            ("a\tb\n", "a\tb\n"),
+        ] {
+            assert_eq!(settled(sent), shown, "{sent:?}");
+        }
+        let whole = "é".repeat(PRINTED);
+        assert_eq!(ends(&whole), whole);
+        let line = "é".repeat(PRINTED + 1);
+        let cut = ends(&line);
+        let kept = [PRINTED * 3 / 5, PRINTED * 3 / 10].map(|many| "é".repeat(many));
+        assert_eq!(cut, kept.join("\n[501 characters left out]\n"));
+        let log: Vec<String> = (0..1_000).map(|at| format!("step {at} of 1000.")).collect();
+        let cut = ends(&log.join("\n"));
+        let (head, tail) = cut.split_once("\n[").unwrap();
+        let (left, tail) = tail.split_once(" characters left out]\n").unwrap();
+        assert!(log.join("\n").starts_with(&format!("{head}\nstep ")));
+        assert!(log.join("\n").ends_with(&format!("\n{tail}")));
+        let left: usize = left.parse().unwrap();
+        assert_eq!(head.len() + left + tail.len(), log.join("\n").len());
+        assert!(head.len() > 2_900 && tail.len() > 1_400);
+        // Both are done to what a notebook holds.
+        let said = format!("\u{1b}[31mred\u{1b}[0m\n{}\n", log.join("\n"));
+        let book = json!({ "nbformat": 4, "cells": [
+            { "cell_type": "code", "source": "a", "outputs": [{ "text": said }] },
+        ] });
+        let (text, _) = notebook(&book.to_string()).unwrap();
+        assert!(text.contains("```output\nred\nstep 0 of 1000.\n"), "{text}");
+        assert!(text.contains(" characters left out]\n"), "{text}");
+    }
+
+    #[test]
+    fn a_package_states_what_it_needs_by_name() {
+        let needs = json!({ "a": "^1", "@b/c": ">=2", "d": null });
+        let of = |name: &str, value: Value| fact(name, &value);
+        assert_eq!(of("requires", needs), Some(json!(["@b/c >=2", "a ^1"])));
+        assert_eq!(
+            of("requires", json!(["a>1", "b; extra == 'c'"])),
+            Some(json!(["a>1"]))
+        );
+        assert_eq!(of("peers", json!({})), None);
+        for named in [
+            "git+https://github.com/a/b.git",
+            "https://github.com/a/b",
+            "git://github.com/a/b.git",
+            "git+ssh://git@github.com/a/b.git",
+            "github:a/b",
+            "a/b",
+        ] {
+            let said = of("repository", json!(named));
+            assert_eq!(said, Some(json!("https://github.com/a/b")), "{named}");
+        }
+        for other in ["https://gitlab.com/a/b/c", "gitlab:a/b", "a"] {
+            assert_eq!(of("repository", json!(other)), Some(json!(other)));
+        }
+        assert_eq!(of("repository", json!({ "a": 1 })), None);
+        assert_eq!(of("license", json!("MIT")), Some(json!("MIT")));
+        assert_eq!(of("license", json!("w".repeat(101))), None);
+        let many: Map<String, Value> = (0..62).map(|at| (format!("f{at:02}"), json!([]))).collect();
+        let said = of("features", Value::Object(many)).unwrap();
+        assert!(said.as_str().unwrap().ends_with("f59 and 2 more"), "{said}");
+        let record = Record::default()
+            .with("requires", Some(json!(["a>1", "b<3,>=1"])))
+            .with("n", Some(json!([1, 2])));
+        assert_eq!(written(&[record]), "requires: a>1; b<3,>=1\nn: [1,2]");
     }
 
     #[test]

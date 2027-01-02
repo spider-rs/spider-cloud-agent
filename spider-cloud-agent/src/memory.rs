@@ -22,7 +22,7 @@
 //! routing hint that is one attempt stale changes which settings are tried
 //! first, and the policy engine reads what actually came back.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use spider_route::{registrable_domain, AttemptOutcome, SiteMemory, StatusClass};
 use url::Url;
@@ -60,11 +60,14 @@ pub struct SiteMemoryStore {
 ///
 /// `key` is zero while the slot has never held a site. `packed` holds the
 /// memory as a single word, so a reader sees four fields from one attempt
-/// rather than a mixture of two.
+/// rather than a mixture of two. `plain` stands alone: it is set once and
+/// says nothing about any of the four.
 #[derive(Debug, Default)]
 struct Slot {
     key: AtomicU64,
     packed: AtomicU64,
+    /// Whether a browser had no more of a page here than a plain request.
+    plain: AtomicBool,
 }
 
 impl Default for SiteMemoryStore {
@@ -150,6 +153,23 @@ impl SiteMemoryStore {
         self.update(url, |memory| fold(memory, outcome));
     }
 
+    /// Note that a browser had no more of a page on this site than a plain
+    /// request did, so the next page that says next to nothing is not asked for
+    /// twice.
+    pub(crate) fn no_more_in_a_browser(&self, url: &Url) {
+        if let Some(slot) = self.claimed(url) {
+            slot.plain.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether that is known of this site.
+    pub(crate) fn has_no_more_in_a_browser(&self, url: &Url) -> bool {
+        let found = key_of(url).and_then(|key| Some((key, self.slot(key)?)));
+        found.is_some_and(|(key, slot)| {
+            slot.key.load(Ordering::Relaxed) == key && slot.plain.load(Ordering::Relaxed)
+        })
+    }
+
     /// Write a record directly, replacing whatever was there.
     ///
     /// For a caller that keeps its own records elsewhere and wants this process
@@ -163,20 +183,15 @@ impl SiteMemoryStore {
         for slot in &self.slots {
             slot.key.store(0, Ordering::Relaxed);
             slot.packed.store(0, Ordering::Relaxed);
+            slot.plain.store(false, Ordering::Relaxed);
         }
     }
 
-    /// Replace one site's record with what `next` makes of it.
-    fn update(&self, url: &Url, next: impl Fn(SiteMemory) -> SiteMemory) {
-        if self.slots.is_empty() {
-            return;
-        }
-        let Some(key) = key_of(url) else {
-            return;
-        };
-        let Some(slot) = self.slot(key) else {
-            return;
-        };
+    /// The slot for the site this address belongs to, taken over from another
+    /// site when that is what it held.
+    fn claimed(&self, url: &Url) -> Option<&Slot> {
+        let key = key_of(url)?;
+        let slot = self.slot(key)?;
 
         // Claiming is a plain write rather than a compare and swap. Two tasks
         // claiming the same slot for different sites both write a key, and the
@@ -186,7 +201,16 @@ impl SiteMemoryStore {
         if slot.key.load(Ordering::Relaxed) != key {
             slot.key.store(key, Ordering::Relaxed);
             slot.packed.store(0, Ordering::Relaxed);
+            slot.plain.store(false, Ordering::Relaxed);
         }
+        Some(slot)
+    }
+
+    /// Replace one site's record with what `next` makes of it.
+    fn update(&self, url: &Url, next: impl Fn(SiteMemory) -> SiteMemory) {
+        let Some(slot) = self.claimed(url) else {
+            return;
+        };
 
         let mut current = slot.packed.load(Ordering::Relaxed);
         loop {
@@ -348,6 +372,38 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).expect("a url")
+    }
+
+    #[test]
+    fn what_a_browser_had_no_more_of_is_kept_for_the_site_and_no_other() {
+        // Two sites that share a slot, so the second one takes it over.
+        let store = SiteMemoryStore::new(1);
+        let one = url("https://example.com/a");
+        let slot = |site: &Url| key_of(site).expect("a key") as usize % store.capacity();
+        let other = (0..)
+            .map(|at| url(&format!("https://site{at}.example/a")))
+            .find(|site| slot(site) == slot(&one))
+            .expect("a neighbor");
+        assert!(!store.has_no_more_in_a_browser(&one));
+        store.no_more_in_a_browser(&one);
+        assert!(store.has_no_more_in_a_browser(&url("https://www.example.com/b")));
+        assert!(!store.has_no_more_in_a_browser(&other));
+
+        // It says nothing about how the site answers, and that says nothing
+        // about it.
+        store.observe(&one, &AttemptOutcome::ok(900, 20));
+        assert!(store.has_no_more_in_a_browser(&one));
+        assert_eq!(store.get(&one).expect("a record").observations, 1);
+
+        store.observe(&other, &AttemptOutcome::ok(900, 20));
+        assert!(!store.has_no_more_in_a_browser(&other));
+        store.no_more_in_a_browser(&one);
+        store.clear();
+        assert!(!store.has_no_more_in_a_browser(&one));
+
+        let none = SiteMemoryStore::new(0);
+        none.no_more_in_a_browser(&one);
+        assert!(!none.has_no_more_in_a_browser(&one));
     }
 
     #[test]

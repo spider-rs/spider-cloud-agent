@@ -5,6 +5,63 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.12.0 (2027-01-02)
+
+- A page that comes back as it is before its scripts have run is asked for once more, in a
+  browser. Such a page has its title with next to nothing under it, or a line that asks for
+  JavaScript or says that it is loading. Before, `scrape`, `reach read`, the MCP tools and the
+  library handed it over as the answer. The second call is charged as well. On the pages we
+  tried it cost 3 to 82 credits, where the first one cost about one. It runs when the call is
+  for one page and names no mode, so `--mode smart` turns it off.
+- When the browser has nothing more either, the page is handed over as it came and the exit code
+  stays 0. Its `note` says that next to nothing came back, and the library sets
+  `Page::undrawn`. The next page like it from that site is not asked for twice in the same run.
+- `reach googledocs` reads a document, a sheet or the text of a presentation in Google Docs when
+  anyone with the link can open it. A document comes as Markdown with all its tabs and without
+  its pictures, which its `note` counts. A sheet comes as CSV. Before, a link to one gave its
+  title and the buttons around it.
+- A link to a file in Google Drive gives its text, whether that is a PDF, an Office file, a
+  notebook or plain text. It takes two calls, because the first one finds out what kind of file
+  it is. A picture, an archive or a video has no text, so it is refused after that one. A link to
+  a folder gives the name, the day and the link of each thing in it. Before, a link to a file gave
+  its name.
+- `reach github` reads a file, a commit, and the changes of a pull request or between two
+  versions. They come as the site keeps them, with every space. A link to a file that ends in
+  `#L10-L20` gives those lines.
+- `reach gitlab file` does the same for a file on gitlab.com and on the GitLab sites of GNOME,
+  freedesktop.org and KDE, where those lines are `#L10-20`. Before, a link to one gave its name
+  and the word Loading.
+- A link into a GitLab project that is not open to everyone is refused after one call, and the
+  error says why. Before, it was asked for up to five times.
+- `reach github gist` gives each file of a gist. GitHub's page of one leaves out what is in a
+  notebook or a table, so up to four of those files are asked for as well, with one call each.
+  Before, a link to a gist gave that page. `reach web read` still does, with the comments.
+- A notebook comes as Markdown, with its text, its code and what the code printed. Its `note`
+  says how many pictures are left out. `reach read` takes a link to one on GitHub, one in a
+  gist, one that opens either in Colab or nbviewer, and a notebook in Colab that anyone with the
+  link can open. Add `?plain=1` to the link of the file to get the file itself.
+- `reach npm`, `reach pypi` and `reach crates` read a package: its version, license, what it
+  needs, and its readme. npm and crates.io can be searched too.
+- `reach apple docs` reads Apple's documentation for developers in Markdown.
+- A link that ends on the sign-in page of a site that `reach` knows is refused with exit code 5,
+  and so is one that ends on a check of its visitor by Anubis or by Debian. Before, `reach web
+  read` could hand over the text of such a page.
+- A file that gives no text, such as a picture or an archive, is refused with exit code 5 after
+  one call. Before, the bytes of a picture were handed over as if they were text, and an archive
+  was asked for up to five times and charged each time. The library stops with
+  `StopReason::NoText`.
+- A page that its site says is gone, with status 410, counts as not found. Before, the error said
+  that there was no rule for it.
+- `reach tiktok transcript` says when a video has no captions. In 0.11.0 it said that the page
+  came back empty, which sounds like a read that failed.
+- Every command takes an address without its scheme, as in `spider-agent scrape example.com`, and
+  uses https. Before, that was refused. The name of a file in the folder you are in is still
+  refused, and the error names `--urls-from`.
+- `reach bluesky profile bsky.app` reads Bluesky's own account, and `posts` lists what it posts.
+  Before, that name was taken for a link to the site and refused.
+- `--output-dir` leaves no file for a page that failed. Before, it left an empty one, and with
+  `--force` it emptied the file that an earlier run wrote.
+
 ## 0.11.0 (2027-01-02)
 
 - `reach tiktok transcript` reads what is said in a TikTok video, with times. It takes the

@@ -21,7 +21,9 @@ pub enum Trigger {
     Api(ApiClass),
     /// The site answered with this class.
     Page(PageClass),
-    /// The site answered with a 2xx and nothing in it.
+    /// The site answered with a 2xx and nothing in it, or with a page as it is
+    /// before its scripts have run. For the second, the ladder is climbed one
+    /// step and no further, and the page that came is kept.
     EmptyContent,
     /// The call did not answer in time.
     Timeout,

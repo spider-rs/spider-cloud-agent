@@ -196,7 +196,7 @@ pub fn absorb(emitter: &mut Emitter, report: &mut Report, outcome: Outcome<Pages
     for result in outcome.value.0 {
         match result {
             PageResult::Ok(page) => {
-                report.served += 1;
+                report.serve(&page);
                 emitter.write(records::page(&page))?;
             }
             PageResult::Failed(failed) => {
@@ -245,6 +245,9 @@ pub fn finish(
 ) -> Run<Code> {
     let written = match emitter.format() {
         Format::Text => {
+            if let Some(thin) = report.thin() {
+                log.say(thin);
+            }
             log.say(report.line());
             emitter.finish()
         }

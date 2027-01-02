@@ -28,13 +28,13 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use spider_cloud_agent::Transport;
-use url::Url;
 
 use crate::channels;
 use crate::cli::Cli;
 use crate::exit::{Code, Failure, Run};
 use crate::progress::Log;
 use crate::session;
+use crate::setup;
 
 /// The protocol revisions this server speaks, newest first.
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -604,7 +604,7 @@ fn reach(
         // One link can be read in more than one way, as a video and its
         // transcript are.
         (Some(url), channel, Some(action), None) => {
-            let link = Url::parse(&url).map_err(|e| format!("{url} is not a link: {e}"));
+            let link = setup::address(&url).map_err(|e| format!("{url} is not a link: {e}"));
             // Read is what the command does with a link anyway, and it says
             // what is wrong with one that is none. Only one channel has an
             // action of that name, so a link that is not on the channel named
@@ -838,7 +838,7 @@ fn tools() -> Value {
         ),
         tool(
             "spider_reach",
-            "Read or search a known site: GitHub, Stack Overflow, Hacker News, YouTube, TikTok, Reddit, X, Bluesky, LinkedIn, Instagram, Facebook, App Store, Bilibili, Xiaohongshu, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work. A list gives the start of a long text, and the entry's own url the rest. A page is cut at 50000 tokens, counted high, unless max_tokens says otherwise.",
+            "Read or search a known site: GitHub, GitLab, npm, PyPI, crates.io, Stack Overflow, Hacker News, Google Docs and Drive, YouTube, TikTok, Reddit, X, Bluesky, LinkedIn, Instagram, Facebook, App Store, Bilibili, Xiaohongshu, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work. A list gives the start of a long text, and the entry's own url the rest. A page is cut at 50000 tokens, counted high, unless max_tokens says otherwise.",
             json!({
                 "url": { "type": "string", "description": "A link. The channel is picked from it, and so is what to read unless action says." },
                 "channel": { "type": "string", "description": "A channel name, such as github. Alone, it answers with its actions." },
@@ -1113,7 +1113,7 @@ mod tests {
     /// Whatever a model gives is used or refused, and never dropped.
     #[test]
     fn reach_reads_a_link_under_the_name_of_that_action() {
-        // No action describes the second one, and the last is not a link.
+        // No action describes the second one, and the last has no scheme.
         for link in [
             "https://github.com/a/b",
             "https://github.com/a/b/blob/main/README.md",
@@ -1147,6 +1147,9 @@ mod tests {
         // The command refuses that one, because the link is of another channel.
         assert_eq!(read("x"), ["x", "read", "https://github.com/a/b"]);
         assert!(channels::named("x", "read").is_none());
+        let link = "github.com/a/b".to_string();
+        let issues = reach(Some(link.clone()), None, Some("issues".to_string()), None);
+        assert_eq!(issues.unwrap(), ["github", "issues", link.as_str()]);
     }
 
     /// A client that refuses a long answer would leave its agent with nothing.

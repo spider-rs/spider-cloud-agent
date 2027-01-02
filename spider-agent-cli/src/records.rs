@@ -179,6 +179,10 @@ fn shape(body: &Body) -> BodyShape {
     }
 }
 
+/// What a page with next to nothing on it says about itself.
+const UNDRAWN: &str =
+    "Next to nothing came back of this page. To see it live, run spider-agent watch URL.";
+
 /// A served page.
 pub fn page(page: &Page) -> Item {
     let shape = shape(&page.body);
@@ -190,6 +194,9 @@ pub fn page(page: &Page) -> Item {
         value.insert("error".into(), json!(error));
     }
     shared_fields!(&mut value, page, &shape);
+    if page.undrawn {
+        value.insert("note".into(), json!(UNDRAWN));
+    }
 
     let mut item = Item {
         value: Value::Object(value),
@@ -445,6 +452,8 @@ pub struct Report {
     pub served: usize,
     /// Pages the sites refused.
     pub refused: usize,
+    /// Served pages with next to nothing on them.
+    pub undrawn: usize,
     /// Calls made, escalations included.
     pub attempts: usize,
     /// What the run cost.
@@ -489,6 +498,25 @@ impl Report {
         )
     }
 
+    /// Count a page that a site served.
+    pub fn serve(&mut self, page: &Page) {
+        self.served += 1;
+        self.undrawn += usize::from(page.undrawn);
+    }
+
+    /// What a person is told about pages with next to nothing on them. A page
+    /// in JSON says it itself.
+    pub fn thin(&self) -> Option<String> {
+        let (pages, it) = match self.undrawn {
+            0 => return None,
+            1 => ("1 page".to_string(), "it"),
+            more => (format!("{more} pages"), "one"),
+        };
+        Some(format!(
+            "Next to nothing came back of {pages}. To see {it} live, run spider-agent watch URL."
+        ))
+    }
+
     /// Add one operation's outcome to the totals.
     pub fn add_thrift(&mut self, thrift: &ThriftReport) {
         self.thrift.wire_bytes += thrift.wire_bytes;
@@ -504,6 +532,7 @@ impl Default for Report {
             targets: 0,
             served: 0,
             refused: 0,
+            undrawn: 0,
             attempts: 0,
             cost: Credits::ZERO,
             elapsed_ms: 0,

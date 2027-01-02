@@ -25,7 +25,7 @@
 
 use spider_cloud_agent::error::{AuthCause, BudgetKind, Recovery};
 use spider_cloud_agent::ops::transform::Document;
-use spider_cloud_agent::params::ReturnFormat;
+use spider_cloud_agent::params::{ReturnFormat, Timeout};
 use spider_cloud_agent::policy::StopReason;
 use spider_cloud_agent::{Body, Budget, Credits, Error, Spider};
 use std::future::Future;
@@ -334,22 +334,41 @@ struct Stalled {
 }
 
 fn stall() -> Stalled {
+    stall_after(&[])
+}
+
+/// The same, once it has answered the first requests with these bodies. One
+/// with no body is held as well. Only the ones it holds are counted.
+fn stall_after(script: &[&str]) -> Stalled {
     let listener = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 1), 0)).expect("a port");
     let address = listener.local_addr().expect("an address");
     let (sender, seen) = channel();
     let (release, held) = channel::<()>();
+    let script: Vec<String> = script.iter().map(|body| body.to_string()).collect();
 
     std::thread::spawn(move || {
         let mut open: Vec<TcpStream> = Vec::new();
-        for stream in listener.incoming() {
+        for (nth, stream) in listener.incoming().enumerate() {
             let Ok(mut stream) = stream else { break };
             let Some(request) = read_request(&mut stream) else {
                 break;
             };
+            if let Some(body) = script.get(nth).filter(|body| !body.is_empty()) {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                continue;
+            }
             if sender.send(request).is_err() {
                 break;
             }
             open.push(stream);
+            if nth + 1 < script.len() {
+                continue;
+            }
             // Blocks until the test drops its end, which is when every held
             // connection is let go.
             if held.recv().is_err() {
@@ -494,16 +513,16 @@ async fn f1_retry_sleep_uses_the_operation_deadline() {
 async fn f1_wall_ends_every_operation() {
     let wall = Budget::default().wall.expect("a finite default wall");
     assert_eq!(wall, Duration::from_secs(900));
+    // Building a client takes longer than the wall on a slow machine, and it
+    // holds up the calls that are out already.
+    let clients = [(); 10].map(|()| {
+        let stub = stall();
+        let spider = client_with_wall(&stub, WALL);
+        (stub, spider)
+    });
     let mut tasks = Vec::new();
-    for operation in 0..10 {
+    for (operation, (stub, spider)) in clients.into_iter().enumerate() {
         tasks.push(tokio::spawn(async move {
-            let stub = stall();
-            let spider = Spider::builder()
-                .key("not-a-real-key")
-                .base_url(stub.base.clone())
-                .budget(Budget::default().with_wall(WALL))
-                .build()
-                .unwrap();
             let result = tokio::time::timeout(HANG, async {
                 match operation {
                     0 => spider
@@ -572,7 +591,7 @@ async fn f1_wall_ends_every_operation() {
 async fn f1_the_default_wall_ends_every_page_operation_and_search() {
     let wall = Budget::default().wall.expect("a finite default wall");
     assert_eq!(wall, Duration::from_secs(15 * 60));
-    let clock = std::time::Instant::now();
+    let mut waited = Duration::ZERO;
     for operation in 0..7 {
         let stub = stall();
         let spider = Spider::builder()
@@ -580,6 +599,7 @@ async fn f1_the_default_wall_ends_every_page_operation_and_search() {
             .base_url(stub.base.clone())
             .build()
             .unwrap();
+        let clock = std::time::Instant::now();
         let (result, took) = frozen(&stub, wall * 2, async {
             match operation {
                 0 => spider
@@ -616,6 +636,7 @@ async fn f1_the_default_wall_ends_every_page_operation_and_search() {
             }
         })
         .await;
+        waited += clock.elapsed();
         let result = result.expect("no wall ended the call");
         assert!(
             matches!(
@@ -629,7 +650,7 @@ async fn f1_the_default_wall_ends_every_page_operation_and_search() {
         );
         assert!(took <= wall, "operation {operation} took {took:?}");
     }
-    assert!(clock.elapsed() < HANG, "the frozen clock was not used");
+    assert!(waited < HANG, "the frozen clock was not used");
 }
 
 /// An account read runs under a minute unless the client's wall is shorter,
@@ -2605,5 +2626,406 @@ async fn recorded_endpoint_answers_reach_their_builders() {
         let sent = stub.sent();
         assert_eq!(sent.len(), 1, "{file}");
         assert_eq!(sent[0].line, request);
+    }
+}
+
+/// A page whose scripts have not run: its title, and nothing under it.
+const UNDRAWN: &str = r#"[{"url":"https://example.com/app","status":200,"content":"Swagger UI",
+    "costs":{"total_cost":0.0001}}]"#;
+
+/// The same page once a browser has drawn it.
+const DRAWN: &str = r#"[{"url":"https://example.com/app","status":200,
+    "content":"Swagger UI\n\n## pet\n\nEverything about your Pets\n\nPOST /pet/{petId}/uploadImage uploads an image",
+    "costs":{"total_cost":0.0008}}]"#;
+
+/// Read one page as Markdown.
+async fn read(
+    spider: &Spider,
+    url: &str,
+) -> Result<spider_cloud_agent::response::Outcome<spider_cloud_agent::response::Page>, Error> {
+    spider
+        .scrape(url)
+        .need(spider_cloud_agent::Need::Markdown)
+        .send()
+        .await
+}
+
+/// The service's own mode hands over such a page with a 200, and it read as an
+/// answer: nine of thirteen app pages came back like that on 2027-01-01.
+#[tokio::test]
+async fn an_undrawn_page_is_asked_for_once_more_in_a_browser() {
+    let stub = serve(&[UNDRAWN, DRAWN]);
+    let spider = client(&stub);
+    let outcome = read(&spider, "https://example.com/app").await.unwrap();
+    assert!(outcome.value.text().unwrap().contains("Everything about"));
+    assert!(!outcome.value.undrawn);
+    assert_eq!(outcome.attempts.len(), 2);
+    assert_eq!(outcome.cost, Credits::new(9.0));
+
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    // Loaded and not stored, and with an end to each load and to all of them.
+    for said in [
+        r#""request":"browser""#,
+        r#""cache":false"#,
+        r#""request_timeout":30"#,
+        r#""crawl_timeout":{"secs":45,"nanos":0}"#,
+    ] {
+        assert!(!requests[0].contains(said), "{said}: {}", requests[0]);
+        assert!(requests[1].contains(said), "no {said}: {}", requests[1]);
+    }
+}
+
+/// There is an answer already, so nothing that becomes of the second call
+/// takes it away, and that call is the last.
+#[tokio::test]
+async fn an_undrawn_page_stands_when_a_browser_has_nothing_better() {
+    let page = |status: u16, said: &str| {
+        Answer::ok(&format!(
+            r#"[{{"url":"https://example.com/app","status":{status},"content":"{said}","costs":{{"total_cost":0.0008}}}}]"#
+        ))
+    };
+    for (second, cost) in [
+        (page(403, "denied"), 9.0),
+        (page(404, "gone"), 9.0),
+        (page(503, "busy"), 9.0),
+        (page(200, ""), 9.0),
+        (Answer::with(402, "", r#"{"error":"no credits"}"#), 1.0),
+        (Answer::with(429, "", r#"{"error":"slow down"}"#), 1.0),
+        (Answer::with(500, "", r#"{"error":"broken"}"#), 1.0),
+    ] {
+        let status = second.status;
+        let stub = serve_answers(&[Answer::ok(UNDRAWN), second]);
+        let spider = fast_client(&stub);
+        let outcome = read(&spider, "https://example.com/app").await.unwrap();
+        assert_eq!(outcome.value.text(), Some("Swagger UI"), "{status}");
+        assert!(outcome.value.undrawn, "{status}");
+        assert_eq!(outcome.attempts.len(), 2, "{status}");
+        assert_eq!(outcome.cost, Credits::new(cost), "{status}");
+        assert_eq!(outcome.thrift.wire_bytes, UNDRAWN.len(), "{status}");
+        assert_eq!(stub.requests().len(), 2, "{status}");
+    }
+
+    // A cap on the run that the second call broke is reported with the first
+    // page, which is all that came of it.
+    let stub = serve_answers(&[Answer::ok(UNDRAWN), page(403, "denied")]);
+    let run = spider_cloud_agent::RunBudget::new(Credits(6.0));
+    let spider = Spider::builder()
+        .key("not-a-real-key")
+        .base_url(stub.base.clone())
+        .run_budget(run)
+        .build()
+        .unwrap();
+    let outcome = read(&spider, "https://example.com/app").await.unwrap();
+    assert!(outcome.value.undrawn);
+    let overrun = outcome.overrun.unwrap();
+    assert_eq!((overrun.cap, overrun.spent), (Credits(6.0), Credits(9.0)));
+    assert_eq!(
+        overrun.scope,
+        spider_cloud_agent::response::BudgetScope::Run
+    );
+}
+
+/// A picture or an archive has no text, each call for one costs by its size,
+/// and its bytes read like an answer to anything that looks at the status.
+#[tokio::test]
+async fn a_file_without_text_is_asked_for_once() {
+    let page = |url: &str, said: &str| {
+        serde_json::json!([{
+            "url": url, "status": 200, "content": said, "costs": { "total_cost": 0.0027 },
+        }])
+        .to_string()
+    };
+    let picture = "\u{2030}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0";
+    let zip = "https://example.com/main.zip";
+    for (url, came, said) in [
+        (zip, zip, ""),
+        // Such a link often leads to an address without an ending, or the
+        // other way round.
+        (zip, "https://example.com/zip/main", ""),
+        ("https://example.com/latest", zip, ""),
+        (
+            "https://example.com/a.DOCX?b=1",
+            "https://example.com/a",
+            " \n",
+        ),
+        ("https://example.com/a.mp4", "https://example.com/a", ""),
+        ("https://example.com/a.png", "https://example.com/a", ""),
+        ("https://example.com/a", "https://example.com/a", picture),
+        (
+            "https://example.com/a.ico",
+            "https://example.com/a",
+            picture,
+        ),
+    ] {
+        let stub = serve(&[&page(came, said)]);
+        let spider = fast_client(&stub);
+        let error = read(&spider, url).await.unwrap_err();
+        let reason = match &error {
+            Error::Exhausted { reason, .. } => *reason,
+            other => panic!("{url}: {other:?}"),
+        };
+        assert_eq!(reason, StopReason::NoText, "{url}");
+        assert!(error.to_string().ends_with("no text came out of that file"));
+        assert_eq!(stub.requests().len(), 1, "{url}");
+
+        // It says nothing about the pages of its site.
+        let _ = read(&spider, "https://example.com/about").await;
+        let next = &stub.requests()[0];
+        assert!(next.contains("/about"), "{url}: {next}");
+        assert!(!next.contains(r#""request":"browser""#), "{url}: {next}");
+
+        let stub = serve(&[&page(came, said)]);
+        let spider = fast_client(&stub);
+        let crawl = spider.crawl(url).need(spider_cloud_agent::Need::Markdown);
+        assert!(crawl.send().await.is_err(), "{url}");
+        assert_eq!(stub.requests().len(), 1, "{url}");
+    }
+
+    // Nothing from any other address can be a page that did not load, and its
+    // bytes are what a caller gets who asks for them.
+    for url in [
+        "https://example.com/about",
+        "https://example.com/a.pdf",
+        "https://example.com/a.json",
+    ] {
+        let stub = serve(&[&page(url, "")]);
+        assert!(read(&fast_client(&stub), url).await.is_err(), "{url}");
+        assert!(stub.requests().len() > 1, "{url}");
+    }
+    let url = "https://example.com/a.png";
+    for format in [ReturnFormat::Raw, ReturnFormat::Bytes] {
+        let stub = serve(&[&page(url, picture)]);
+        let spider = fast_client(&stub);
+        let mut call = spider.scrape(url);
+        call.params_mut().return_format = Some(format.into());
+        let sent = call.send().await;
+        assert!(sent.is_ok(), "{format:?}: {sent:?}");
+        assert_eq!(stub.requests().len(), 1, "{format:?}");
+
+        // A file that was asked for as it is and did not come is asked for again.
+        let stub = serve(&[&page(zip, "")]);
+        let spider = fast_client(&stub);
+        let mut call = spider.scrape(zip);
+        call.params_mut().return_format = Some(format.into());
+        assert!(call.send().await.is_err(), "{format:?}");
+        assert!(stub.requests().len() > 1, "{format:?}");
+    }
+}
+
+/// A browser that had no more of one page has no more of the next one there,
+/// and asking it each time would double the cost of a site of short pages.
+#[tokio::test]
+async fn a_site_with_no_more_in_a_browser_is_asked_once_from_then_on() {
+    let stub = serve(&[UNDRAWN]);
+    let spider = client(&stub);
+    for (url, calls) in [
+        ("https://example.com/app", 2),
+        ("https://example.com/other", 1),
+        ("https://www.example.com/third", 1),
+        ("https://example.org/app", 2),
+    ] {
+        let outcome = read(&spider, url).await.unwrap();
+        assert!(outcome.value.undrawn, "{url}");
+        assert_eq!(stub.requests().len(), calls, "{url}");
+    }
+
+    // A service that is out of order has said nothing about the site, and
+    // neither has a site that is for a moment, or an account with no credits.
+    // A browser that did have the rest can have it for the next page too.
+    let busy = UNDRAWN.replace("200", "503");
+    for second in [
+        Answer::with(500, "", r#"{"error":"broken"}"#),
+        Answer::ok(&busy),
+        Answer::with(402, "", r#"{"error":"no credits"}"#),
+        Answer::ok(DRAWN),
+    ] {
+        let drawn = second.body == DRAWN;
+        let first = Answer::ok(UNDRAWN);
+        let stub = serve_answers(&[first.clone(), second, first, Answer::ok(DRAWN)]);
+        let spider = fast_client(&stub);
+        let url = "https://example.com/app";
+        assert_eq!(read(&spider, url).await.unwrap().value.undrawn, !drawn);
+        assert!(!read(&spider, url).await.unwrap().value.undrawn);
+        assert_eq!(stub.requests().len(), 4);
+    }
+}
+
+/// A browser's first answer on a site is what its next page is routed by. Kept
+/// as a blank one, it would send that page to a browser with a long wait.
+#[tokio::test]
+async fn an_undrawn_page_leaves_the_next_one_on_its_site_to_the_service() {
+    let stub = serve_answers(&[
+        Answer::ok(UNDRAWN),
+        Answer::with(500, "", r#"{"error":"broken"}"#),
+        Answer::ok(DRAWN),
+    ]);
+    let spider = fast_client(&stub);
+    for url in ["https://example.com/app", "https://example.com/other"] {
+        read(&spider, url).await.unwrap();
+    }
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(
+        !requests[2].contains(r#""request":"browser""#),
+        "{}",
+        requests[2]
+    );
+}
+
+/// A router that has made up its mind: a browser, or the service's own mode.
+struct Picks(bool);
+
+impl spider_route::Router for Picks {
+    fn route(&self, _: &spider_route::RouteInput<'_>) -> spider_route::RouteDecision {
+        let mode = if self.0 {
+            spider_route::RequestMode::Browser
+        } else {
+            spider_route::RequestMode::Smart
+        };
+        let action = spider_route::Action::new(mode);
+        spider_route::RouteDecision::new(action, spider_route::RouteSource::Memory, 0.9)
+    }
+
+    fn observe(&self, _: &spider_route::RouteInput<'_>, _: &spider_route::AttemptOutcome) {}
+}
+
+/// What the caller set is not argued with, and a page that no browser can add
+/// to is not asked for twice.
+#[tokio::test]
+async fn an_undrawn_page_is_taken_as_it_came_where_a_second_call_is_not_wanted() {
+    use spider_cloud_agent::{Need, RequestMode};
+
+    // A mode that was named, and a cap of one call.
+    for mode in [RequestMode::Http, RequestMode::Smart, RequestMode::Browser] {
+        let stub = serve(&[UNDRAWN, DRAWN]);
+        let spider = client(&stub);
+        let call = spider.scrape("https://example.com/app");
+        let outcome = call.need(Need::Markdown).mode(mode).send().await.unwrap();
+        assert!(outcome.value.undrawn, "{mode:?}");
+        assert_eq!(stub.requests().len(), 1, "{mode:?}");
+    }
+    let stub = serve(&[UNDRAWN, DRAWN]);
+    let spider = client(&stub);
+    let call = spider.scrape("https://example.com/app");
+    let once = Budget::default().with_attempts(1);
+    let outcome = call.need(Need::Markdown).budget(once).send().await.unwrap();
+    assert!(outcome.value.undrawn);
+    assert_eq!(stub.requests().len(), 1);
+
+    // A browser drew it already, because of what is known of the site, and a
+    // ladder of the caller's own does not go to one next.
+    use spider_cloud_agent::policy::{Ladder, Policy, Rung, Step};
+    let pools = vec![Rung::Proxy(spider_cloud_agent::ProxyPool::Residential)];
+    let own = Policy {
+        ladder: Ladder(vec![Step::new("proxy", 2.0, pools)]),
+        ..Policy::standard()
+    };
+    for (drawn, policy) in [(true, Policy::standard()), (false, own)] {
+        let stub = serve(&[UNDRAWN, DRAWN]);
+        let spider = Spider::builder()
+            .key("not-a-real-key")
+            .base_url(stub.base.clone())
+            .router(Picks(drawn))
+            .policy(policy)
+            .build()
+            .unwrap();
+        let outcome = read(&spider, "https://example.com/app").await.unwrap();
+        assert!(outcome.value.undrawn, "{drawn}");
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].contains(r#""request":"browser""#), drawn);
+    }
+
+    // The page as it is on the wire says nothing about what it draws.
+    let stub = serve(&[UNDRAWN, DRAWN]);
+    let spider = client(&stub);
+    let call = spider.scrape("https://example.com/app");
+    let outcome = call.need(Need::Raw).send().await.unwrap();
+    assert!(!outcome.value.undrawn);
+    assert_eq!(stub.requests().len(), 1);
+
+    // Neither does a file of text.
+    let stub = serve(&[&UNDRAWN.replace("/app", "/app.txt"), DRAWN]);
+    let file = "https://example.com/app.txt";
+    assert!(!read(&client(&stub), file).await.unwrap().value.undrawn);
+    assert_eq!(stub.requests().len(), 1);
+
+    // Nor does a document that the caller sent to be converted.
+    let stub = serve(&[r#"{"content":["Swagger UI"]}"#]);
+    let spider = client(&stub);
+    let call = spider.transform(vec![Document::html("<title>Swagger UI</title>")]);
+    let outcome = call.format(ReturnFormat::Markdown).send().await.unwrap();
+    assert_eq!(outcome.value.text(), Some("Swagger UI"));
+    assert!(!outcome.value.undrawn);
+
+    // A crawl reads many pages in one call and says which ones those are.
+    let stub = serve(&[UNDRAWN, DRAWN]);
+    let spider = client(&stub);
+    let call = spider.crawl("https://example.com/app");
+    let outcome = call.need(Need::Markdown).send_all().await.unwrap();
+    assert!(outcome.value.ok().all(|page| page.undrawn));
+    assert_eq!(stub.requests().len(), 1);
+}
+
+/// How long the caller lets a load and the whole call take is kept.
+#[tokio::test]
+async fn an_undrawn_page_keeps_the_time_limits_the_caller_set() {
+    let stub = serve(&[UNDRAWN, DRAWN]);
+    let spider = client(&stub);
+    let call = spider.scrape("https://example.com/app");
+    let mut call = call.need(spider_cloud_agent::Need::Markdown);
+    call.params_mut().request_timeout = Some(90);
+    call.params_mut().crawl_timeout = Some(Timeout::from_secs(100));
+    assert!(!call.send().await.unwrap().value.undrawn);
+    for request in stub.requests() {
+        assert!(request.contains(r#""request_timeout":90"#), "{request}");
+        assert!(
+            request.contains(r#""crawl_timeout":{"secs":100"#),
+            "{request}"
+        );
+    }
+
+    // The service is told to be done before the clock of the call runs out,
+    // because it goes on and bills for a page that nobody waits for. Too
+    // little time is not spent on a browser at all.
+    for (wall, told) in [(40, Some(34)), (900, Some(45)), (10, None)] {
+        let stub = serve(&[UNDRAWN, DRAWN]);
+        let spider = client(&stub);
+        let call = spider.scrape("https://example.com/app");
+        let clock = Budget::default().with_wall(Duration::from_secs(wall));
+        let call = call.need(spider_cloud_agent::Need::Markdown).budget(clock);
+        assert_eq!(call.send().await.unwrap().value.undrawn, told.is_none());
+        let requests = stub.requests();
+        assert_eq!(requests.len(), if told.is_some() { 2 } else { 1 });
+        if let Some(secs) = told {
+            let said = format!(r#""crawl_timeout":{{"secs":{secs},"#);
+            assert!(requests[1].contains(&said), "{wall}: {}", requests[1]);
+        }
+    }
+}
+
+/// A browser can take minutes over a page that never settles, and there is an
+/// answer already.
+#[tokio::test]
+async fn a_browser_gets_so_long_for_an_undrawn_page_and_no_longer() {
+    for (wall, end) in [(900, 60), (20, 20)] {
+        let stub = stall_after(&[UNDRAWN, "", UNDRAWN, DRAWN]);
+        let spider = client_with_wall(&stub, Duration::from_secs(wall));
+        let call = read(&spider, "https://example.com/app");
+        let (outcome, took) = frozen(&stub, Duration::from_secs(1_000), call).await;
+        let outcome = outcome.expect("nothing ended it").expect("the first page");
+        assert_eq!(outcome.value.text(), Some("Swagger UI"));
+        assert!(outcome.value.undrawn);
+        assert_eq!(outcome.attempts.len(), 2);
+        let took = took.as_secs_f64();
+        assert!(
+            (took - end as f64).abs() < 2.0,
+            "{took} for a wall of {wall}"
+        );
+        // One that took all of it is not worth waiting for again on that site.
+        // One that the caller stopped early says nothing.
+        let next = read(&spider, "https://example.com/other").await.unwrap();
+        assert_eq!(next.value.undrawn, end == 60, "{wall}");
     }
 }

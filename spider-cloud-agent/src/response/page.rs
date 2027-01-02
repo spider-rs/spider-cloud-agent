@@ -4,6 +4,7 @@ use crate::response::content::Body;
 use crate::response::costs::{Costs, Credits};
 use crate::response::metadata::Metadata;
 use crate::status::{PageClass, PageStatus};
+use spider_route::features::{extension_of, ExtClass};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use url::Url;
@@ -119,6 +120,105 @@ pub struct Page {
     /// Cookies set on the response, as names and values. Legacy wire strings
     /// are split at semicolons and the first equals sign in each pair.
     pub cookies: Option<BTreeMap<String, String>>,
+    /// Whether it came back the way a page is before its scripts have run:
+    /// its title with next to nothing under it, or a few words that ask for
+    /// JavaScript. Read off a page asked for as text or as Markdown.
+    ///
+    /// A request for one page that leaves the mode open asks for such a page
+    /// once more, in a browser, and this stays set when that brought nothing
+    /// better. A page that has next to nothing to say looks the same.
+    pub undrawn: bool,
+}
+
+/// The most letters and digits under a title on a page that says no more than
+/// its title. Grafana has 39 there while it starts, and example.com has 130 on
+/// a page that is complete.
+const UNDER_TITLE: usize = 60;
+
+/// The most on a page that asks for JavaScript in place of what it is about, or
+/// that says it is loading.
+const ASKING: usize = 400;
+
+/// The most bytes that so few letters can take with the links around them, so
+/// a long page costs nothing to tell apart.
+const ASKING_BYTES: usize = 8 * 1024;
+
+/// What a page that asks says, in small letters. The first is the same in every
+/// language, and the second is what Trello shows.
+const ASKS: [&str; 2] = ["javascript", "browser was unable to load"];
+
+/// What a line says for a part that has yet to come, in small letters. It can
+/// stand for all that a page is about, as on an issue of Chromium, or for the
+/// README under the facts of a GitLab project.
+const TO_COME: &str = "loading";
+
+/// What a person sees of a page in Markdown, which is all but the addresses of
+/// its links and pictures. One address can be longer than such a page.
+fn shown(text: &str) -> String {
+    let mut parts = text.split("](");
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |mut seen, part| {
+        seen.push(']');
+        seen.push_str(part.split_once(')').map_or(part, |(_, after)| after));
+        seen
+    })
+}
+
+/// Whether a text is what a page says before its scripts have run.
+fn undrawn(text: &str) -> bool {
+    if text.len() > ASKING_BYTES {
+        return false;
+    }
+    let letters = |text: &str| text.chars().filter(|one| one.is_alphanumeric()).count();
+    let text = shown(text);
+    let small = text.to_lowercase();
+    let waits = |line: &str| line.trim_matches([' ', '.', '\u{2026}', '*', '_']) == TO_COME;
+    let asks = ASKS.iter().any(|one| small.contains(one)) || small.lines().any(waits);
+    if letters(&text) <= ASKING && asks {
+        return true;
+    }
+    let text = text.trim();
+    let (title, under) = text.split_once('\n').unwrap_or((text, ""));
+    // A title has a word in it, which is two characters in Chinese and is more
+    // than the OK of a health check or the go1.27 of a version file.
+    let word: usize = title
+        .chars()
+        .filter(|one| one.is_alphabetic())
+        .map(char::len_utf8)
+        .sum();
+    // Data is no title, and a heading stands on the page itself.
+    let other = title.starts_with(['{', '[', '<', '"', '#']);
+    word > 2 && !other && letters(title) <= TITLE && letters(under) <= UNDER_TITLE
+}
+
+/// The most letters and digits in a title. More than that on one line is a text.
+const TITLE: usize = 160;
+
+/// Whether a text begins with the name of the file in its address, as the title
+/// of a page about that file does. A file seldom begins with its own name.
+fn is_about(at: &Url, text: &str) -> bool {
+    let name = at.path().rsplit('/').next().unwrap_or_default();
+    // The name can have a space in it, which an address writes as a mark.
+    let name = url::form_urlencoded::parse(name.as_bytes()).next();
+    let title = text.trim_start().lines().next().unwrap_or_default();
+    name.is_some_and(|(name, _)| title.contains(name.as_ref()))
+}
+
+/// The characters at the beginning of a text that tell whether it is one.
+const BEGINNING: usize = 4_000;
+
+/// Whether a text is the bytes of a file, as far as its beginning says. One
+/// character in twenty may stand for nothing, because a page in an old
+/// encoding has some of those as well.
+fn is_bytes(text: &str) -> bool {
+    let (mut seen, mut odd) = (0usize, 0usize);
+    for one in text.chars().take(BEGINNING) {
+        let plain = matches!(one, '\n' | '\r' | '\t' | '\u{c}' | '\u{1b}');
+        let nothing = one == char::REPLACEMENT_CHARACTER || (one.is_control() && !plain);
+        seen += 1;
+        odd += usize::from(nothing);
+    }
+    odd * 20 > seen
 }
 
 impl Page {
@@ -154,6 +254,7 @@ impl Page {
             links: parts.links,
             headers: parts.headers,
             cookies: parts.cookies,
+            undrawn: false,
         }
     }
 
@@ -409,6 +510,45 @@ impl PageResult {
 pub struct Pages(pub Vec<PageResult>);
 
 impl Pages {
+    /// Mark the pages that came back the way a page is before its scripts have
+    /// run. Before anything is cut from them, because a page cut short can look
+    /// like one.
+    pub(crate) fn mark_undrawn(&mut self) {
+        for result in &mut self.0 {
+            if let PageResult::Ok(page) = result {
+                page.undrawn = match &page.body {
+                    // There is nothing to draw in a file of text, and there
+                    // is in a page that shows one.
+                    Body::Text(text) | Body::Markdown(text) => {
+                        (extension_of(&page.url).can_need_rendering() || is_about(&page.url, text))
+                            && undrawn(text)
+                            && !is_bytes(text)
+                    }
+                    _ => false,
+                };
+            }
+        }
+    }
+
+    /// Whether every page is one of those.
+    pub(crate) fn is_undrawn(&self) -> bool {
+        !self.is_empty() && self.failed().next().is_none() && self.ok().all(|page| page.undrawn)
+    }
+
+    /// Whether every page is a file that gave no text: its bytes came, or
+    /// nothing came from an address that names such a file. `asked` is the one
+    /// that was asked for, which may lead to another without an ending. A
+    /// heavier request gets the same file again.
+    pub(crate) fn is_without_text(&self, asked: &Url) -> bool {
+        use ExtClass::{Archive, Image, Media, Office};
+        let named = |at: &Url| matches!(extension_of(at), Archive | Image | Media | Office);
+        let file = |page: &Page| match &page.body {
+            Body::Text(text) | Body::Markdown(text) if !page.is_blank() => is_bytes(text),
+            _ => page.is_blank() && (named(asked) || named(&page.url)),
+        };
+        !self.is_empty() && self.failed().next().is_none() && self.ok().all(file)
+    }
+
     /// Keep what the effective request asked for and drop the rest, on served
     /// and refused pages alike, before the policy engine measures them.
     ///
@@ -576,6 +716,163 @@ mod tests {
         clippy::string_slice
     )]
     use super::*;
+
+    /// What the service gave for these pages on 2027-01-01, in its own mode.
+    #[test]
+    fn a_page_from_before_its_scripts_have_run_is_told_from_a_short_one() {
+        for shell in [
+            "crates.io: Rust Package Registry",
+            "Swagger UI",
+            "Notion",
+            "Titanic Dataset | Kaggle",
+            "DartPad\n\nCookies management controls",
+            "Grafana\n\nGrafana is starting up...\n\nError loading Grafana",
+            "BOSS直聘\n\n加载中，请稍候",
+            "行情",
+            "View | Apple Developer Documentation\n\n# This page requires JavaScript.\n\nPlease turn on JavaScript in your browser and refresh the page to view its content.",
+            "X\n\n# JavaScript is not available.\n\nWe've detected that JavaScript is disabled in this browser. Please enable JavaScript or switch to a supported browser to continue using x.com.",
+            "Trello\n\nYour browser was unable to load all of Trello's resources. They may have been blocked by your firewall, proxy or browser configuration. Press Ctrl+F5 or Ctrl+Shift+R to have your browser try again and if that doesn't work, check out our troubleshooting guide.",
+            // Something stands for the part that is still to come.
+            "[40095713] - Chromium\n## Issue 40095713\nLoading...\nTheme: System default (click to switch to Light)\nHelp",
+            "GitLab.org / gitlab-runner \u{b7} GitLab\n# gitlab-runner\n## Project information\nProject ID: 250833\nGitLab Runner is the open source project that is used to run your CI/CD jobs and send the results back to GitLab\n *Loading\u{2026}* ",
+            // An address is longer than all that is to be seen here.
+            "Chromium\n[Sign in](https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https%3A%2F%2Fissues.chromium.org%2Fissues%2F40095713)",
+            "A document - Google Docs\n[](https://docs.google.com/document/?usp=docs_web)\nShare\n![](https://example.com/a/very/long/address/of/a/picture/on/the/page.png \"One\")",
+        ] {
+            assert!(undrawn(shell), "{shell}");
+        }
+        let long = format!("A page on JavaScript\n\n{}", "All of it. ".repeat(60));
+        let still = format!("Notes\nLoading\n{}", "All of it. ".repeat(60));
+        for page in [
+            "Example Domain\n\n# Example Domain\n\nThis domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n\n[Learn more](https://iana.org/domains/example)",
+            "# Hello\n",
+            "OK",
+            "go1.27\ntime 2026-12-04T18:06:46Z",
+            "203.0.113.7",
+            r#"{"message":"Not Found"}"#,
+            r#"["rust","go"]"#,
+            "<svg></svg>",
+            "",
+            "  \n ",
+            long.as_str(),
+            // The word is in a heading or beside others, or the page goes on.
+            "# Loading\nThe word has been said of ships for longer than of pages, and it still is today.",
+            "Loading dock\nIt is open from six in the morning until four in the afternoon on every day but Sunday",
+            still.as_str(),
+            // What its links are called counts.
+            "Index\n[The first of the letters](a)\n[The second of the letters](b)\n[And the third one of them](c)",
+            // So does all that follows a mark without an end.
+            "Code\nlet one = two[three](four, and the text goes on for as long as it takes to get to the end",
+            // The script is in an address only.
+            "# Menu\n[Open](javascript:void)",
+        ] {
+            assert!(!undrawn(page), "{page}");
+        }
+    }
+
+    /// GitLab and Sourcegraph show a file on a page whose address ends like the
+    /// file's own.
+    #[test]
+    fn a_page_about_a_file_is_told_from_the_file() {
+        let marked = |url: &str, text: &str| {
+            let mut parts = PageParts::for_test(url, 200);
+            parts.body = Body::Markdown(text.into());
+            let mut pages = Pages(vec![PageResult::from_parts(parts)]);
+            pages.mark_undrawn();
+            pages.is_undrawn()
+        };
+        for (url, text, want) in [
+            (
+                "https://example.com/a/blob/READ.md",
+                "READ.md \u{b7} main \u{b7} Ann\nLoading",
+                true,
+            ),
+            (
+                "https://example.com/a/blob/READ%20ME.md?b=1#L1",
+                "\n READ ME.md at main\n",
+                true,
+            ),
+            (
+                "https://example.com/a/blob/READ.md",
+                "read.md at main\nLoading",
+                false,
+            ),
+            ("https://example.com/a/raw/READ.md", "Read me first", false),
+            // A file can name itself further down.
+            (
+                "https://example.com/a/raw/READ.md",
+                "Read me first\nThis is READ.md",
+                false,
+            ),
+            (
+                "https://example.com/a/raw/READ.md",
+                "# READ.md\n\nNothing yet",
+                false,
+            ),
+            ("https://example.com/a/notes", "Notes\nLoading", true),
+            ("https://example.com/", "Notes\nLoading", true),
+        ] {
+            assert_eq!(marked(url, text), want, "{url} {text}");
+        }
+    }
+
+    /// One picture in a crawl does not end it, and no pages are not a file.
+    #[test]
+    fn only_an_answer_of_files_is_without_text() {
+        let zip = Url::parse("https://example.com/a.zip").unwrap();
+        let came = |body: Body| {
+            let mut parts = PageParts::for_test("https://example.com/a", 200);
+            parts.body = body;
+            PageResult::from_parts(parts)
+        };
+        let blank = || came(Body::Markdown(String::new()));
+        let page = || came(Body::Markdown("# A page".into()));
+        // That address can show a page about the file, and it says something.
+        let shown = came(Body::Html("<h1>A page</h1>".into()));
+        assert!(!Pages(vec![shown]).is_without_text(&zip));
+        assert!(Pages(vec![blank()]).is_without_text(&zip));
+        assert!(Pages(vec![blank(), blank()]).is_without_text(&zip));
+        assert!(!Pages(vec![blank(), page()]).is_without_text(&zip));
+        assert!(!Pages::default().is_without_text(&zip));
+    }
+
+    /// The limits are on what the page says, and where each one ends.
+    #[test]
+    fn a_file_is_told_from_a_text_by_what_stands_for_nothing_in_it() {
+        let picture = "\u{2030}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0 \0\0\0 \u{8}\u{6}\0\0\0szz\u{f4}";
+        for file in [picture, "PK\u{3}\u{4}\u{14}\0", "\0", "\u{fffd}\u{fffd}PNG"] {
+            assert!(is_bytes(file), "{file:?}");
+        }
+        let odd = |odd: usize, of: usize| "\u{1}".repeat(odd) + &"a".repeat(of - odd);
+        for text in [
+            "",
+            "# A page\r\n\tand its text\u{c}",
+            "\u{1b}[31mred\u{1b}[0m",
+            "1\u{c}2\u{c}",
+            "Ein Text aus alter Zeit, in dem ein Zeichen f\u{fffd}r nichts steht.",
+            odd(1, 20).as_str(),
+            (odd(0, BEGINNING) + &odd(BEGINNING, BEGINNING)).as_str(),
+        ] {
+            assert!(!is_bytes(text), "{text:?}");
+        }
+        assert!(is_bytes(&odd(2, 39)));
+        assert!(is_bytes(&(odd(201, BEGINNING) + &odd(0, BEGINNING))));
+    }
+
+    #[test]
+    fn a_page_says_too_much_to_be_undrawn_from_one_letter_on() {
+        let under = |letters: usize| format!("Swagger UI\n\n{}", "a ".repeat(letters));
+        assert!(undrawn(&under(UNDER_TITLE)));
+        assert!(!undrawn(&under(UNDER_TITLE + 1)));
+        assert!(undrawn(&"a".repeat(TITLE)));
+        assert!(!undrawn(&"a".repeat(TITLE + 1)));
+        let asks = |letters: usize| format!("{}\nJavaScript", "a".repeat(letters - 10));
+        assert!(undrawn(&asks(ASKING)));
+        assert!(!undrawn(&asks(ASKING + 1)));
+        let long = |bytes: usize| format!("JavaScript{}", " ".repeat(bytes - 10));
+        assert!(undrawn(&long(ASKING_BYTES)));
+        assert!(!undrawn(&long(ASKING_BYTES + 1)));
+    }
 
     #[test]
     fn effective_request_filters_both_successes_and_refusals() {

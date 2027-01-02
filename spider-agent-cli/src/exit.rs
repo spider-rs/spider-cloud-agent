@@ -417,6 +417,7 @@ mod tests {
             StopReason::Budget(BudgetKind::Attempts),
             StopReason::RetriesExhausted,
             StopReason::LadderExhausted,
+            StopReason::NoText,
             StopReason::Unhandled,
         ]
     }
@@ -489,7 +490,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 6 * 10, "a reason or a source kind went missing");
+        assert_eq!(checked, 7 * 10, "a reason or a source kind went missing");
     }
 
     /// The bare call errors keep their codes too, so the same 429 lands on the

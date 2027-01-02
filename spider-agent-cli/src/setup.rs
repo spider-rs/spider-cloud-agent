@@ -1,11 +1,12 @@
 //! Turning a command line into a client, a need and a list of addresses.
 
 use std::io::{IsTerminal, Read};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use url::Url;
+use url::{ParseError, Url};
 
 use spider_cloud_agent::auth::router::{self, StoredRouter};
 use spider_cloud_agent::params::{Cache, CacheControl, Country, ProxyPool, RequestMode};
@@ -88,16 +89,39 @@ fn lines(text: &str) -> Vec<String> {
 pub fn parse_all(raw: &[String]) -> Run<Vec<Url>> {
     let mut out = Vec::with_capacity(raw.len());
     for one in raw {
-        out.push(Url::parse(one).map_err(|e| {
+        out.push(address(one).map_err(|e| {
             let hint = if one.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                ". If you meant a command, spider-agent --help lists them."
+                ". If you meant a command, spider-agent --help lists them.".to_string()
+            } else if Path::new(one).is_file() {
+                format!(". It is a file here. --urls-from {one} reads the links in it.")
             } else {
-                ""
+                String::new()
             };
             Failure::usage(format!("{one} is not an address: {e}{hint}"))
         })?);
     }
     Ok(out)
+}
+
+/// The address that a text is for. A person leaves the scheme off.
+pub fn address(typed: &str) -> Result<Url, ParseError> {
+    match Url::parse(typed) {
+        Err(ParseError::RelativeUrlWithoutBase) if starts_with_a_host(typed) => {
+            Url::parse(&format!("https://{typed}"))
+        }
+        parsed => parsed,
+    }
+}
+
+/// Whether it starts with the name of a site, such as `example.com`. The name of
+/// a file on this machine can look the same.
+fn starts_with_a_host(typed: &str) -> bool {
+    let host = typed.split(['/', '?', '#']).next().unwrap_or_default();
+    let named = |part: &str| {
+        let fits = |one: char| one.is_alphanumeric() || matches!(one, '-' | '_');
+        !part.is_empty() && part.chars().all(fits)
+    };
+    host.contains('.') && host.split('.').all(named) && !Path::new(typed).is_file()
 }
 
 /// What the run asks the service for.
@@ -555,6 +579,45 @@ mod tests {
         let failed = parse_all(&["not a url".to_string()]).expect_err("a usage failure");
         assert_eq!(failed.code, Code::Usage);
         assert!(failed.message.contains("not a url"), "{failed}");
+    }
+
+    #[test]
+    fn an_address_can_leave_its_scheme_off() {
+        for (typed, want) in [
+            ("example.com", "https://example.com/"),
+            (
+                "Docs.Example.com/a?b=c#d",
+                "https://docs.example.com/a?b=c#d",
+            ),
+            (
+                "my_shop.example.co.uk?a",
+                "https://my_shop.example.co.uk/?a",
+            ),
+            ("http://example.com/a", "http://example.com/a"),
+        ] {
+            let parsed = address(typed).map(|url| url.to_string());
+            assert_eq!(parsed.as_deref(), Ok(want), "{typed}");
+        }
+        for typed in [
+            "scrap",
+            "a b.com",
+            "ann@example.com",
+            ".com",
+            "example..com",
+            "./a.b",
+            "a/b.c",
+            "",
+        ] {
+            assert!(address(typed).is_err(), "{typed}");
+        }
+        // The tests run in the folder of this crate, which has that file.
+        let failed = parse_all(&["Cargo.toml".to_string()]).expect_err("a usage failure");
+        assert!(
+            failed.message.contains("--urls-from Cargo.toml"),
+            "{failed}"
+        );
+        let failed = parse_all(&["scrap".to_string()]).expect_err("a usage failure");
+        assert!(failed.message.contains("--help"), "{failed}");
     }
 
     #[test]
