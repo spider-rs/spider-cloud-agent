@@ -1,6 +1,7 @@
 //! Turning a command line into a client, a need and a list of addresses.
 
 use std::io::{IsTerminal, Read};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -105,23 +106,55 @@ pub fn parse_all(raw: &[String]) -> Run<Vec<Url>> {
 
 /// The address that a text is for. A person leaves the scheme off.
 pub fn address(typed: &str) -> Result<Url, ParseError> {
-    match Url::parse(typed) {
-        Err(ParseError::RelativeUrlWithoutBase) if starts_with_a_host(typed) => {
-            Url::parse(&format!("https://{typed}"))
-        }
-        parsed => parsed,
+    // This comes first, because the name of a site before a port reads as a
+    // scheme, as in `example.com:8080`.
+    if starts_with_a_host(typed) {
+        return Url::parse(&format!("https://{typed}"));
     }
+    let parsed = Url::parse(typed)?;
+    if parsed.scheme().contains('.') {
+        return Err(ParseError::InvalidPort);
+    }
+    Ok(parsed)
 }
 
-/// Whether it starts with the name of a site, such as `example.com`. The name of
-/// a file on this machine can look the same.
+/// What the name of a file ends with, where no site has such a name.
+const FILES: [&str; 37] = [
+    "bak", "cfg", "conf", "css", "csv", "doc", "docx", "gif", "gz", "htm", "html", "ini", "jpeg",
+    "jpg", "js", "json", "jsonl", "lock", "log", "ndjson", "pdf", "png", "ppt", "pptx", "rtf",
+    "sql", "svg", "tar", "toml", "ts", "tsv", "txt", "webp", "xls", "xlsx", "xml", "yaml",
+];
+
+/// What the names of sites and those of files both end with. A file with such a
+/// name has it in capitals when it is a README or the like.
+const SHARED: [&str; 5] = ["md", "py", "rs", "sh", "zip"];
+
+/// Whether it starts with the name of a site, such as `example.com`, or with the
+/// four numbers of one. A version has dots as well, and so has the name of a
+/// file, whether that is on this machine or not.
 fn starts_with_a_host(typed: &str) -> bool {
-    let host = typed.split(['/', '?', '#']).next().unwrap_or_default();
+    let place = typed.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = place.split_once(':').unwrap_or((place, "443"));
+    if port.parse::<u16>().is_err() || Path::new(typed).is_file() {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
     let named = |part: &str| {
         let fits = |one: char| one.is_alphanumeric() || matches!(one, '-' | '_');
         !part.is_empty() && part.chars().all(fits)
     };
-    host.contains('.') && host.split('.').all(named) && !Path::new(typed).is_file()
+    let Some((name, end)) = host.rsplit_once('.') else {
+        return false;
+    };
+    let end = end.to_lowercase();
+    // A name in another alphabet can be written in this one, and then it has
+    // numbers in it.
+    let ends = end.starts_with("xn--") || end.chars().all(char::is_alphabetic);
+    let capitals = place == typed && !name.contains(char::is_lowercase);
+    let file = FILES.contains(&end.as_str()) || (capitals && SHARED.contains(&end.as_str()));
+    host.split('.').all(named) && ends && !file
 }
 
 /// What the run asks the service for.
@@ -594,6 +627,20 @@ mod tests {
                 "https://my_shop.example.co.uk/?a",
             ),
             ("http://example.com/a", "http://example.com/a"),
+            ("example.com:8080/a?b", "https://example.com:8080/a?b"),
+            ("example.com:443", "https://example.com/"),
+            ("203.0.113.7:8080/x", "https://203.0.113.7:8080/x"),
+            ("198.51.100.1/admin", "https://198.51.100.1/admin"),
+            ("docs.rs/tokio", "https://docs.rs/tokio"),
+            ("obsidian.md", "https://obsidian.md/"),
+            ("Example.sh", "https://example.sh/"),
+            ("README.md/x", "https://readme.md/x"),
+            ("example.com/report.pdf", "https://example.com/report.pdf"),
+            ("b\u{fc}cher.de", "https://xn--bcher-kva.de/"),
+            ("xn--e1afmkfd.xn--p1ai", "https://xn--e1afmkfd.xn--p1ai/"),
+            // These have a scheme, or what reads as one.
+            ("intranet:3000", "intranet:3000"),
+            ("mailto:ann@example.com", "mailto:ann@example.com"),
         ] {
             let parsed = address(typed).map(|url| url.to_string());
             assert_eq!(parsed.as_deref(), Ok(want), "{typed}");
@@ -607,6 +654,26 @@ mod tests {
             "./a.b",
             "a/b.c",
             "",
+            // A version, a number, and too many or too large ones for a host.
+            "1.5",
+            "0.12.0",
+            "v1.5",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            // A file that is not there.
+            "report.pdf",
+            "node.js",
+            "file.tar.gz",
+            "Urls.TXT",
+            "README.md",
+            "NOTES.md",
+            "SETUP.PY",
+            "a.7z",
+            "page.html/a",
+            // No port.
+            "example.com:",
+            "example.com:a",
+            "example.com:99999",
         ] {
             assert!(address(typed).is_err(), "{typed}");
         }

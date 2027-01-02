@@ -22,7 +22,7 @@
 //! routing hint that is one attempt stale changes which settings are tried
 //! first, and the policy engine reads what actually came back.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use spider_route::{registrable_domain, AttemptOutcome, SiteMemory, StatusClass};
 use url::Url;
@@ -40,6 +40,11 @@ const MIN_CAPACITY: usize = 16;
 /// The most slots a store may have, which is where bounded stops being a word
 /// and starts being a number.
 const MAX_CAPACITY: usize = 65_536;
+
+/// How many pages in a row a browser has to have no more of, before the next
+/// one on the site is left as it came. One of them can be a page that is
+/// complete, on a site whose other pages are not.
+const ENOUGH: u8 = 2;
 
 /// How much one observation moves the success rate.
 ///
@@ -60,14 +65,14 @@ pub struct SiteMemoryStore {
 ///
 /// `key` is zero while the slot has never held a site. `packed` holds the
 /// memory as a single word, so a reader sees four fields from one attempt
-/// rather than a mixture of two. `plain` stands alone: it is set once and
-/// says nothing about any of the four.
+/// rather than a mixture of two. `plain` stands alone, and says nothing about
+/// any of the four.
 #[derive(Debug, Default)]
 struct Slot {
     key: AtomicU64,
     packed: AtomicU64,
-    /// Whether a browser had no more of a page here than a plain request.
-    plain: AtomicBool,
+    /// How many pages in a row a browser had no more of than a plain request.
+    plain: AtomicU8,
 }
 
 impl Default for SiteMemoryStore {
@@ -154,20 +159,31 @@ impl SiteMemoryStore {
     }
 
     /// Note that a browser had no more of a page on this site than a plain
-    /// request did, so the next page that says next to nothing is not asked for
-    /// twice.
-    pub(crate) fn no_more_in_a_browser(&self, url: &Url) {
+    /// request did, so that after a few of them a page that says little is not
+    /// asked for twice. `for_good` says that one is enough.
+    pub(crate) fn no_more_in_a_browser(&self, url: &Url, for_good: bool) {
         if let Some(slot) = self.claimed(url) {
-            slot.plain.store(true, Ordering::Relaxed);
+            let held = slot.plain.load(Ordering::Relaxed);
+            let next = if for_good {
+                ENOUGH
+            } else {
+                held.saturating_add(1)
+            };
+            slot.plain.store(next, Ordering::Relaxed);
         }
     }
 
-    /// Whether that is known of this site.
+    /// Note that a browser did have more of one.
+    pub(crate) fn more_in_a_browser(&self, url: &Url) {
+        if let Some(slot) = self.held(url) {
+            slot.plain.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a browser is known to have no more of the pages on this site.
     pub(crate) fn has_no_more_in_a_browser(&self, url: &Url) -> bool {
-        let found = key_of(url).and_then(|key| Some((key, self.slot(key)?)));
-        found.is_some_and(|(key, slot)| {
-            slot.key.load(Ordering::Relaxed) == key && slot.plain.load(Ordering::Relaxed)
-        })
+        self.held(url)
+            .is_some_and(|slot| slot.plain.load(Ordering::Relaxed) >= ENOUGH)
     }
 
     /// Write a record directly, replacing whatever was there.
@@ -183,8 +199,15 @@ impl SiteMemoryStore {
         for slot in &self.slots {
             slot.key.store(0, Ordering::Relaxed);
             slot.packed.store(0, Ordering::Relaxed);
-            slot.plain.store(false, Ordering::Relaxed);
+            slot.plain.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// The slot that holds the site this address belongs to, when one does.
+    fn held(&self, url: &Url) -> Option<&Slot> {
+        let key = key_of(url)?;
+        let slot = self.slot(key)?;
+        (slot.key.load(Ordering::Relaxed) == key).then_some(slot)
     }
 
     /// The slot for the site this address belongs to, taken over from another
@@ -201,7 +224,7 @@ impl SiteMemoryStore {
         if slot.key.load(Ordering::Relaxed) != key {
             slot.key.store(key, Ordering::Relaxed);
             slot.packed.store(0, Ordering::Relaxed);
-            slot.plain.store(false, Ordering::Relaxed);
+            slot.plain.store(0, Ordering::Relaxed);
         }
         Some(slot)
     }
@@ -384,10 +407,21 @@ mod tests {
             .map(|at| url(&format!("https://site{at}.example/a")))
             .find(|site| slot(site) == slot(&one))
             .expect("a neighbor");
-        assert!(!store.has_no_more_in_a_browser(&one));
-        store.no_more_in_a_browser(&one);
+        // One page can be complete on a site whose others are not, and a page
+        // that a browser had more of starts the count again.
+        for more in [true, false] {
+            store.no_more_in_a_browser(&one, false);
+            assert!(!store.has_no_more_in_a_browser(&one), "{more}");
+            if more {
+                store.more_in_a_browser(&one);
+            }
+        }
+        store.more_in_a_browser(&other);
+        store.no_more_in_a_browser(&one, false);
         assert!(store.has_no_more_in_a_browser(&url("https://www.example.com/b")));
         assert!(!store.has_no_more_in_a_browser(&other));
+        store.more_in_a_browser(&one);
+        store.no_more_in_a_browser(&one, true);
 
         // It says nothing about how the site answers, and that says nothing
         // about it.
@@ -397,12 +431,13 @@ mod tests {
 
         store.observe(&other, &AttemptOutcome::ok(900, 20));
         assert!(!store.has_no_more_in_a_browser(&other));
-        store.no_more_in_a_browser(&one);
+        store.no_more_in_a_browser(&one, true);
         store.clear();
         assert!(!store.has_no_more_in_a_browser(&one));
 
         let none = SiteMemoryStore::new(0);
-        none.no_more_in_a_browser(&one);
+        none.no_more_in_a_browser(&one, true);
+        none.more_in_a_browser(&one);
         assert!(!none.has_no_more_in_a_browser(&one));
     }
 

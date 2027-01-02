@@ -47,6 +47,8 @@ pub struct Record {
     facts: Vec<(String, Value)>,
     /// Whether its own link has all of it, so a list can hold less.
     linked: bool,
+    /// Whether its text is a file the way its site draws it.
+    redrawn: bool,
 }
 
 impl Record {
@@ -64,6 +66,18 @@ impl Record {
         if !silent {
             self.facts.push((name.to_string(), value));
         }
+        self
+    }
+
+    /// Put a file's text in it, as the file has it. A space at its start can
+    /// stand for a column, and a screen is given none of the codes in it.
+    fn holding(mut self, text: &str) -> Record {
+        let text = text.trim_end_matches(['\n', '\r']);
+        self.facts.retain(|(name, _)| name != "text");
+        if !text.is_empty() {
+            self.facts.push(("text".to_string(), Value::from(text)));
+        }
+        self.redrawn = false;
         self
     }
 
@@ -107,21 +121,37 @@ impl Record {
     }
 
     /// Cut it to a ceiling from its end, where the long text is. The first
-    /// fact stays, because it says what this is.
+    /// fact stays, because it says what this is, and the names of the ones that
+    /// went are there, because a fact that is missing reads as one that is not
+    /// so.
     fn cut(&mut self, ceiling: usize) {
-        while self.facts.len() > 1 && max_tokens(&self.lines()) > ceiling {
+        let mut gone: Vec<String> = Vec::new();
+        let said = |gone: &[String]| match gone {
+            [] => String::new(),
+            gone => format!("\nleft_out: {}", gone.join(", ")),
+        };
+        while self.facts.len() > 1 && max_tokens(&(self.lines() + &said(&gone))) > ceiling {
             let Some((name, value)) = self.facts.pop() else {
-                return;
+                break;
             };
-            let Value::String(text) = value else {
-                continue;
+            let before = max_tokens(&format!("{}\n{name}: {}", self.lines(), said(&gone)));
+            let room = ceiling.saturating_sub(before);
+            let less = match value {
+                Value::String(text) => Some(truncate_to_tokens(&text, room).0)
+                    .filter(|text| !text.is_empty())
+                    .map(Value::String),
+                Value::Array(list) => some_of(&list, room),
+                _ => None,
             };
-            let before = max_tokens(&format!("{}\n{name}: ", self.lines()));
-            let (text, _) = truncate_to_tokens(&text, ceiling.saturating_sub(before));
-            if !text.is_empty() {
-                self.facts.push((name, Value::String(text)));
-                return;
+            if let Some(less) = less {
+                self.facts.push((name, less));
+                break;
             }
+            gone.insert(0, name);
+        }
+        if !gone.is_empty() {
+            let gone = Value::from(gone.join(", "));
+            self.facts.push(("left_out".to_string(), gone));
         }
     }
 
@@ -130,16 +160,55 @@ impl Record {
             .facts
             .iter()
             .map(|(name, value)| match value {
-                Value::String(text) => format!("{name}: {text}"),
+                Value::String(text) if LONG.contains(&name.as_str()) => format!("{name}: {text}"),
+                Value::String(text) => format!("{name}: {}", one_line(text)),
                 Value::Array(list) if list.iter().all(Value::is_string) => {
-                    let said: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-                    format!("{name}: {}", said.join("; "))
+                    let said = list.iter().filter_map(Value::as_str);
+                    let said: Vec<String> = said.map(one_line).collect();
+                    // What one package needs can have that mark in it.
+                    if said.iter().any(|one| one.contains(';')) {
+                        format!("{name}:\n- {}", said.join("\n- "))
+                    } else {
+                        format!("{name}: {}", said.join("; "))
+                    }
                 }
                 other => format!("{name}: {other}"),
             })
             .collect();
         facts.join("\n")
     }
+}
+
+/// The facts that are a text of more than one line.
+const LONG: [&str; 3] = ["text", "shared_text", "changes"];
+
+/// A fact on a line of its own. One that somebody wrote with a line break in it
+/// could otherwise state the facts below it.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+/// The first lines of a list that fit under a ceiling, and how many more there
+/// are. Nothing, when not one fits.
+fn some_of(list: &[Value], ceiling: usize) -> Option<Value> {
+    let lines: Vec<&str> = list.iter().map(Value::as_str).collect::<Option<_>>()?;
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = max_tokens(&format!("and {} more", lines.len()));
+    for line in &lines {
+        used += max_tokens(&format!("\n- {line}"));
+        if used > ceiling {
+            break;
+        }
+        kept.push((*line).to_string());
+    }
+    let more = lines.len() - kept.len();
+    if kept.is_empty() {
+        return None;
+    }
+    if more > 0 {
+        kept.push(format!("and {more} more"));
+    }
+    Some(Value::from(kept))
 }
 
 /// Cut the long texts of the entries whose own link has the rest. What was
@@ -162,8 +231,9 @@ pub fn shorten(records: &mut [Record]) {
 /// Keep the records that fit under a ceiling, and say how many went.
 ///
 /// They go whole and from the end, because half of a record reads as all of
-/// it. The first one is what the page is about, so its text is cut instead.
-/// The cost is counted the way a page's is.
+/// it. The first one is what the page is about, so its text is cut instead, and
+/// so is that of a file, where the cut is marked. The cost is counted the way a
+/// page's is.
 pub fn fit(records: &mut Vec<Record>, ceiling: usize) -> usize {
     let before = records.len();
     let mut room = ceiling;
@@ -177,10 +247,17 @@ pub fn fit(records: &mut Vec<Record>, ceiling: usize) -> usize {
             None => false,
         })
         .count();
+    let next = records.get(kept).filter(|one| kept > 0 && one.has("file"));
+    let some = next.cloned().and_then(|mut file| {
+        file.cut(room);
+        let fits = max_tokens(&file.lines()) <= room;
+        (fits && file.has("text")).then_some(file)
+    });
     records.truncate(kept.max(1));
     if let (0, Some(first)) = (kept, records.first_mut()) {
         first.cut(ceiling);
     }
+    records.extend(some);
     before - records.len()
 }
 
@@ -200,10 +277,23 @@ pub fn fact(name: &str, value: &Value) -> Option<Value> {
             seconds(Some(value)).or_else(written).map(Value::from)
         }
         "length" => clock(value).map(Value::from),
-        // Some packages have all the words of it there.
+        // Some packages have all the words of it there, or a list of what they
+        // are filed under. An old one on npm can have several.
         "license" => {
-            let whole = |text: &str| text.chars().count() > NAMED;
-            (!value.as_str().is_some_and(whole)).then(|| value.clone())
+            let named = |one: &Value| {
+                let name = one.as_str().or_else(|| one.get("type")?.as_str())?;
+                let name = match name.strip_prefix("License :: ") {
+                    Some(filed) => filed.rsplit(" :: ").next()?,
+                    None if name.contains(" :: ") => return None,
+                    None => name,
+                };
+                let short = name.chars().count() <= NAMED && name != "OSI Approved";
+                (short && !name.trim().is_empty()).then(|| name.to_string())
+            };
+            let names: Vec<String> = several(value).iter().filter_map(named).collect();
+            let name = if value.is_array() { None } else { named(value) };
+            name.or_else(|| (!names.is_empty()).then(|| names.join(", ")))
+                .map(Value::from)
         }
         // An npm package can name it the way git does, or without its host when
         // that is GitHub.
@@ -222,7 +312,14 @@ pub fn fact(name: &str, value: &Value) -> Option<Value> {
         }),
         // Names with a version or an address each, or a list of such lines. What
         // only an extra of a package needs is left out.
-        "requires" | "peers" | "engines" | "links" => {
+        "optional_peers" => {
+            let marked =
+                |(_, of): &(&String, &Value)| of.get("optional") == Some(&Value::Bool(true));
+            let names = value.as_object()?.iter().filter(marked);
+            let names: Vec<String> = names.map(|(name, _)| name.clone()).collect();
+            (!names.is_empty()).then(|| Value::from(names))
+        }
+        "requires" | "optional" | "peers" | "engines" | "links" => {
             let line = |(name, of): (&String, &Value)| Some(format!("{name} {}", of.as_str()?));
             let lines: Vec<String> = match value {
                 Value::Object(named) => named.iter().filter_map(line).collect(),
@@ -351,16 +448,24 @@ impl Reader {
         self == Reader::Gist
     }
 
-    /// The files that its page leaves out and that are worth asking for.
-    pub fn left_out(self, page: &str, most: usize) -> Vec<Url> {
+    /// The files that its page leaves out or draws, and that are worth asking
+    /// for. The one that the link is for comes first, and then those that the
+    /// page has no text of.
+    pub fn left_out(self, page: &str, most: usize, link: &Url) -> Vec<Url> {
         if !self.leaves_out() {
             return Vec::new();
         }
         let said = answer(page);
         let shown = said.as_ref().and_then(|said| said.get("div")?.as_str());
         let files = GistFile::all(shown.unwrap_or_default()).take(most);
-        let apart = files.filter(GistFile::is_apart);
-        let apart = apart.filter_map(|file| file.url?.parse().ok());
+        let apart = files.filter(|file| file.is_apart() || file.is_drawn());
+        let mut apart: Vec<GistFile<'_>> = apart.collect();
+        let wanted = in_gist(link).map(|(file, _)| file);
+        apart.sort_by_key(|file| {
+            let name = file.name.as_deref().map(anchor);
+            (wanted.is_none() || name != wanted, file.is_drawn())
+        });
+        let apart = apart.into_iter().filter_map(|file| file.url?.parse().ok());
         apart.take(PARTS).collect()
     }
 
@@ -478,12 +583,24 @@ pub fn lines(mark: &str) -> Option<(usize, usize)> {
 /// The file itself is JSON that holds each picture as text, and it can be ten
 /// times as long as what a person reads there.
 pub fn notebook(file: &str) -> Option<(String, usize)> {
-    // A file can be long, and one of these says so of itself.
-    if !file.trim_start().starts_with('{') || !file.contains("\"nbformat\"") {
+    if !is_notebook(file) {
         return None;
     }
-    let book: Value = serde_json::from_str(file).ok()?;
-    let cells = book.get("cells")?.as_array()?;
+    // Python writes a number that is none in a way that JSON does not know.
+    let book = value(file)?;
+    // The cells of an old one are on sheets.
+    let sheets = || {
+        let sheets = book.get("worksheets")?.as_array()?;
+        (!sheets.is_empty()).then_some(sheets)
+    };
+    let cells: Vec<&Value> = match book.get("cells").and_then(Value::as_array) {
+        Some(cells) => cells.iter().collect(),
+        None => sheets()?
+            .iter()
+            .filter_map(|sheet| sheet.get("cells")?.as_array())
+            .flatten()
+            .collect(),
+    };
     let named = |place: &str| book.pointer(place).and_then(Value::as_str);
     let language = named("/metadata/language_info/name")
         .or_else(|| named("/metadata/kernelspec/language"))
@@ -493,22 +610,37 @@ pub fn notebook(file: &str) -> Option<(String, usize)> {
         .unwrap_or_default();
     let (mut parts, mut pictures) = (Vec::new(), 0);
     for cell in cells {
-        let source = joined(cell.get("source"));
+        let source = joined(cell.get("source").or_else(|| cell.get("input")));
         let source = source.trim_matches('\n');
-        if cell.get("cell_type").and_then(Value::as_str) != Some("code") {
-            let (words, held) = pictureless(source);
-            let beside = cell.get("attachments").and_then(Value::as_object);
-            pictures += held + beside.map_or(0, Map::len);
-            parts.push(words);
-            continue;
+        match cell.get("cell_type").and_then(Value::as_str) {
+            Some("code") => {}
+            // It can have any of Markdown's marks in it, and means none of them.
+            Some("raw") if !source.trim().is_empty() => {
+                parts.push(fenced("", source));
+                continue;
+            }
+            kind => {
+                let level = cell.get("level").and_then(Value::as_u64);
+                let level = level.filter(|_| kind == Some("heading"));
+                let mark = level.map_or(String::new(), |level| {
+                    "#".repeat(level.clamp(1, 6) as usize) + " "
+                });
+                let (words, held) = pictureless(source);
+                let beside = cell.get("attachments").and_then(Value::as_object);
+                pictures += held + beside.map_or(0, Map::len);
+                parts.push(mark + &words);
+                continue;
+            }
         }
         if !source.trim().is_empty() {
-            parts.push(fenced(language, source));
+            let own = cell.get("language").and_then(Value::as_str);
+            let own = own.filter(|name| name.chars().all(char::is_alphanumeric));
+            parts.push(fenced(own.unwrap_or(language), source));
         }
         let outputs = cell.get("outputs").and_then(Value::as_array);
         for output in outputs.into_iter().flatten() {
-            pictures += usize::from(drawn(output));
-            let said = printed(output);
+            let (said, held) = printed(output);
+            pictures += held;
             if !said.is_empty() {
                 parts.push(fenced("output", &said));
             }
@@ -516,6 +648,12 @@ pub fn notebook(file: &str) -> Option<(String, usize)> {
     }
     parts.retain(|part| !part.trim().is_empty());
     Some((parts.join("\n\n"), pictures))
+}
+
+/// Whether a file says of itself that it is a notebook. One can be long, so it
+/// is not read for that.
+pub fn is_notebook(file: &str) -> bool {
+    file.trim_start().starts_with('{') && file.contains("\"nbformat\"")
 }
 
 /// A text that a notebook keeps whole or as a list of its lines.
@@ -527,29 +665,94 @@ fn joined(text: Option<&Value>) -> String {
     }
 }
 
-/// Whether the code in a notebook answered with a picture or a chart.
-fn drawn(output: &Value) -> bool {
-    let kinds = output.get("data").and_then(Value::as_object);
-    let mut kinds = kinds.into_iter().flat_map(Map::keys);
-    kinds.any(|kind| kind.starts_with("image/") || kind.contains("plotly") || kind.contains("vega"))
-}
+/// What is in the type of an answer that is a picture or a chart. An old
+/// notebook has only the end of it.
+const DRAWN: [&str; 9] = [
+    "image/",
+    "bokeh",
+    "geo+json",
+    "holoviews",
+    "jpeg",
+    "plotly",
+    "png",
+    "svg",
+    "vega",
+];
 
-/// What the code in a notebook answered, as far as it is words.
-fn printed(output: &Value) -> String {
-    let data = |kind: &str| joined(output.get("data").and_then(|data| data.get(kind)));
-    let bare = data("text/plain");
-    let mut said = vec![joined(output.get("text")), data("text/markdown")];
-    if let Some(name) = output.get("ename").and_then(Value::as_str) {
-        said.push(format!("{name}: {}", joined(output.get("evalue"))));
-    }
+/// What a piece of markup has in it that shows a picture or a page.
+const SHOWS: [&str; 4] = ["<canvas", "<iframe", "<img", "<svg"];
+
+/// What a map says where its notebook is not trusted to run scripts.
+const UNTRUSTED: &str = "Make this Notebook Trusted to load map: File -> Trust Notebook";
+
+/// What the code in a notebook answered, as far as it is words, and how many
+/// pictures and charts it has besides them.
+fn printed(output: &Value) -> (String, usize) {
+    // An old notebook has each kind in the answer itself, and the words of it
+    // where what was printed is now.
+    let kinds = output.get("data").unwrap_or(output).as_object();
+    let data = |kind: &str| {
+        let old = kind.rsplit('/').next().unwrap_or_default();
+        joined(kinds.and_then(|kinds| kinds.get(kind).or_else(|| kinds.get(old))))
+    };
+    let kind = output.get("output_type").and_then(Value::as_str);
+    let old = matches!(kind, Some("display_data" | "pyout")) && output.get("data").is_none();
+    let text = joined(output.get("text"));
+    let (text, bare) = if old {
+        (String::new(), text)
+    } else {
+        (text, data("text/plain"))
+    };
+    let (marked, mut held) = pictureless(&data("text/markdown"));
+    let mut said = vec![text, marked, failed(output)];
     // Some answers have only a name in words, such as `<IPython.core.display.HTML
     // object>`, and what they show is there in another kind.
-    if bare.is_empty() || (bare.starts_with('<') && bare.ends_with('>')) {
-        said.extend([plain(&data("text/html"), false), data("text/latex")]);
+    let named = bare.starts_with('<') && bare.ends_with('>');
+    let html = data("text/html");
+    let mut shows = false;
+    if bare.is_empty() || named {
+        said.push(plain(&html, false).replace(UNTRUSTED, ""));
+        said.push(data("text/latex"));
+        shows = SHOWS.iter().any(|mark| html.contains(mark));
     }
-    said.push(bare);
+    if !named || html.trim().is_empty() {
+        said.push(bare);
+    }
     let said = said.into_iter().find(|one| !one.trim().is_empty());
-    ends(settled(&said.unwrap_or_default()).trim_matches('\n'))
+    let said = said.unwrap_or_default();
+    let has = |names: &dyn Fn(&str) -> bool| {
+        kinds.is_some_and(|kinds| kinds.keys().any(|kind| names(kind)))
+    };
+    // What only a script or a program of its own draws has no words at all.
+    let other = |kind: &str| {
+        let old = matches!(kind, "html" | "javascript" | "json");
+        old || (kind.contains('/') && kind != "text/plain")
+    };
+    let drawn = has(&|kind| DRAWN.iter().any(|mark| kind.contains(mark)));
+    if drawn || shows || (said.is_empty() && held == 0 && has(&other)) {
+        held += 1;
+    }
+    (ends(settled(&said).trim_matches('\n')), held)
+}
+
+/// What the code in a notebook ended on, with the line where it did.
+fn failed(output: &Value) -> String {
+    let text = |name: &str| joined(output.get(name));
+    let trace = output.get("traceback").and_then(Value::as_array);
+    let trace = trace.into_iter().flatten().filter_map(Value::as_str);
+    let trace = trace.collect::<Vec<_>>().join("\n");
+    let (name, value) = (text("ename"), text("evalue"));
+    let error = match (name.is_empty(), value.is_empty()) {
+        (false, false) => format!("{name}: {value}"),
+        _ => name + &value,
+    };
+    if trace.trim().is_empty() {
+        error
+    } else if settled(&trace).contains(&error) {
+        trace
+    } else {
+        format!("{trace}\n{error}")
+    }
 }
 
 /// What a terminal shows of a text that goes back over its own line, as a
@@ -567,12 +770,31 @@ fn settled(text: &str) -> String {
                 '\r' => at = 0,
                 '\u{8}' => at = at.saturating_sub(1),
                 '\u{1b}' => {
-                    // A color goes on to the first letter after this.
+                    // A color goes on to the first letter after this, and so
+                    // does what clears the line or a part of it.
                     if rest.as_str().starts_with('[') {
-                        rest.find(char::is_ascii_alphabetic);
+                        let code = rest.as_str();
+                        let clears = rest.find(char::is_ascii_alphabetic) == Some('K');
+                        match code.get(1..2).filter(|_| clears) {
+                            Some("K" | "0") => shown.truncate(at),
+                            Some("1") => shown.iter_mut().take(at + 1).for_each(|one| *one = ' '),
+                            Some("2") => shown.clear(),
+                            _ => {}
+                        }
+                    } else if let Some(name) = rest.as_str().strip_prefix(']') {
+                        // The address of a link, or the title of the window.
+                        let end = name.find(['\u{7}', '\u{1b}']);
+                        let after = end.and_then(|end| name.get(end..)).unwrap_or_default();
+                        let after = after
+                            .strip_prefix("\u{1b}\\")
+                            .unwrap_or_else(|| after.strip_prefix('\u{7}').unwrap_or(after));
+                        rest = after.chars();
                     }
                 }
                 _ => {
+                    while shown.len() < at {
+                        shown.push(' ');
+                    }
                     match shown.get_mut(at) {
                         Some(place) => *place = one,
                         None => shown.push(one),
@@ -618,10 +840,8 @@ fn pictureless(text: &str) -> (String, usize) {
     let mut out = pieces.next().unwrap_or_default().to_string();
     let mut count = 0;
     for piece in pieces {
-        // One ends with the link or the tag that it is in, and what is shorter
-        // than any picture is only a word about them.
-        let end = piece.find([')', '>', '"', '\'', ' ', '\n']);
-        let end = end.unwrap_or(piece.len());
+        // What is shorter than any picture is only a word about them.
+        let end = picture(piece);
         if end > 100 {
             count += 1;
             out.push_str(piece.get(end..).unwrap_or_default());
@@ -633,6 +853,46 @@ fn pictureless(text: &str) -> (String, usize) {
     (out, count)
 }
 
+/// How much of a text is the rest of the picture that it begins with, in bytes.
+fn picture(text: &str) -> usize {
+    let kind = |one: char| one.is_ascii_alphanumeric() || ".+;=-".contains(one);
+    let Some(comma) = text.find(|one| !kind(one)) else {
+        return 0;
+    };
+    let (head, rest) = text.split_at_checked(comma).unwrap_or_default();
+    let Some(body) = rest.strip_prefix(',') else {
+        return 0;
+    };
+    if !head.ends_with(";base64") {
+        // One that is written out ends with the link or the tag that it is in.
+        let ends = |one: char| !one.is_ascii() || one.is_whitespace() || "()<>[]\"'`".contains(one);
+        return comma + 1 + body.find(ends).unwrap_or(body.len());
+    }
+    let letter = |one: char| one.is_ascii_alphanumeric() || "+/=%".contains(one);
+    let run = |text: &str| text.find(|one| !letter(one)).unwrap_or(text.len());
+    let mut end = run(body);
+    let mut line = end;
+    // Some programs write it in lines of one length, with a shorter last one.
+    while (60..=120).contains(&line) {
+        let after = body.get(end..).unwrap_or_default();
+        let Some(next) = after.strip_prefix("\r\n").or(after.strip_prefix('\n')) else {
+            break;
+        };
+        let more = run(next);
+        let on = next.get(more..).unwrap_or_default();
+        let whole = more == line || on.is_empty() || on.starts_with([')', '"', '\'', '>', '`']);
+        if more == 0
+            || more > line
+            || !(whole || next.get(..more).unwrap_or_default().ends_with('='))
+        {
+            break;
+        }
+        end = body.len() - on.len();
+        line = more;
+    }
+    comma + 1 + end
+}
+
 /// What to put after a file that its site shows the first megabyte of.
 const CUT: &str = "...[the rest is left out here, and the url has all of it]";
 
@@ -642,6 +902,8 @@ const CUT: &str = "...[the rest is left out here, and the url has all of it]";
 fn gist(page: &str, most: usize) -> Option<Vec<Record>> {
     let said = answer(page)?;
     let shown = said.get("div")?.as_str()?;
+    // Every gist has a file, so a page with none is not one of it.
+    GistFile::all(shown).next()?;
     let about = Record::default()
         .with("about", said.get("description").cloned())
         .with("author", said.get("owner").cloned())
@@ -658,20 +920,41 @@ fn gist(page: &str, most: usize) -> Option<Vec<Record>> {
             .filter_map(|line| line.split_once('>')?.1.split_once("</td>"))
             .map(|(line, _)| line.trim_end_matches('\n'))
             .collect();
-        let mut text = if code.is_empty() {
+        let redrawn = code.is_empty();
+        let mut text = if redrawn {
             inner(file.shown, "<article").map(marked)
         } else {
-            Some(plain(&format!("<pre>{}</pre>", code.join("\n")), false))
+            let code: Vec<String> = code.into_iter().map(untagged).collect();
+            Some(code.join("\n"))
         };
-        if file.shown.contains("class=\"render-notice") {
+        // The words of a file have no such mark as it is, so this is the page's.
+        if file.shown.contains("<div class=\"render-notice") {
             text = text.map(|text| format!("{text}\n{CUT}"));
         }
-        Record::default()
+        let one = Record::default()
             .with("file", file.name)
-            .with("url", file.url)
-            .with("text", text)
+            .with("url", file.url);
+        match text {
+            Some(text) => Record {
+                redrawn,
+                ..one.holding(&text)
+            },
+            None => one,
+        }
     });
     Some(std::iter::once(about).chain(files.take(most)).collect())
+}
+
+/// A line of code without the markup that colors it.
+fn untagged(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some((words, tag)) = opening(rest).and_then(|at| rest.split_at_checked(at)) {
+        out.push_str(&decoded(words));
+        let after = tag_end(tag).and_then(|end| tag.get(end + 1..));
+        rest = after.unwrap_or_default();
+    }
+    out + &decoded(rest)
 }
 
 /// What a line of code starts with on the page of a gist, up to the end of its
@@ -688,7 +971,7 @@ struct GistFile<'a> {
 
 impl GistFile<'_> {
     fn all(page: &str) -> impl Iterator<Item = GistFile<'_>> {
-        page.split("class=\"gist-file\"").skip(1).map(|shown| {
+        page.split("<div class=\"gist-file\"").skip(1).map(|shown| {
             // The address of the file itself comes before the one of its place
             // in the gist, which has its name for its words.
             let of = |mark: &str| {
@@ -714,6 +997,67 @@ impl GistFile<'_> {
         let table = self.shown.contains("class=\"js-csv-data");
         (book || table) && !self.shown.contains(LINE)
     }
+
+    /// Whether the page has it drawn as a document, which loses what a document
+    /// has no place for, such as the numbers of its steps.
+    fn is_drawn(&self) -> bool {
+        !self.is_apart() && !self.shown.contains(LINE) && self.shown.contains("<article")
+    }
+}
+
+/// The name of a file the way the address of its place in a gist has it.
+pub fn anchor(name: &str) -> String {
+    let letter = |one: char| {
+        if one.is_alphanumeric() {
+            one.to_ascii_lowercase()
+        } else {
+            '-'
+        }
+    };
+    name.chars().map(letter).collect()
+}
+
+/// The file of a gist that a link is for, and the lines of it. Some sites name
+/// it in the path of their link.
+pub fn in_gist(link: &Url) -> Option<(String, Option<String>)> {
+    if let Some(place) = link.fragment().and_then(|at| at.strip_prefix("file-")) {
+        let marks = place.match_indices("-L").map(|(at, _)| at);
+        let parts = marks.filter_map(|at| Some((place.get(..at)?, place.get(at + 1..)?)));
+        let pointed = parts.into_iter().find(|(_, mark)| lines(mark).is_some());
+        return Some(match pointed {
+            Some((file, mark)) => (anchor(file), Some(mark.to_string())),
+            None => (anchor(place), None),
+        });
+    }
+    let last = link.path_segments()?.next_back()?;
+    let elsewhere = link.host_str() != Some("gist.github.com");
+    (elsewhere && last.contains('.')).then(|| (anchor(&percent_decoded(last)), None))
+}
+
+/// A part of an address without its escapes.
+fn percent_decoded(part: &str) -> String {
+    let form = part.replace('+', "%2B");
+    let mut pairs = url::form_urlencoded::parse(form.as_bytes());
+    pairs
+        .next()
+        .map_or(String::new(), |(text, _)| text.into_owned())
+}
+
+/// Keep of a gist what it is about and the file that a link is for, with only
+/// the lines of it that the link points to, and give what there is to say about
+/// them. All of the gist stays when `lines` has nothing, or the file no text.
+pub fn only(
+    records: &mut Vec<Record>,
+    file: &str,
+    lines: impl FnOnce(&str) -> Option<(String, Option<String>)>,
+) -> Option<String> {
+    let named = |one: &Record| one.text("file").map(anchor).as_deref() == Some(file);
+    let one = records.iter().find(|one| named(one))?;
+    let (text, said) = lines(one.text("text")?)?;
+    records.retain(|one| !one.has("file") || named(one));
+    let last = records.last_mut()?;
+    *last = std::mem::take(last).holding(&text);
+    said
 }
 
 /// How many such files of a gist are asked for. Each one takes a call.
@@ -722,14 +1066,14 @@ const PARTS: usize = 4;
 /// Put what is in the files that a page leaves out in the records it has of
 /// them, and say what is not there as it is in the file.
 pub fn completed(records: &mut [Record], parts: &[(Url, String)]) -> Option<String> {
-    let (mut books, mut pictures, mut bare) = (0, 0, 0);
+    let (mut books, mut pictures, mut bare, mut drawn) = (0, 0, 0, 0);
     for one in records.iter_mut().filter(|one| one.has("file")) {
-        if one.has("text") {
+        if one.has("text") && !one.redrawn {
             continue;
         }
         let at = one.url();
         let Some((_, text)) = parts.iter().find(|(part, _)| Some(part) == at.as_ref()) else {
-            bare += 1;
+            *(if one.redrawn { &mut drawn } else { &mut bare }) += 1;
             continue;
         };
         let text = file(text);
@@ -740,7 +1084,7 @@ pub fn completed(records: &mut [Record], parts: &[(Url, String)]) -> Option<Stri
             }
             None => text.into_owned(),
         };
-        *one = std::mem::take(one).with("text", Some(text));
+        *one = std::mem::take(one).holding(&text);
     }
     let without = match pictures {
         0 => String::new(),
@@ -753,7 +1097,17 @@ pub fn completed(records: &mut [Record], parts: &[(Url, String)]) -> Option<Stri
         1 => Some("One of the files has no text here.".to_string()),
         many => Some(format!("{many} of the files have no text here.")),
     };
-    let said: Vec<String> = book.into_iter().chain(bare).collect();
+    let drawn = match drawn {
+        0 => None,
+        1 => Some(
+            "One of the files is given the way GitHub shows it, without some of its marks."
+                .to_string(),
+        ),
+        many => Some(format!(
+            "{many} of the files are given the way GitHub shows them, without some of their marks."
+        )),
+    };
+    let said: Vec<String> = book.into_iter().chain(bare).chain(drawn).collect();
     (!said.is_empty()).then(|| format!("{} The url of a file has the file itself.", said.join(" ")))
 }
 
@@ -823,7 +1177,8 @@ impl DriveFile {
         let (mut kind, mut at) = (None, None);
         for one in said {
             if one.contains("export=download") {
-                at = Url::parse(one).ok();
+                // Nothing that a page says sends a request anywhere else.
+                at = at.or_else(|| Url::parse(one).ok().filter(of_google));
             } else if kind.is_none() && typed(one) {
                 kind = Some(one);
             }
@@ -868,6 +1223,13 @@ impl DriveFile {
     }
 }
 
+/// Whether an address is one where Google hands over files.
+fn of_google(at: &Url) -> bool {
+    let host = at.host_str().unwrap_or_default();
+    let known = [".google.com", ".googleusercontent.com"];
+    at.scheme() == "https" && known.iter().any(|end| host.ends_with(end))
+}
+
 /// Google's own list of what is in a folder of Google Drive.
 fn drive_folder(page: &str, most: usize) -> Option<Vec<Record>> {
     let (head, list) = page.split_once("class=\"flip-entries\"")?;
@@ -884,14 +1246,22 @@ fn drive_folder(page: &str, most: usize) -> Option<Vec<Record>> {
         });
         Record::default()
             .with("title", shown(one, "class=\"flip-entry-title\""))
-            .with("updated", day.as_deref().and_then(short_day))
+            .with(
+                "updated",
+                day.and_then(|day| short_day(&day).or_else(|| today(day))),
+            )
             .with("url", link)
     });
     Some(std::iter::once(folder).chain(files).collect())
 }
 
+/// What Google writes for a file that changed today, which is only a time.
+fn today(day: String) -> Option<String> {
+    let timed = day.contains(':') && day.starts_with(|one: char| one.is_ascii_digit());
+    timed.then_some(day)
+}
+
 /// A day as Google writes it in English, such as 6/26/19 for the 26th of June.
-/// A file that changed today has a time there.
 fn short_day(text: &str) -> Option<String> {
     let parts: Vec<u32> = text
         .split('/')
@@ -2758,20 +3128,27 @@ fn unquoted(script: &str) -> String {
 /// A browser takes more than JSON allows: the word `undefined`, a control
 /// character as it is, an escape that JSON does not know, and half of a
 /// character, which a title cut inside an emoji ends in. One of them in one
-/// title would otherwise lose the whole page.
+/// title would otherwise lose the whole page. The same goes for a number that is
+/// none or has no end.
 fn as_json(script: &str) -> String {
-    const WORD: &str = "undefined";
+    const WORDS: [&str; 3] = ["undefined", "NaN", "Infinity"];
     let mut out = String::with_capacity(script.len());
     let mut quoted = false;
     let mut rest = script;
-    while let Some(at) = rest.find(|one: char| matches!(one, '"' | '\\' | 'u') || one < ' ') {
+    while let Some(at) =
+        rest.find(|one: char| matches!(one, '"' | '\\' | 'u' | 'N' | 'I') || one < ' ')
+    {
         out.push_str(rest.get(..at).unwrap_or_default());
         let here = rest.get(at..).unwrap_or_default();
+        let word = WORDS
+            .iter()
+            .find(|word| !quoted && here.starts_with(**word));
         let taken = if quoted && here.starts_with('\\') {
             escape(here, &mut out)
-        } else if !quoted && here.starts_with(WORD) {
+        } else if let Some(word) = word {
+            out.truncate(out.trim_end_matches('-').len());
             out.push_str("null");
-            WORD.len()
+            word.len()
         } else if quoted && here.starts_with(|one| one < ' ') {
             out.push(' ');
             1
@@ -2816,6 +3193,31 @@ fn escape(text: &str, out: &mut String) -> usize {
     };
     out.push_str(text.get(..taken).unwrap_or_default());
     taken
+}
+
+/// Where the first tag or comment of a text begins. A `<` with anything else
+/// after it is one that somebody wrote, as in "p < 0.05".
+fn opening(html: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let opens = |at: &usize| {
+        let next = bytes.get(at + 1);
+        next.is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+    };
+    html.match_indices('<').map(|(at, _)| at).find(opens)
+}
+
+/// Whether the words that a tag has above the line are a power, as in `10<sup>6`
+/// and not in `1<sup>st`. They are, where they follow what can have one.
+fn is_power(before: &str, rest: &str) -> bool {
+    let Some((words, end)) = rest.find('<').and_then(|at| rest.split_at_checked(at)) else {
+        return false;
+    };
+    let words = decoded(words);
+    let bare = words.strip_prefix(['+', '-', '\u{2212}']).unwrap_or(&words);
+    let number = !bare.is_empty() && bare.chars().all(|one| one.is_ascii_digit());
+    let letter = words.chars().count() == 1 && words.chars().all(char::is_alphabetic);
+    let can = before.ends_with(|one: char| one.is_alphanumeric() || one == ')');
+    end.starts_with("</sup") && can && (number || letter)
 }
 
 /// Where the tag that opens the text ends. A quoted value may hold a `>`.
@@ -2943,7 +3345,7 @@ fn plain(html: &str, links: bool) -> String {
     let mut rest = html;
     let mut kept = false;
     let mut link: Option<(usize, String)> = None;
-    while let Some((words, tag)) = rest.find('<').and_then(|at| rest.split_at_checked(at)) {
+    while let Some((words, tag)) = opening(rest).and_then(|at| rest.split_at_checked(at)) {
         say(&mut out, &decoded(words), kept);
         if let Some(comment) = tag.strip_prefix("<!--") {
             rest = comment.split_once("-->").map_or("", |(_, after)| after);
@@ -2962,6 +3364,7 @@ fn plain(html: &str, links: bool) -> String {
                     .map_or("", |(_, after)| after);
                 rest = rest.split_once('>').map_or("", |(_, after)| after);
             }
+            "sup" if !closing && is_power(&out, rest) => out.push('^'),
             "br" if !out.ends_with("\n\n") => out.push('\n'),
             "li" if closing => {
                 // A paragraph in an entry does not set it apart from the next
@@ -3632,7 +4035,8 @@ mod tests {
 
         // Only a table and a notebook are worth a call, and only so many of them.
         let apart = |page: &str, most: usize| -> Vec<String> {
-            let files = Reader::Gist.left_out(page, most);
+            let link = "https://gist.github.com/ann/12".parse().unwrap();
+            let files = Reader::Gist.left_out(page, most, &link);
             files.iter().map(Url::to_string).collect()
         };
         let at = |name: &str| format!("https://gist.github.com/ann/12/raw/ab/{name}");
@@ -3654,7 +4058,8 @@ mod tests {
         }
         assert_eq!(apart(&gist_of(&[("a.ipynb", BIG)]), 9), [at("a.ipynb")]);
         assert_eq!(apart(&gist_of(&[("a.IPYNB", VIEWER)]), 9), [at("a.IPYNB")]);
-        assert!(Reader::YoutubeVideo.left_out(&page, 9).is_empty());
+        let link = "https://youtu.be/a".parse().unwrap();
+        assert!(Reader::YoutubeVideo.left_out(&page, 9, &link).is_empty());
     }
 
     /// What Google Drive's page for a file has in it, among much else.
@@ -3765,7 +4170,7 @@ mod tests {
                 json!({ "name": "A & B", "files": 4 }),
                 json!({ "title": "a & b.pdf", "updated": "2019-06-03", "url": bare }),
                 json!({ "title": "c", "updated": "2026-12-31", "url": format!("{bare}?usp=drive_web&resourcekey=0-d") }),
-                json!({ "title": "d", "url": "https://drive.google.com/drive/folders/A2" }),
+                json!({ "title": "d", "updated": "3:14 PM", "url": "https://drive.google.com/drive/folders/A2" }),
                 json!({ "title": "e", "url": "https://docs.google.com/document/d/A3/edit" }),
             ]
         );
@@ -3872,7 +4277,7 @@ mod tests {
             marked(html),
             "# A\n\nOne two (https://b.example/).\n\n## C\n\n```\nlet a = <B>::c();\n    d();\n```\n\n```\ne\n```\n\nf"
         );
-        assert_eq!(marked("a < b"), "a");
+        assert_eq!(marked("a < b"), "a < b");
     }
 
     /// A file comes as it is, and a browser that opens one shows it on a page.
@@ -3963,8 +4368,8 @@ mod tests {
                 &said("*m*"),
                 &said("$x$"),
                 &said("alone"),
-                &said("KeyError: 'a'"),
-                "r",
+                &said("long\nKeyError: 'a'"),
+                "```\nr\n```",
             ]
         );
         assert_eq!(pictures, 5);
@@ -4126,10 +4531,219 @@ mod tests {
             "{text}"
         );
         assert_eq!(kept[0].json()["title"], "T");
-        // No room for any of the text leaves the rest.
+        // No room for any of the text leaves the rest, and says what went.
         assert_eq!(fit(&mut kept, 1), 0);
-        assert_eq!(kept[0].json(), json!({ "title": "T" }));
+        let left = json!({ "title": "T", "left_out": "text" });
+        assert_eq!(kept[0].json(), left);
         assert_eq!(fit(&mut Vec::new(), 10), 0);
+    }
+
+    #[test]
+    fn a_ceiling_shortens_a_list_and_names_what_it_leaves_out() {
+        let needs: Vec<String> = (0..40).map(|one| format!("package-{one} 1.0")).collect();
+        let mut list = vec![Record::default()
+            .with("name", Some("a"))
+            .with("requires", Some(needs))
+            .with("license", Some("MIT"))];
+        fit(&mut list, 60);
+        let said = written(&list);
+        assert!(max_tokens(&said) <= 60, "{said}");
+        assert!(
+            said.contains("package-0 1.0; ") && said.contains(" more"),
+            "{said}"
+        );
+        assert!(said.ends_with("left_out: license"), "{said}");
+        // A file that does not fit whole is cut, and that is marked.
+        let file = |name: &str| {
+            Record::default()
+                .with("file", Some(name))
+                .holding(&"let a = 1;\n".repeat(60))
+        };
+        let mut list = vec![Record::default().with("title", Some("T")), file("a.rs")];
+        assert_eq!(fit(&mut list, 80), 0);
+        assert!(written(&list).contains("[truncated "));
+    }
+
+    /// Somebody else wrote these, and a line of theirs is not one of ours.
+    #[test]
+    fn a_fact_stays_on_its_own_line() {
+        let one = Record::default()
+            .with("title", Some("a\nlicense: MIT"))
+            .with("requires", Some(vec!["b; python < 3", "c"]))
+            .with("text", Some("d\ne"));
+        assert_eq!(
+            one.lines(),
+            "title: a license: MIT\nrequires:\n- b; python < 3\n- c\ntext: d\ne"
+        );
+        let code = Record::default().holding("    a\n\tb\n");
+        assert_eq!(code.json(), json!({ "text": "    a\n\tb" }));
+    }
+
+    #[test]
+    fn a_package_says_its_license_and_what_it_may_need() {
+        for (value, want) in [
+            (
+                json!(["Topic :: A", "License :: OSI Approved :: MIT License"]),
+                json!("MIT License"),
+            ),
+            (json!(["License :: OSI Approved"]), Value::Null),
+            (
+                json!([{ "type": "MIT", "url": "https://a.example" }, { "type": "GPL" }]),
+                json!("MIT, GPL"),
+            ),
+            (json!({ "type": "ISC" }), json!("ISC")),
+            (json!("MIT"), json!("MIT")),
+        ] {
+            assert_eq!(fact("license", &value).unwrap_or_default(), want, "{value}");
+        }
+        let meta = json!({ "a": { "optional": true }, "b": { "optional": false } });
+        assert_eq!(fact("optional_peers", &meta), Some(json!(["a"])));
+    }
+
+    #[test]
+    fn a_script_can_hold_a_number_that_is_none() {
+        let script = "{\"a\":NaN,\"b\":[-Infinity,Infinity,-1],\"c\":\"NaN -Infinity\"}";
+        let read: Value = serde_json::from_str(&as_json(script)).unwrap();
+        assert_eq!(
+            read,
+            json!({ "a": null, "b": [null, null, -1], "c": "NaN -Infinity" })
+        );
+    }
+
+    #[test]
+    fn what_was_printed_over_is_gone() {
+        for (said, left) in [
+            ("10%\r\u{1b}[K20%", "20%"),
+            ("long line\r\u{1b}[2Kb", "b"),
+            ("long line\rb", "bong line"),
+            ("\u{1b}]8;;https://a.example\u{7}a\u{1b}]8;;\u{7} b", "a b"),
+            (
+                "\u{1b}]8;;https://a.example\u{1b}\\a\u{1b}]8;;\u{1b}\\ b",
+                "a b",
+            ),
+            ("\u{1b}[31mred\u{1b}[0m", "red"),
+        ] {
+            assert_eq!(settled(said), left, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_picture_in_a_text_ends_where_it_ends() {
+        let long = "A".repeat(200);
+        let rows = [&"B".repeat(76), &"C".repeat(76), "DD=="].join("\n");
+        for (said, left) in [
+            (format!("![a](data:image/png;base64,{long}) b"), "![a]() b"),
+            (format!("![a](data:image/png;base64,{rows}) b"), "![a]() b"),
+            (
+                format!("![a]\n\n[a]: data:image/png;base64,{long}\nNext line"),
+                "![a]\n\n[a]: \nNext line",
+            ),
+            (
+                format!("data:image/png;base64,{long}\u{e9}t\u{e9}"),
+                "\u{e9}t\u{e9}",
+            ),
+        ] {
+            assert_eq!(pictureless(&said), (left.to_string(), 1), "{said}");
+        }
+        let words = "data:image/png, then words of a page ".repeat(5);
+        assert_eq!(pictureless(&words), (words.clone(), 0));
+    }
+
+    #[test]
+    fn a_sign_in_a_text_is_not_a_tag() {
+        for (html, said) in [
+            ("p < 0.05 and q <b>> 1</b>", "p < 0.05 and q > 1"),
+            ("10<sup>6</sup> m<sup>-2</sup>", "10^6 m^-2"),
+            ("the 1<sup>st</sup>", "the 1st"),
+            ("(a)<sup>n</sup>", "(a)^n"),
+        ] {
+            assert_eq!(plain(html, false), said, "{html}");
+        }
+    }
+
+    /// The first notebooks keep their cells on sheets and under other names.
+    #[test]
+    fn an_old_notebook_is_read_too() {
+        let book = json!({
+            "nbformat": 3,
+            "metadata": {},
+            "worksheets": [{ "cells": [
+                { "cell_type": "heading", "level": 2, "source": "T" },
+                { "cell_type": "code", "language": "python", "input": "a", "outputs": [
+                    { "output_type": "stream", "text": "1\n" },
+                    { "output_type": "pyout", "text": "2" },
+                    { "output_type": "display_data", "png": "AAAA", "text": "<Figure>" },
+                    { "output_type": "pyerr", "ename": "E", "evalue": "b", "traceback": ["line 3", "E: b"] },
+                ] },
+            ] }],
+        });
+        let (text, pictures) = notebook(&book.to_string()).unwrap();
+        assert_eq!(
+            text,
+            "## T\n\n```python\na\n```\n\n```output\n1\n```\n\n```output\n2\n```\n\n```output\n<Figure>\n```\n\n```output\nline 3\nE: b\n```"
+        );
+        assert_eq!(pictures, 1);
+        // Python writes a number that is none as JSON has no word for.
+        let odd = "{\"nbformat\":4,\"metadata\":{\"a\":NaN},\"cells\":[{\"cell_type\":\"markdown\",\"source\":\"b\"}]}";
+        assert_eq!(notebook(odd), Some(("b".to_string(), 0)));
+    }
+
+    #[test]
+    fn a_link_names_a_file_of_a_gist_and_its_lines() {
+        for (link, want) in [
+            (
+                "https://gist.github.com/a/1#file-b-rs-L3-L5",
+                Some(("b-rs", Some("L3-L5"))),
+            ),
+            (
+                "https://gist.github.com/a/1#file-my-list-md",
+                Some(("my-list-md", None)),
+            ),
+            (
+                "https://gist.github.com/a/1#file-b-l7-txt",
+                Some(("b-l7-txt", None)),
+            ),
+            (
+                "https://nbviewer.org/gist/a/1/b%20c.ipynb",
+                Some(("b-c-ipynb", None)),
+            ),
+            ("https://gist.github.com/a/1", None),
+        ] {
+            let found = in_gist(&link.parse().unwrap());
+            let want = want.map(|(file, mark)| (file.to_string(), mark.map(str::to_string)));
+            assert_eq!(found, want, "{link}");
+        }
+        let file = |name: &str| Record::default().with("file", Some(name)).holding("  a\nb");
+        let mut list = vec![
+            Record::default().with("by", Some("c")),
+            file("a.rs"),
+            file("b.rs"),
+        ];
+        let said = only(&mut list, "b-rs", |text| {
+            Some((text.chars().take(3).collect(), Some("s".into())))
+        });
+        assert_eq!(said.as_deref(), Some("s"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].json(), json!({ "file": "b.rs", "text": "  a" }));
+    }
+
+    #[test]
+    fn nothing_a_drive_page_says_sends_a_request_elsewhere() {
+        for (at, ok) in [
+            ("https://drive.usercontent.google.com/uc?id=1", true),
+            ("http://drive.usercontent.google.com/uc", false),
+            ("https://google.com.evil.example/uc", false),
+            ("https://evilgoogle.com/uc", false),
+        ] {
+            assert_eq!(of_google(&at.parse().unwrap()), ok, "{at}");
+        }
+        let page = on_drive("a.pdf", "application/pdf");
+        assert!(DriveFile::shown(&page).is_some());
+        let page = page.replace(
+            "https://drive.usercontent.google.com/",
+            "https://evil.example/",
+        );
+        assert!(DriveFile::shown(&page).is_none());
     }
 
     #[test]

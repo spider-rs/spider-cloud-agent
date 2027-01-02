@@ -2690,6 +2690,13 @@ async fn an_undrawn_page_stands_when_a_browser_has_nothing_better() {
         (page(404, "gone"), 9.0),
         (page(503, "busy"), 9.0),
         (page(200, ""), 9.0),
+        // A browser can end on less than there was.
+        (page(200, "Swagger"), 9.0),
+        (page(200, "Enable JavaScript to see the pets"), 9.0),
+        (
+            page(200, "Just a moment while we look at who is asking for this"),
+            9.0,
+        ),
         (Answer::with(402, "", r#"{"error":"no credits"}"#), 1.0),
         (Answer::with(429, "", r#"{"error":"slow down"}"#), 1.0),
         (Answer::with(500, "", r#"{"error":"broken"}"#), 1.0),
@@ -2705,60 +2712,152 @@ async fn an_undrawn_page_stands_when_a_browser_has_nothing_better() {
         assert_eq!(outcome.thrift.wire_bytes, UNDRAWN.len(), "{status}");
         assert_eq!(stub.requests().len(), 2, "{status}");
     }
+}
 
-    // A cap on the run that the second call broke is reported with the first
-    // page, which is all that came of it.
-    let stub = serve_answers(&[Answer::ok(UNDRAWN), page(403, "denied")]);
-    let run = spider_cloud_agent::RunBudget::new(Credits(6.0));
-    let spider = Spider::builder()
-        .key("not-a-real-key")
-        .base_url(stub.base.clone())
-        .run_budget(run)
-        .build()
-        .unwrap();
-    let outcome = read(&spider, "https://example.com/app").await.unwrap();
-    assert!(outcome.value.undrawn);
-    let overrun = outcome.overrun.unwrap();
-    assert_eq!((overrun.cap, overrun.spent), (Credits(6.0), Credits(9.0)));
-    assert_eq!(
-        overrun.scope,
-        spider_cloud_agent::response::BudgetScope::Run
+/// What a browser costs is known once the page has loaded, so a cap has to
+/// leave room for one. Before, a cap of a few credits let it start.
+#[tokio::test]
+async fn an_undrawn_page_gets_a_browser_only_where_a_cap_leaves_room() {
+    use spider_cloud_agent::response::BudgetScope::{Page, Run};
+
+    let capped = |whole: bool, cap: f64| {
+        let budget = Budget::default();
+        if whole {
+            budget.with_credits(Credits(cap))
+        } else {
+            budget.with_per_page_credits(Credits(cap))
+        }
+    };
+    for (whole, cap, calls) in [
+        (true, 3.0, 1),
+        (true, 100.0, 1),
+        (true, 101.0, 2),
+        (false, 99.0, 1),
+        (false, 100.0, 2),
+    ] {
+        let stub = serve(&[UNDRAWN, DRAWN]);
+        let spider = client(&stub);
+        let call = spider.scrape("https://example.com/app");
+        let call = call.need(spider_cloud_agent::Need::Markdown);
+        let outcome = call.budget(capped(whole, cap)).send().await.unwrap();
+        assert_eq!(outcome.value.undrawn, calls == 1, "{whole} {cap}");
+        assert_eq!(stub.requests().len(), calls, "{whole} {cap}");
+    }
+
+    // A cap that the second call broke is reported with the first page, which
+    // is all that came of it.
+    let dear = Answer::ok(
+        r#"[{"url":"https://example.com/app","status":403,"content":"denied","costs":{"total_cost":0.0150}}]"#,
     );
+    for (cap, per_page) in [(50.0, false), (120.0, false), (120.0, true)] {
+        let stub = serve_answers(&[Answer::ok(UNDRAWN), dear.clone()]);
+        let mut builder = Spider::builder()
+            .key("not-a-real-key")
+            .base_url(stub.base.clone());
+        builder = if per_page {
+            builder.budget(capped(false, cap))
+        } else {
+            builder.run_budget(spider_cloud_agent::RunBudget::new(Credits(cap)))
+        };
+        let spider = builder.build().unwrap();
+        let outcome = read(&spider, "https://example.com/app").await.unwrap();
+        assert!(outcome.value.undrawn);
+        let told = outcome.overrun.map(|o| (o.scope, o.cap, o.spent));
+        let want = match (cap, per_page) {
+            (50.0, _) => None,
+            (_, false) => Some((Run, Credits(120.0), Credits(151.0))),
+            (_, true) => Some((Page, Credits(120.0), Credits(150.0))),
+        };
+        assert_eq!(told, want, "{cap} {per_page}");
+        assert_eq!(stub.requests().len(), if cap > 100.0 { 2 } else { 1 });
+    }
+}
+
+/// A browser that was turned away says nothing about the next page of the site,
+/// which a plain request can read. Kept as what the site is like, it sent that
+/// page to a browser with a long wait, and a good page was refused.
+#[tokio::test]
+async fn a_browser_that_was_turned_away_leaves_the_rest_of_the_site_alone() {
+    let second = |status: u16, said: &str| {
+        Answer::ok(&format!(
+            r#"[{{"url":"https://example.com/app","status":{status},"content":"{said}"}}]"#
+        ))
+    };
+    for turned in [
+        second(403, "denied"),
+        second(403, ""),
+        second(503, "busy"),
+        second(200, ""),
+        second(200, "Just a moment..."),
+    ] {
+        let good = Answer::ok(DRAWN);
+        let stub = serve_answers(&[Answer::ok(UNDRAWN), turned.clone(), good.clone(), good]);
+        let spider = fast_client(&stub);
+        read(&spider, "https://example.com/app").await.unwrap();
+        for next in ["https://example.com/a", "https://www.example.com/b"] {
+            let outcome = read(&spider, next).await.unwrap();
+            assert!(!outcome.value.undrawn, "{}", turned.body);
+        }
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 4, "{}", turned.body);
+        for plain in &requests[2..] {
+            assert!(!plain.contains(r#""request":"browser""#), "{plain}");
+            assert!(!plain.contains("residential"), "{plain}");
+        }
+    }
 }
 
 /// A picture or an archive has no text, each call for one costs by its size,
 /// and its bytes read like an answer to anything that looks at the status.
 #[tokio::test]
 async fn a_file_without_text_is_asked_for_once() {
-    let page = |url: &str, said: &str| {
+    let page = |url: &str, kind: &str, said: &str| {
         serde_json::json!([{
             "url": url, "status": 200, "content": said, "costs": { "total_cost": 0.0027 },
+            "headers": { "content-type": kind },
         }])
         .to_string()
     };
     let picture = "\u{2030}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0";
     let zip = "https://example.com/main.zip";
-    for (url, came, said) in [
-        (zip, zip, ""),
-        // Such a link often leads to an address without an ending, or the
-        // other way round.
-        (zip, "https://example.com/zip/main", ""),
-        ("https://example.com/latest", zip, ""),
+    let html = "text/html; charset=utf-8";
+    let asks = r#""return_headers":true"#;
+    for (url, came, kind, said, calls) in [
+        (zip, zip, "application/zip", "", 1),
+        // Such a link often leads to an address without an ending.
+        (
+            zip,
+            "https://example.com/zip/main",
+            "application/zip",
+            "",
+            1,
+        ),
         (
             "https://example.com/a.DOCX?b=1",
             "https://example.com/a",
+            "application/msword",
             " \n",
+            1,
         ),
-        ("https://example.com/a.mp4", "https://example.com/a", ""),
-        ("https://example.com/a.png", "https://example.com/a", ""),
-        ("https://example.com/a", "https://example.com/a", picture),
+        // The other way round, its second call is the first to know.
+        ("https://example.com/latest", zip, "application/zip", "", 2),
+        // Bytes say it themselves.
+        (
+            "https://example.com/a",
+            "https://example.com/a",
+            "",
+            picture,
+            1,
+        ),
         (
             "https://example.com/a.ico",
             "https://example.com/a",
+            "image/x-icon",
             picture,
+            1,
         ),
     ] {
-        let stub = serve(&[&page(came, said)]);
+        let stub = serve(&[&page(came, kind, said)]);
         let spider = fast_client(&stub);
         let error = read(&spider, url).await.unwrap_err();
         let reason = match &error {
@@ -2767,35 +2866,38 @@ async fn a_file_without_text_is_asked_for_once() {
         };
         assert_eq!(reason, StopReason::NoText, "{url}");
         assert!(error.to_string().ends_with("no text came out of that file"));
-        assert_eq!(stub.requests().len(), 1, "{url}");
+        let requests = stub.requests();
+        assert_eq!(requests.len(), calls, "{url}");
+        let last = requests.last().unwrap();
+        assert_eq!(last.contains(asks), said != picture || url.ends_with("ico"));
 
         // It says nothing about the pages of its site.
         let _ = read(&spider, "https://example.com/about").await;
         let next = &stub.requests()[0];
         assert!(next.contains("/about"), "{url}: {next}");
-        assert!(!next.contains(r#""request":"browser""#), "{url}: {next}");
-
-        let stub = serve(&[&page(came, said)]);
-        let spider = fast_client(&stub);
-        let crawl = spider.crawl(url).need(spider_cloud_agent::Need::Markdown);
-        assert!(crawl.send().await.is_err(), "{url}");
-        assert_eq!(stub.requests().len(), 1, "{url}");
+        if calls == 1 {
+            assert!(!next.contains(r#""request":"browser""#), "{url}: {next}");
+        }
+        assert!(!next.contains(asks), "{url}: {next}");
     }
 
-    // Nothing from any other address can be a page that did not load, and its
-    // bytes are what a caller gets who asks for them.
-    for url in [
-        "https://example.com/about",
-        "https://example.com/a.pdf",
-        "https://example.com/a.json",
+    // Nothing from a page that did not load is no file, whatever its address
+    // looks like, and its bytes are what a caller gets who asks for them.
+    for (url, kind) in [
+        ("https://example.com/about", html),
+        ("https://example.com/a.pdf", "application/pdf"),
+        ("https://example.com/a.json", "application/json"),
+        ("https://example.com/File:A.jpg", html),
+        ("https://example.com/report.docx?dl=0", html),
+        (zip, ""),
     ] {
-        let stub = serve(&[&page(url, "")]);
+        let stub = serve(&[&page(url, kind, "")]);
         assert!(read(&fast_client(&stub), url).await.is_err(), "{url}");
-        assert!(stub.requests().len() > 1, "{url}");
+        assert!(stub.requests().len() > 2, "{url}");
     }
     let url = "https://example.com/a.png";
     for format in [ReturnFormat::Raw, ReturnFormat::Bytes] {
-        let stub = serve(&[&page(url, picture)]);
+        let stub = serve(&[&page(url, "image/png", picture)]);
         let spider = fast_client(&stub);
         let mut call = spider.scrape(url);
         call.params_mut().return_format = Some(format.into());
@@ -2804,26 +2906,65 @@ async fn a_file_without_text_is_asked_for_once() {
         assert_eq!(stub.requests().len(), 1, "{format:?}");
 
         // A file that was asked for as it is and did not come is asked for again.
-        let stub = serve(&[&page(zip, "")]);
+        let stub = serve(&[&page(zip, "application/zip", "")]);
         let spider = fast_client(&stub);
         let mut call = spider.scrape(zip);
         call.params_mut().return_format = Some(format.into());
         assert!(call.send().await.is_err(), "{format:?}");
         assert!(stub.requests().len() > 1, "{format:?}");
     }
+
+    // The bytes end a crawl of one file as well.
+    let stub = serve(&[&page(url, "", picture)]);
+    let spider = fast_client(&stub);
+    let crawl = spider.crawl(url).need(spider_cloud_agent::Need::Markdown);
+    assert!(crawl.send().await.is_err());
+    assert_eq!(stub.requests().len(), 1);
 }
 
-/// A browser that had no more of one page has no more of the next one there,
+/// The headers of a file's address are asked for to tell it from a page, and a
+/// caller who did not ask for them gets none. One who did, or who said no, has
+/// the last word.
+#[tokio::test]
+async fn the_headers_of_a_file_are_kept_from_a_caller_who_did_not_ask() {
+    let answer = r#"[{"url":"https://example.com/a.docx","status":200,
+        "content":"A report\n\nIt has a few words on it, and then it goes on for some more of them.",
+        "headers":{"content-type":"application/msword"}}]"#;
+    for (asked, sent, kept) in [
+        (None, true, false),
+        (Some(true), true, true),
+        (Some(false), false, false),
+    ] {
+        let stub = serve(&[answer]);
+        let spider = client(&stub);
+        let call = spider.scrape("https://example.com/a.docx");
+        let mut call = call.need(spider_cloud_agent::Need::Markdown);
+        call.params_mut().return_headers = asked;
+        let page = call.send().await.unwrap().value;
+        assert!(page.text().unwrap().contains("a few words"));
+        assert_eq!(page.headers.is_some(), kept, "{asked:?}");
+        let request = stub.requests().remove(0);
+        let wants = format!(r#""return_headers":{sent}"#);
+        assert!(request.contains(&wants), "{asked:?}: {request}");
+    }
+}
+
+/// A browser that had no more of two pages has no more of the next one there,
 /// and asking it each time would double the cost of a site of short pages.
 #[tokio::test]
-async fn a_site_with_no_more_in_a_browser_is_asked_once_from_then_on() {
+async fn a_site_with_no_more_in_a_browser_is_asked_once_after_a_while() {
     let stub = serve(&[UNDRAWN]);
     let spider = client(&stub);
     for (url, calls) in [
         ("https://example.com/app", 2),
-        ("https://example.com/other", 1),
+        ("https://example.com/other", 2),
         ("https://www.example.com/third", 1),
         ("https://example.org/app", 2),
+        // Two sites on one host are two sites.
+        ("https://ann.github.io/app", 2),
+        ("https://ann.github.io/other", 2),
+        ("https://ann.github.io/third", 1),
+        ("https://ben.github.io/app", 2),
     ] {
         let outcome = read(&spider, url).await.unwrap();
         assert!(outcome.value.undrawn, "{url}");
@@ -2848,6 +2989,35 @@ async fn a_site_with_no_more_in_a_browser_is_asked_once_from_then_on() {
         assert_eq!(read(&spider, url).await.unwrap().value.undrawn, !drawn);
         assert!(!read(&spider, url).await.unwrap().value.undrawn);
         assert_eq!(stub.requests().len(), 4);
+    }
+
+    // A browser that had more in between starts the count again, and one that
+    // somebody asks to come less often does not come back.
+    let shell = Answer::ok(UNDRAWN);
+    let drawn = Answer::ok(DRAWN);
+    let script: Vec<Answer> = [&shell, &shell, &shell, &drawn, &shell, &shell, &shell]
+        .into_iter()
+        .cloned()
+        .collect();
+    let stub = serve_answers(&script);
+    let spider = fast_client(&stub);
+    for (calls, page) in [2, 2, 2, 2, 1].into_iter().zip(1..) {
+        let url = format!("https://example.com/{page}");
+        read(&spider, &url).await.unwrap();
+        assert_eq!(stub.requests().len(), calls, "{url}");
+    }
+    let limited = r#"[{"url":"https://example.com/app","status":429,"content":"slow down"}]"#;
+    for second in [
+        Answer::with(429, "", r#"{"error":"slow down"}"#),
+        Answer::ok(limited),
+    ] {
+        let stub = serve_answers(&[Answer::ok(UNDRAWN), second, Answer::ok(UNDRAWN)]);
+        let spider = fast_client(&stub);
+        for calls in [2, 1] {
+            let outcome = read(&spider, "https://example.com/app").await.unwrap();
+            assert!(outcome.value.undrawn);
+            assert_eq!(stub.requests().len(), calls);
+        }
     }
 }
 
@@ -2913,9 +3083,27 @@ async fn an_undrawn_page_is_taken_as_it_came_where_a_second_call_is_not_wanted()
     assert!(outcome.value.undrawn);
     assert_eq!(stub.requests().len(), 1);
 
+    // A rule of the caller's own that asks for a blank page again would get
+    // the same one.
+    use spider_cloud_agent::policy::{Decision, Ladder, Policy, Rule, Rung, Step, Trigger};
+    let mut again = Policy::standard();
+    again.rules = vec![Rule::new(
+        Trigger::EmptyContent,
+        Decision::RetrySame { max: 3 },
+    )];
+    let stub = serve(&[UNDRAWN, DRAWN]);
+    let spider = Spider::builder()
+        .key("not-a-real-key")
+        .base_url(stub.base.clone())
+        .policy(again)
+        .build()
+        .unwrap();
+    let outcome = read(&spider, "https://example.com/app").await.unwrap();
+    assert!(outcome.value.undrawn);
+    assert_eq!(stub.requests().len(), 1);
+
     // A browser drew it already, because of what is known of the site, and a
     // ladder of the caller's own does not go to one next.
-    use spider_cloud_agent::policy::{Ladder, Policy, Rung, Step};
     let pools = vec![Rung::Proxy(spider_cloud_agent::ProxyPool::Residential)];
     let own = Policy {
         ladder: Ladder(vec![Step::new("proxy", 2.0, pools)]),

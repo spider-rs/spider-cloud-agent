@@ -25,13 +25,13 @@ use spider_cloud_agent::response::{Body, Outcome, Page, PageResult, Pages};
 use spider_cloud_agent::thrift::{approx_tokens, trim::truncate_to_tokens};
 use spider_cloud_agent::{
     Attempt, Budget, BudgetKind, Credits, Error, HeuristicRouter, Need, PageClass, PageStatus,
-    RouteDecision, RouteInput, Router, Spider,
+    RouteDecision, RouteInput, Router, SiteMemory, Spider,
 };
 
 use crate::channels::{self, Action, Mode, Raw};
 use crate::cli::{Format, Global, Ip, ReachArgs, SearchArgs, Targets};
 use crate::commands::{close_caps, finish, Caps};
-use crate::emit::{Emitter, Item};
+use crate::emit::{harmless, Emitter, Item};
 use crate::exit::{out_of_attempts, Code, Failure, Run};
 use crate::progress::{patiently, Log};
 use crate::readers::{self, Reader, Record};
@@ -130,7 +130,7 @@ impl Job {
     fn in_files(&self, page: &str, most: usize) -> Vec<Job> {
         let reader = self.action.reader;
         let named = reader.and_then(|reader| reader.file(page));
-        let parts = reader.map(|reader| reader.left_out(page, most));
+        let parts = reader.map(|reader| reader.left_out(page, most, self.opens()));
         let parts = parts
             .into_iter()
             .flatten()
@@ -152,15 +152,61 @@ impl Job {
     /// What its answer is written in, when that is a file handed over as it came.
     /// A PDF is not one: the service reads it and gives its text.
     fn raw(&self) -> Option<Raw> {
-        let drive = self.from.host_str() == Some("drive.usercontent.google.com");
-        let name = match self.from.fragment() {
-            Some(name) if drive => name,
-            // Nothing says what that one is, and the service reads either.
-            None if drive => return None,
-            _ => self.from.path(),
-        };
+        // Nothing says what that one is, and the service reads either.
+        let name = self.name()?;
         let end = name.rsplit('.').next().unwrap_or_default();
         self.action.raw.filter(|_| !end.eq_ignore_ascii_case("pdf"))
+    }
+
+    /// What the file is called that it is for, or the one that its page names.
+    /// Google Drive's address of one does not say, so that has it after the `#`.
+    fn name(&self) -> Option<&str> {
+        let at = self.file.as_ref().map_or(&self.from, |(at, _)| at);
+        if in_drive(at) {
+            return at.fragment();
+        }
+        at.path_segments()?.next_back()
+    }
+
+    /// The lines that its link points to. What a short link leads to can say
+    /// that, and so can the link.
+    fn mark(&self) -> &str {
+        let marks = self.to.iter().chain([&self.page]).filter_map(Url::fragment);
+        let points = |mark: &&str| {
+            let line = mark.strip_prefix('L');
+            line.is_some_and(|line| line.starts_with(|one: char| one.is_ascii_digit()))
+        };
+        marks.into_iter().find(points).unwrap_or_default()
+    }
+
+    /// Whether its link asks for a file as it is, as GitHub's can.
+    fn asks_plain(&self) -> bool {
+        let mut links = self.to.iter().chain([&self.page]);
+        links.any(|link| link.query_pairs().any(|(name, _)| name == "plain"))
+    }
+
+    /// The link that gives the file of a notebook as it is.
+    fn plain_link(&self) -> Url {
+        // Colab's link to a file on GitHub has no place for that.
+        let painted = self.action.channel == "github" && self.action.painted;
+        let mut link = match &self.to {
+            _ if painted => {
+                let mut file = self.from.clone();
+                file.set_query(None);
+                file
+            }
+            Some(to) if !in_drive(to) => to.clone(),
+            _ => self.page.clone(),
+        };
+        link.set_fragment(None);
+        link.query_pairs_mut().append_pair("plain", "1");
+        link
+    }
+
+    /// Whether its page is a file or the facts of a site, which say nothing
+    /// of whether the pages around it need a browser.
+    fn is_data(&self) -> bool {
+        !self.shared && (self.raw().is_some() || self.file.is_some())
     }
 
     /// Whether it is for a long text that the facts are an answer without.
@@ -290,6 +336,11 @@ impl<'a> Came<'a> {
     }
 }
 
+/// Whether an address is one that Google Drive hands a file over at.
+fn in_drive(at: &Url) -> bool {
+    at.host_str() == Some("drive.usercontent.google.com")
+}
+
 /// The ways a site refuses a page for good.
 const REFUSED: [PageClass; 5] = [
     PageClass::BadRequest,
@@ -325,18 +376,52 @@ const CLOSED: [PageClass; 2] = [PageClass::Blocked, PageClass::ServerError];
 ///
 /// That is a first choice and not the caller's, so a site that refuses it is
 /// still asked another way. Where the run has met refusals on the site, what it
-/// learned from them says more than the table does. A page that is asked for
-/// again got no answer that way, so then it is not the choice either.
+/// learned from them says more of a page than the table does. It says nothing of
+/// a file or of a site's own data, which a browser has no more of. A page that
+/// is asked for again got no answer that way, so then it is not the choice
+/// either.
 struct PlainFirst {
-    /// The plain pages, with whether each was asked for yet.
-    pages: HashMap<Url, AtomicBool>,
+    pages: HashMap<Url, First>,
     led: Led,
     other: HeuristicRouter,
 }
 
+/// A page that gets a plain request first.
+struct First {
+    kind: Kind,
+    /// Whether it was asked for yet.
+    asked: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Page,
+    /// Data that a site keeps for programs.
+    Facts,
+    File,
+}
+
+impl First {
+    fn of(job: &Job) -> First {
+        let kind = if job.shared {
+            Kind::Page
+        } else if job.raw().is_some() {
+            Kind::File
+        } else if job.action.rows.is_empty() {
+            Kind::Page
+        } else {
+            Kind::Facts
+        };
+        First {
+            kind,
+            asked: AtomicBool::new(false),
+        }
+    }
+}
+
 /// The same for the plain pages that shared links lead to. Each takes a place
 /// once it is known.
-type Led = Arc<[OnceLock<(Url, AtomicBool)>]>;
+type Led = Arc<[OnceLock<(Url, First)>]>;
 
 /// Whether a plain request is tried first. It is all a shared link needs.
 fn plain(job: &Job) -> bool {
@@ -350,7 +435,7 @@ impl PlainFirst {
             pages: jobs
                 .iter()
                 .filter(|job| plain(job))
-                .map(|job| (job.from.clone(), AtomicBool::new(false)))
+                .map(|job| (job.from.clone(), First::of(job)))
                 .collect(),
             led: (0..shared * HOPS).map(|_| OnceLock::new()).collect(),
             other: HeuristicRouter::new(),
@@ -361,17 +446,30 @@ impl PlainFirst {
 impl Router for PlainFirst {
     fn route(&self, input: &RouteInput<'_>) -> RouteDecision {
         let mut decision = self.other.route(input);
-        let open = input.pins.mode.is_none() && decision.mode() == RequestMode::Smart;
         let led = || {
             let mut known = self.led.iter().filter_map(OnceLock::get);
             known
                 .find(|(url, _)| url == input.url)
-                .map(|(_, asked)| asked)
+                .map(|(_, first)| first)
         };
-        let asked = self.pages.get(input.url).or_else(led).filter(|_| open);
-        if asked.is_some_and(|asked| !asked.swap(true, Ordering::Relaxed)) {
-            decision.action.mode = RequestMode::Http;
+        let first = self.pages.get(input.url).or_else(led);
+        let Some(first) = first.filter(|_| input.pins.mode.is_none()) else {
+            return decision;
+        };
+        if first.kind == Kind::Page && decision.mode() != RequestMode::Smart {
+            return decision;
         }
+        let again = first.asked.swap(true, Ordering::Relaxed);
+        if again && first.kind != Kind::File {
+            return decision;
+        }
+        if first.kind != Kind::Page {
+            // What the run learned also says how far up to start.
+            let mut bare = *input;
+            bare.memory = None;
+            decision = self.other.route(&bare);
+        }
+        decision.action.mode = RequestMode::Http;
         decision
     }
 }
@@ -924,6 +1022,10 @@ fn take(
                             *note = said.map(str::to_string);
                         }
                         report.serve(&page);
+                        if action.is_whole() {
+                            // Its facts are what it has, however few they are.
+                            report.undrawn -= usize::from(page.undrawn);
+                        }
                         emitter.write(placed(item, job))?;
                     }
                     Err(reason) => refusal = Some(reason),
@@ -1031,7 +1133,7 @@ impl Reading<'_> {
             }
             if plain(&next) && !again {
                 if let Some(place) = self.led.iter().find(|place| place.get().is_none()) {
-                    let _ = place.set((next.from.clone(), AtomicBool::new(false)));
+                    let _ = place.set((next.from.clone(), First::of(&next)));
                 }
             }
             opened.push(next.from.clone());
@@ -1182,10 +1284,22 @@ impl Reading<'_> {
     async fn page(&self, budget: Budget, job: &Job, again: bool) -> Run<Result<Reply, Error>> {
         let began = Instant::now();
         let spider = self.client(job, again);
+        let at = job.file.as_ref().map_or(&job.from, |(at, _)| at);
+        let known = spider.site_memory().get(at);
         let mut first = match ask(self.global, spider, budget, job, again).await? {
             Ok(first) => first,
             Err(error) => return Ok(Err(error)),
         };
+        let blank = |one: &PageResult| {
+            let text = Came::of(one).text;
+            matches!(one, PageResult::Ok(_)) && text.trim().is_empty()
+        };
+        if job.is_data() && first.value.0.iter().all(blank) {
+            // A file can have nothing in it, and that is not how its site
+            // answers for a page.
+            let known = known.unwrap_or_else(SiteMemory::cold);
+            spider.site_memory().remember(at, known);
+        }
         let mut failed = None;
         let pages = &first.value.0;
         let lost = pages.iter().any(|one| job.lost(&self.table, one));
@@ -1269,8 +1383,14 @@ impl Reply {
             Err(error) => {
                 before.attempts.extend_from_slice(error.attempts());
                 before.cost += error.spent();
+                // The page that was read has a status of its own, and the link
+                // can be another site's.
+                let reason = job.action.unopened(error.attempts());
                 let failure = Failure::from(error.into_cause());
-                self.failed = Some(beyond(&job, failure));
+                self.failed = Some(match reason {
+                    Some(reason) => refused(&job, reason),
+                    None => beyond(&job, failure),
+                });
             }
         }
         self.job = Some(job);
@@ -1306,9 +1426,12 @@ impl Reply {
     fn keep(&mut self, job: Job, page: Result<Reply, Error>) -> Option<(Url, String)> {
         self.count(&page);
         let reply = page.ok().filter(|reply| reply.failed.is_none())?;
-        let (at, _) = job.file?;
         let text = reply.came()?.text;
         let text = Some(text).filter(|text| readers::is_text(text) && !text.trim().is_empty())?;
+        if job.action.no_page(job.name()?, text).is_some() {
+            return None;
+        }
+        let (at, _) = job.file?;
         let (before, now) = (&mut self.outcome.thrift, &reply.outcome.thrift);
         before.wire_bytes += now.wire_bytes;
         before.approx_tokens_in += now.approx_tokens_in;
@@ -1404,19 +1527,25 @@ async fn ask(
     again: bool,
 ) -> Run<Result<Outcome<Pages>, Error>> {
     let action = &job.action;
+    let at = job.file.as_ref().map_or(&job.from, |(file, _)| file);
     let need = if action.wants_metadata() && !job.shared {
         Need::Metadata
-    } else if job.is_spare() {
+    } else if job.is_spare() && !at.path().ends_with(".html") {
         Need::Markdown
     } else if action.has_records() || job.raw().is_some() || job.shared {
+        // A readme that is a page of markup is read here.
         Need::Raw
     } else {
         Need::Markdown
     };
     let whole = matches!(need, Need::Markdown);
     let drawn = !job.shared && setup::mode(global).is_none() && action.mode == Some(Mode::Browser);
-    let at = job.file.as_ref().map_or(&job.from, |(file, _)| file);
     let mut call = spider.scrape(at.clone()).need(need).budget(budget);
+    if whole && !job.shared && in_drive(at) {
+        // With them a file that is only pictures is known for one, and it is
+        // not asked for another way.
+        call.params_mut().return_headers = Some(true);
+    }
     call.params_mut().cache = Some(setup::no_older_than(if drawn { 0 } else { FRESH }));
     if whole {
         // Asked for the article, the service leaves out what does not look
@@ -1517,8 +1646,13 @@ fn filed(job: &Job, page: &Page, raw: Raw, text: &str, shape: Shape<'_>) -> Resu
         return Err(reason.to_string());
     }
     let text = readers::file(text);
-    if !readers::is_text(&text) {
+    let name = job.name().unwrap_or_default();
+    let empty = text.is_empty();
+    if !readers::is_text(&text) || (empty && channels::has_no_text(name)) {
         return Err("there is no text in that file to read".to_string());
+    }
+    if let Some(reason) = job.action.no_page(name, &text) {
+        return Err(reason.to_string());
     }
     let (text, pictures) = match job.action.leaned(&text) {
         // Each picture of a document is a line of its own at the end.
@@ -1528,20 +1662,23 @@ fn filed(job: &Job, page: &Page, raw: Raw, text: &str, shape: Shape<'_>) -> Resu
         }
         None => (text, 0),
     };
-    let mark = job.page.fragment().unwrap_or_default();
+    let mark = job.mark();
     // GitHub shows such a file as it is when its link has this, and only then
     // does it have lines to point to.
-    let mut asked = job.page.query_pairs();
-    let whole = readers::lines(mark).is_some() || asked.any(|(name, _)| name == "plain");
+    let whole = readers::lines(mark).is_some() || job.asks_plain();
     let book = (!whole).then(|| readers::notebook(&text)).flatten();
     let (mut text, mut note, raw) = match book {
-        Some((text, pictures)) => (text, Some(noted_book(pictures)), Raw::Markdown),
+        Some((text, pictures)) => (text, Some(noted_book(job, pictures)), Raw::Markdown),
         None => {
-            let (text, note) = pointed(&text, mark);
-            (text, note, raw)
+            let (read, mut note) = pointed(&text, mark);
+            if !whole && readers::is_notebook(&text) {
+                let said = "This is the file of a notebook, which could not be read as one.";
+                note = note.or_else(|| Some(said.to_string()));
+            }
+            (read, note, raw)
         }
     };
-    if text.is_empty() {
+    if empty {
         note = Some("The file is empty.".to_string());
     } else if job.from.query_pairs().any(|(name, _)| name == "tab") {
         note = Some(format!(
@@ -1550,11 +1687,14 @@ fn filed(job: &Job, page: &Page, raw: Raw, text: &str, shape: Shape<'_>) -> Resu
         ));
     } else if pictures > 0 {
         note = Some(format!("This is the document{}.", without(pictures)));
+    } else if job.action.named.is_some() && job.from.path().ends_with("/gviz/tq") {
+        let said = "This is the sheet with the name in the link. Google gives the first sheet when none has that name.";
+        note = Some(said.to_string());
     }
     if let Some(tokens) = shape.tokens {
         text = truncate_to_tokens(&text, tokens).0;
     }
-    let mut item = records::page(page);
+    let mut item = unasked(job, stating(page));
     if let Value::Object(fields) = &mut item.value {
         fields.insert("content".to_string(), json!(raw.name()));
         fields.insert("body".to_string(), json!(text));
@@ -1565,11 +1705,30 @@ fn filed(job: &Job, page: &Page, raw: Raw, text: &str, shape: Shape<'_>) -> Resu
     Ok(item.with_text(text, raw.extension()))
 }
 
+/// The record for a page that is read for what it states. One that states
+/// little has little to say, and that is no sign of a page that did not load.
+fn stating(page: &Page) -> Item {
+    let mut item = records::page(page);
+    if let Value::Object(fields) = &mut item.value {
+        fields.retain(|name, _| name != "note");
+    }
+    item
+}
+
+/// The record without the headers that nobody asked for but this.
+fn unasked(job: &Job, mut item: Item) -> Item {
+    if let Value::Object(fields) = &mut item.value {
+        fields.retain(|name, _| name != "headers" || !in_drive(&job.from));
+    }
+    item
+}
+
 /// What to say about a notebook that is not handed over as its file.
-fn noted_book(pictures: usize) -> String {
+fn noted_book(job: &Job, pictures: usize) -> String {
     format!(
-        "This is the notebook as Markdown{}. Add ?plain=1 to the link for the file itself.",
-        without(pictures)
+        "This is the notebook as Markdown{}. The file itself is at {}",
+        without(pictures),
+        job.plain_link()
     )
 }
 
@@ -1586,7 +1745,8 @@ fn without(pictures: usize) -> String {
 /// line says little by itself, so a link to one gives all of the file.
 fn pointed(text: &str, mark: &str) -> (String, Option<String>) {
     let Some((from, to)) = readers::lines(mark) else {
-        return (text.to_string(), None);
+        let said = format!("#{mark} in the link names no lines, so this is the whole file.");
+        return (text.to_string(), (!mark.is_empty()).then_some(said));
     };
     let count = text.lines().count();
     let Some(line) = text.lines().nth(from - 1) else {
@@ -1595,21 +1755,32 @@ fn pointed(text: &str, mark: &str) -> (String, Option<String>) {
     };
     if from == to {
         let line: String = line.trim().chars().take(200).collect();
+        // The note is written on a screen as it is.
+        let line = harmless(&line);
         let said = format!("The link points to line {from}: {line}");
         return (text.to_string(), Some(said));
     }
     let to = to.min(count);
-    let lines: Vec<&str> = text.lines().skip(from - 1).take(to - from + 1).collect();
+    // Each keeps the end that it has in the file.
+    let lines = text.split_inclusive('\n').skip(from - 1);
+    let lines: String = lines.take(to - from + 1).collect();
+    let lines = lines.strip_suffix('\n').unwrap_or(&lines);
+    let lines = lines.strip_suffix('\r').unwrap_or(lines);
     let said = format!(
         "Lines {from} to {to} of {count}. The link without its # part gives the whole file."
     );
-    (lines.join("\n"), Some(said))
+    (lines.to_string(), Some(said))
 }
 
 /// The record for a page, or why it is not an answer.
 fn answer(job: &Job, page: &Page, shape: Shape<'_>) -> Result<Item, String> {
     let action = &job.action;
-    let mut item = records::page(page);
+    let mut item = if action.is_whole() {
+        stating(page)
+    } else {
+        records::page(page)
+    };
+    item = unasked(job, item);
     let text = match &page.body {
         Body::Empty => "",
         _ => page.text().unwrap_or_default(),
@@ -1666,9 +1837,18 @@ fn answer(job: &Job, page: &Page, shape: Shape<'_>) -> Result<Item, String> {
             return Ok(item.with_text(said.to_string(), "txt"));
         }
         if action.reader.is_some_and(Reader::leaves_out) {
-            if let Some(said) = readers::completed(&mut found, &job.parts) {
+            let said = readers::completed(&mut found, &job.parts);
+            let lines = readers::in_gist(job.opens());
+            let lines = lines.and_then(|(file, mark)| {
+                let mark = mark?;
+                readers::only(&mut found, &file, |text| Some(pointed(text, &mark)))
+            });
+            if let Some(said) = lines.or(said) {
                 set("note", json!(said));
             }
+        }
+        if let Some(said) = unread_part(job) {
+            set("note", json!(said));
         }
         if shape.brief {
             readers::shorten(&mut found);
@@ -1718,6 +1898,21 @@ fn answer(job: &Job, page: &Page, shape: Shape<'_>) -> Result<Item, String> {
     );
     set("body", json!(text));
     Ok(item.with_text(text, "md"))
+}
+
+/// What the record of a package leaves out that its link or its page has.
+fn unread_part(job: &Job) -> Option<String> {
+    let mut query = job.opens().query_pairs();
+    let tab = query.find(|(name, _)| name == "activeTab" && job.action.channel == "npm");
+    let tab = tab.map(|(_, tab)| tab).filter(|tab| tab != "readme");
+    if let Some(tab) = tab {
+        let tab = harmless(&tab).into_owned();
+        return Some(format!(
+            "The link opens the {tab} tab of the package's page, and that is not in here."
+        ));
+    }
+    let bare = !job.action.readme.is_empty() && !job.is_spare();
+    bare.then(|| "No readme came with it.".to_string())
 }
 
 /// Add what the answer leaves out, unless it says something of its own.

@@ -180,8 +180,7 @@ fn shape(body: &Body) -> BodyShape {
 }
 
 /// What a page with next to nothing on it says about itself.
-const UNDRAWN: &str =
-    "Next to nothing came back of this page. To see it live, run spider-agent watch URL.";
+const UNDRAWN: &str = "This page came back with little text. If some of it is missing, run spider-agent watch URL to see it live.";
 
 /// A served page.
 pub fn page(page: &Page) -> Item {
@@ -216,7 +215,7 @@ pub fn page(page: &Page) -> Item {
 /// The site's answer is in the record the same way it is on a served page,
 /// because a block page and a login wall are told apart by reading them. A
 /// refused body still goes to a file under `--output-dir`, named as the page
-/// would have been.
+/// would have been. One with nothing in it does not.
 pub fn failed(failed: &FailedPage) -> Item {
     let shape = shape(&failed.body);
     let mut value = Map::new();
@@ -235,7 +234,11 @@ pub fn failed(failed: &FailedPage) -> Item {
         url: Some(failed.url.clone()),
         extension: shape.extension,
     };
-    if item.bytes.is_some() {
+    let blank = item
+        .text
+        .as_ref()
+        .is_some_and(|text| text.trim().is_empty());
+    if item.bytes.is_some() || blank {
         item.text = None;
     }
     item
@@ -513,7 +516,7 @@ impl Report {
             more => (format!("{more} pages"), "one"),
         };
         Some(format!(
-            "Next to nothing came back of {pages}. To see {it} live, run spider-agent watch URL."
+            "{pages} came back with little text. If some of it is missing, run spider-agent watch URL to see {it} live."
         ))
     }
 

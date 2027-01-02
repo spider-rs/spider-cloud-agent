@@ -124,15 +124,16 @@ pub struct Page {
     /// its title with next to nothing under it, or a few words that ask for
     /// JavaScript. Read off a page asked for as text or as Markdown.
     ///
-    /// A request for one page that leaves the mode open asks for such a page
-    /// once more, in a browser, and this stays set when that brought nothing
-    /// better. A page that has next to nothing to say looks the same.
+    /// A scrape that leaves the mode open asks for such a page once more, in a
+    /// browser, and this stays set when that brought nothing better. A page
+    /// that is complete and has little to say looks the same.
     pub undrawn: bool,
 }
 
 /// The most letters and digits under a title on a page that says no more than
 /// its title. Grafana has 39 there while it starts, and example.com has 130 on
-/// a page that is complete.
+/// a page that is complete. Each counts by its bytes, because one letter in
+/// Chinese says about as much as three in English.
 const UNDER_TITLE: usize = 60;
 
 /// The most on a page that asks for JavaScript in place of what it is about, or
@@ -164,17 +165,49 @@ fn shown(text: &str) -> String {
     })
 }
 
-/// Whether a text is what a page says before its scripts have run.
-fn undrawn(text: &str) -> bool {
-    if text.len() > ASKING_BYTES {
-        return false;
-    }
-    let letters = |text: &str| text.chars().filter(|one| one.is_alphanumeric()).count();
-    let text = shown(text);
+/// What a site says while it checks who is asking, in small letters. A page
+/// with one of these is the worse of two.
+const CHECKS: [&str; 8] = [
+    "just a moment",
+    "verify you are human",
+    "checking your browser",
+    "making sure you're not a bot",
+    "attention required",
+    "are you a robot",
+    "unusual traffic",
+    "access denied",
+];
+
+/// What the letters and digits of a text come to.
+fn letters(text: &str) -> usize {
+    let counted = text.chars().filter(|one| one.is_alphanumeric());
+    counted.map(char::len_utf8).sum()
+}
+
+/// Whether a text asks for JavaScript, or says that it is loading, in place of
+/// what its page is about.
+fn asks(text: &str) -> bool {
     let small = text.to_lowercase();
     let waits = |line: &str| line.trim_matches([' ', '.', '\u{2026}', '*', '_']) == TO_COME;
-    let asks = ASKS.iter().any(|one| small.contains(one)) || small.lines().any(waits);
-    if letters(&text) <= ASKING && asks {
+    letters(text) <= ASKING
+        && (ASKS.iter().any(|one| small.contains(one)) || small.lines().any(waits))
+}
+
+/// Whether a text is data, which is complete however short it is.
+fn is_data(text: &str) -> bool {
+    let marked = ["<?xml", "<rss", "<feed", "<svg"];
+    let text = text.trim_start();
+    marked.iter().any(|one| text.starts_with(one))
+        || serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// Whether a text is what a page says before its scripts have run.
+fn undrawn(text: &str) -> bool {
+    if text.len() > ASKING_BYTES || is_data(text) {
+        return false;
+    }
+    let text = shown(text);
+    if asks(&text) {
         return true;
     }
     let text = text.trim();
@@ -207,18 +240,31 @@ fn is_about(at: &Url, text: &str) -> bool {
 /// The characters at the beginning of a text that tell whether it is one.
 const BEGINNING: usize = 4_000;
 
-/// Whether a text is the bytes of a file, as far as its beginning says. One
-/// character in twenty may stand for nothing, because a page in an old
-/// encoding has some of those as well.
+/// The least characters that stand for nothing in the bytes of a file.
+const ODD: usize = 4;
+
+/// Whether a text is the bytes of a file, as far as its beginning says. Those
+/// have zeros among them, and more than one in a hundred is a character that
+/// stands for nothing, however they are read. A text in an old encoding can be
+/// full of letters that cannot be read, and it is a text all the same.
 fn is_bytes(text: &str) -> bool {
-    let (mut seen, mut odd) = (0usize, 0usize);
+    let (mut seen, mut odd, mut zero) = (0usize, 0usize, false);
     for one in text.chars().take(BEGINNING) {
-        let plain = matches!(one, '\n' | '\r' | '\t' | '\u{c}' | '\u{1b}');
-        let nothing = one == char::REPLACEMENT_CHARACTER || (one.is_control() && !plain);
+        // These end a line or a page, or print one in bold or in color.
+        let plain = matches!(one, '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' | '\u{1b}');
         seen += 1;
-        odd += usize::from(nothing);
+        odd += usize::from(one.is_ascii_control() && !plain);
+        zero |= one == '\0';
     }
-    odd * 20 > seen
+    zero && odd >= ODD && odd * 100 > seen
+}
+
+/// Whether an address ends like a file that has no text on its own, or that
+/// the service has to read the text out of. A page about such a file can have
+/// the same ending.
+pub(crate) fn names_a_file(at: &Url) -> bool {
+    use ExtClass::{Archive, Image, Media, Office};
+    matches!(extension_of(at), Archive | Image | Media | Office)
 }
 
 impl Page {
@@ -256,6 +302,16 @@ impl Page {
             cookies: parts.cookies,
             undrawn: false,
         }
+    }
+
+    /// Whether the site says that it sent a page, where its headers came too.
+    fn is_html(&self) -> Option<bool> {
+        let mut headers = self.headers.iter().flatten();
+        let (_, kind) = headers.find(|(name, _)| name.eq_ignore_ascii_case("content-type"))?;
+        // Those that a browser hands over have quotes around them.
+        let kind = kind.trim_matches(['"', ' ']).to_ascii_lowercase();
+        let page = kind.starts_with("text/html") || kind.starts_with("application/xhtml");
+        (!kind.is_empty()).then_some(page)
     }
 
     /// What the fetch cost.
@@ -520,9 +576,11 @@ impl Pages {
                     // There is nothing to draw in a file of text, and there
                     // is in a page that shows one.
                     Body::Text(text) | Body::Markdown(text) => {
-                        (extension_of(&page.url).can_need_rendering() || is_about(&page.url, text))
-                            && undrawn(text)
-                            && !is_bytes(text)
+                        let drawn = || {
+                            let at = &page.url;
+                            extension_of(at).can_need_rendering() || is_about(at, text)
+                        };
+                        page.is_html().unwrap_or_else(drawn) && undrawn(text) && !is_bytes(text)
                     }
                     _ => false,
                 };
@@ -535,18 +593,52 @@ impl Pages {
         !self.is_empty() && self.failed().next().is_none() && self.ok().all(|page| page.undrawn)
     }
 
+    /// How much these have of their page, to tell the better of two answers:
+    /// nothing, a few words in place of it, little more than its title, or
+    /// more. Between two of a kind it is the one that says more.
+    pub(crate) fn shows(&self) -> (u8, usize) {
+        let text = shown(self.first_ok().and_then(Page::text).unwrap_or_default());
+        let says = letters(&text);
+        let turned_away = || {
+            let small = text.to_lowercase();
+            CHECKS.iter().any(|one| small.contains(one))
+        };
+        let kind = if says == 0 {
+            0
+        } else if says <= ASKING && (asks(&text) || turned_away()) {
+            1
+        } else if self.is_undrawn() {
+            2
+        } else {
+            3
+        };
+        (kind, says)
+    }
+
     /// Whether every page is a file that gave no text: its bytes came, or
-    /// nothing came from an address that names such a file. `asked` is the one
-    /// that was asked for, which may lead to another without an ending. A
-    /// heavier request gets the same file again.
-    pub(crate) fn is_without_text(&self, asked: &Url) -> bool {
-        use ExtClass::{Archive, Image, Media, Office};
-        let named = |at: &Url| matches!(extension_of(at), Archive | Image | Media | Office);
+    /// nothing came and the site says that it sent no page. A heavier request
+    /// gets the same file again.
+    pub(crate) fn is_without_text(&self) -> bool {
         let file = |page: &Page| match &page.body {
             Body::Text(text) | Body::Markdown(text) if !page.is_blank() => is_bytes(text),
-            _ => page.is_blank() && (named(asked) || named(&page.url)),
+            _ => page.is_blank() && page.is_html() == Some(false),
         };
         !self.is_empty() && self.failed().next().is_none() && self.ok().all(file)
+    }
+
+    /// Whether any of them came from an address that ends like a file.
+    pub(crate) fn name_a_file(&self) -> bool {
+        self.0.iter().any(|one| names_a_file(one.url()))
+    }
+
+    /// Drop the headers, which were asked for to tell a file from a page.
+    pub(crate) fn forget_headers(&mut self) {
+        for result in &mut self.0 {
+            match result {
+                PageResult::Ok(page) => page.headers = None,
+                PageResult::Failed(page) => page.headers = None,
+            }
+        }
     }
 
     /// Keep what the effective request asked for and drop the rest, on served
@@ -765,6 +857,14 @@ mod tests {
             "Code\nlet one = two[three](four, and the text goes on for as long as it takes to get to the end",
             // The script is in an address only.
             "# Menu\n[Open](javascript:void)",
+            // Data is all there, whatever it is about.
+            r#"{"JavaScript":81234,"Rust":10}"#,
+            "[\n  \"Loading\"\n]",
+            "true",
+            "<?xml version=\"1.0\"?>\n<rss><title>JavaScript weekly</title></rss>",
+            "<svg><title>JavaScript</title></svg>",
+            // So is a page in a language that needs few letters.
+            "人权宣言\n人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心。",
         ] {
             assert!(!undrawn(page), "{page}");
         }
@@ -816,47 +916,137 @@ mod tests {
         }
     }
 
+    /// One answer with the type that a site gives it.
+    fn came(url: &str, kind: Option<&str>, body: Body) -> PageResult {
+        let mut parts = PageParts::for_test(url, 200);
+        parts.body = body;
+        parts.headers = kind.map(|kind| {
+            let named = ("Content-Type".to_string(), kind.to_string());
+            [("age".to_string(), "1".to_string()), named].into()
+        });
+        PageResult::from_parts(parts)
+    }
+
+    /// An address can end like a file and be that of a page about it.
+    #[test]
+    fn what_a_site_says_it_sent_comes_before_what_its_address_looks_like() {
+        let file = "https://example.com/report.docx?dl=0";
+        let page = "https://example.com/report";
+        for (url, kind, want) in [
+            (file, Some("text/html; charset=utf-8"), true),
+            (file, Some("\"Text/HTML\""), true),
+            (file, Some("application/xhtml+xml"), true),
+            (file, Some("application/zip"), false),
+            (file, None, false),
+            (page, Some("text/plain"), false),
+            (page, Some("application/pdf"), false),
+            (page, Some(""), true),
+            (page, None, true),
+        ] {
+            let text = Body::Markdown("Notes\nLoading".into());
+            let mut pages = Pages(vec![came(url, kind, text)]);
+            pages.mark_undrawn();
+            assert_eq!(pages.is_undrawn(), want, "{url} {kind:?}");
+        }
+    }
+
     /// One picture in a crawl does not end it, and no pages are not a file.
+    /// Nothing at all is a file where the site says that it sent no page.
     #[test]
     fn only_an_answer_of_files_is_without_text() {
-        let zip = Url::parse("https://example.com/a.zip").unwrap();
-        let came = |body: Body| {
-            let mut parts = PageParts::for_test("https://example.com/a", 200);
-            parts.body = body;
-            PageResult::from_parts(parts)
+        let zip = Some("application/zip");
+        let of = |kind, text: &str| {
+            let body = Body::Markdown(text.into());
+            came("https://example.com/a.zip", kind, body)
         };
-        let blank = || came(Body::Markdown(String::new()));
-        let page = || came(Body::Markdown("# A page".into()));
-        // That address can show a page about the file, and it says something.
-        let shown = came(Body::Html("<h1>A page</h1>".into()));
-        assert!(!Pages(vec![shown]).is_without_text(&zip));
-        assert!(Pages(vec![blank()]).is_without_text(&zip));
-        assert!(Pages(vec![blank(), blank()]).is_without_text(&zip));
-        assert!(!Pages(vec![blank(), page()]).is_without_text(&zip));
-        assert!(!Pages::default().is_without_text(&zip));
+        for (kind, want) in [
+            (zip, true),
+            (Some("text/html"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let pages = Pages(vec![of(kind, " \n")]);
+            assert_eq!(pages.is_without_text(), want, "{kind:?}");
+        }
+        assert!(Pages(vec![of(zip, ""), of(zip, "")]).is_without_text());
+        assert!(!Pages(vec![of(zip, ""), of(zip, "# A page")]).is_without_text());
+        assert!(Pages(vec![of(None, "PK\u{3}\u{4}\u{14}\0")]).is_without_text());
+        assert!(!Pages::default().is_without_text());
+
+        // What it says is for this alone, and a caller did not ask for it.
+        let mut failed = PageParts::for_test("https://example.com/b.zip", 403);
+        failed.headers = Some([("age".to_string(), "1".to_string())].into());
+        let mut pages = Pages(vec![of(zip, "a"), PageResult::from_parts(failed)]);
+        assert!(pages.name_a_file());
+        pages.forget_headers();
+        assert!(pages.ok().all(|page| page.headers.is_none()));
+        assert!(pages.failed().all(|page| page.headers.is_none()));
+        let other = came("https://example.com/a", None, Body::Empty);
+        assert!(!Pages(vec![other]).name_a_file());
+    }
+
+    /// A browser that was asked for the rest of a page can come back with less.
+    #[test]
+    fn the_better_of_two_answers_has_more_of_the_page() {
+        let shows = |text: &str| {
+            let text = Body::Markdown(text.into());
+            let mut pages = Pages(vec![came("https://example.com/app", None, text)]);
+            pages.mark_undrawn();
+            pages.shows()
+        };
+        let long = "Every store has its own pets, and each of them has a name and a price.";
+        let in_order = [
+            "",
+            "App\n\nYou need to enable JavaScript",
+            "App\n\nYou need to enable JavaScript to run this app",
+            "App",
+            "App\n\nSign in",
+            &format!("App\n\n{long}"),
+            &format!("App\n\n{long} {long}"),
+        ];
+        for pair in in_order.windows(2) {
+            assert!(shows(pair[0]) < shows(pair[1]), "{pair:?}");
+        }
+        for check in [
+            "Just a moment...",
+            "One last step\n\nVerify you are human by completing the action below. This site has to check the security of your connection first.",
+        ] {
+            assert!(shows(check) < shows("App"), "{check}");
+        }
+        // A page on that subject goes on for longer.
+        let about = format!("What does access denied mean?\n\n{}", long.repeat(8));
+        assert!(shows(&about) > shows("App"));
+        assert_eq!(Pages::default().shows(), (0, 0));
     }
 
     /// The limits are on what the page says, and where each one ends.
     #[test]
     fn a_file_is_told_from_a_text_by_what_stands_for_nothing_in_it() {
         let picture = "\u{2030}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0 \0\0\0 \u{8}\u{6}\0\0\0szz\u{f4}";
-        for file in [picture, "PK\u{3}\u{4}\u{14}\0", "\0", "\u{fffd}\u{fffd}PNG"] {
+        for file in [picture, "PK\u{3}\u{4}\u{14}\0", "\0\0\0\u{7f}"] {
             assert!(is_bytes(file), "{file:?}");
         }
-        let odd = |odd: usize, of: usize| "\u{1}".repeat(odd) + &"a".repeat(of - odd);
+        let odd = |odd: usize, of: usize| "\0".repeat(odd) + &"a".repeat(of - odd);
         for text in [
             "",
             "# A page\r\n\tand its text\u{c}",
             "\u{1b}[31mred\u{1b}[0m",
             "1\u{c}2\u{c}",
-            "Ein Text aus alter Zeit, in dem ein Zeichen f\u{fffd}r nichts steht.",
-            odd(1, 20).as_str(),
+            "N\u{8}NA\u{8}AM\u{8}ME\u{8}E\0",
+            // An old encoding that was read as another one.
+            "Za\u{fffd}\u{fffd}\u{fffd}\u{fffd} g\u{fffd}\u{fffd}l\u{fffd}",
+            "Za\u{9f}\u{82}\u{80}\u{99} g\u{81}\u{8d}l\u{9c}",
+            // Data that has such a character between its fields, and an answer
+            // with one at its end.
+            "a\u{1}b\u{1}c\u{1}d\u{1}e\u{1}f",
+            "OK\0",
+            odd(4, 400).as_str(),
             (odd(0, BEGINNING) + &odd(BEGINNING, BEGINNING)).as_str(),
         ] {
             assert!(!is_bytes(text), "{text:?}");
         }
-        assert!(is_bytes(&odd(2, 39)));
-        assert!(is_bytes(&(odd(201, BEGINNING) + &odd(0, BEGINNING))));
+        assert!(is_bytes(&odd(4, 399)));
+        assert!(is_bytes(&(odd(41, BEGINNING) + &odd(0, BEGINNING))));
     }
 
     #[test]

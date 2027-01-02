@@ -421,6 +421,37 @@ async fn only_the_routed_attempt_is_recorded() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A short page that a browser had no more of is what a plain request is good
+/// for. Written down as one that failed, it would teach a router to send every
+/// such page to a browser.
+#[tokio::test]
+async fn the_row_of_an_undrawn_page_says_which_call_had_the_better_one() {
+    let short = r#"[{"url":"https://example.com/a","status":200,"content":"Swagger UI"}]"#;
+    let long = r#"[{"url":"https://example.com/a","status":200,"content":"Swagger UI\n\nEverything about your pets, and then a few words more than a title has under it."}]"#;
+    for (second, worked) in [(short, true), (long, false)] {
+        let path = std::env::temp_dir().join(format!(
+            "spider-routing-undrawn-{worked}-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let fake = Fake::scripted(vec![(200, short.to_string()), (200, second.to_string())]);
+        let spider = client(&fake)
+            .recorder(JsonlRecorder::create(&path).expect("a file"))
+            .build()
+            .expect("a client");
+        let call = spider.scrape("https://example.com/a");
+        let page = call.need(spider_cloud_agent::Need::Markdown).send().await;
+        assert_eq!(page.expect("a page").value.undrawn, worked);
+
+        let rows = std::fs::read_to_string(&path).expect("the rows back");
+        assert_eq!(rows.lines().count(), 1, "{rows}");
+        assert!(rows.contains(&format!("\"success\":{worked}")), "{rows}");
+        let status = if worked { "\"ok\"" } else { "\"empty\"" };
+        assert!(rows.contains(status), "{rows}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// An address that exploration sends down the plain fetch arm, found rather
 /// than assumed, so this test does not depend on the draw.
 fn explores_into_http(explorer: &Explorer, routed: &RouteDecision) -> Url {

@@ -2622,7 +2622,7 @@ fn a_page_that_came_back_undrawn_is_read_in_a_browser_or_says_so() {
         });
         (base, seen)
     };
-    let note = "To see it live, run spider-agent watch URL.";
+    let note = "run spider-agent watch URL to see it live.";
     for words in [&["scrape"][..], &["reach", "read"]] {
         for stays in [false, true] {
             let (base, seen) = calls(stays);
@@ -2649,8 +2649,8 @@ fn a_page_that_came_back_undrawn_is_read_in_a_browser_or_says_so() {
     let links = ["https://example.com/1", "https://example.com/2"];
     let output = run_against(&base, &[&["scrape"][..], &links].concat());
     let said = stderr(&output);
-    assert_eq!(said.matches("Next to nothing").count(), 1, "{said}");
-    assert!(said.contains("nothing came back of 2 pages."), "{said}");
+    assert_eq!(said.matches("with little text").count(), 1, "{said}");
+    assert!(said.contains("2 pages came back with little"), "{said}");
 }
 
 /// The service can keep only what it takes for the article of a page. An issue
@@ -3368,7 +3368,8 @@ fn reach_reads_a_notebook() {
         {"cell_type":"markdown","source":["# T"]},
         {"cell_type":"code","source":"a","outputs":[{"data":{"image/png":"AAAA","text/plain":"<Figure>"}}]}]}"##;
     const READ: &str = "# T\n\n```python\na\n```\n\n```output\n<Figure>\n```";
-    const NOTE: &str = "This is the notebook as Markdown, without its picture. Add ?plain=1 to the link for the file itself.";
+    const NOTE: &str =
+        "This is the notebook as Markdown, without its picture. The file itself is at ";
     let base = stub_each(|call, _| {
         let asked = call["url"].as_str().unwrap_or_default().to_string();
         let (at, content) = match asked.as_str() {
@@ -3391,28 +3392,33 @@ fn reach_reads_a_notebook() {
     let blob = "https://github.com/a/b/blob/main/n.ipynb";
     let github = format!("{blob}?raw=true");
     let drive = "https://drive.google.com/uc?export=download&id=A1";
+    let hosted = "https://raw.githubusercontent.com/a/b/main/n.ipynb";
+    let at = |link: &str| format!("{NOTE}{link}");
+    let noted = at(&format!("{blob}?plain=1"));
+    let noted_hosted = at(&format!("{hosted}?plain=1"));
+    let noted_drive = at("https://colab.research.google.com/drive/A1?usp=sharing&plain=1");
     for (link, from, kind, body, note) in [
-        (blob, github.as_str(), "markdown", READ, Some(NOTE)),
+        (blob, github.as_str(), "markdown", READ, Some(&*noted)),
         (
-            "https://raw.githubusercontent.com/a/b/main/n.ipynb",
+            hosted,
             "https://raw.githubusercontent.com/a/b/main/n.ipynb?raw=true",
             "markdown",
             READ,
-            Some(NOTE),
+            Some(&*noted_hosted),
         ),
         (
             "https://colab.research.google.com/github/a/b/blob/main/n.ipynb#scrollTo=x",
             github.as_str(),
             "markdown",
             READ,
-            Some(NOTE),
+            Some(&*noted),
         ),
         (
             "https://colab.research.google.com/drive/A1?usp=sharing",
             drive,
             "markdown",
             READ,
-            Some(NOTE),
+            Some(&*noted_drive),
         ),
         (
             "https://github.com/a/b/blob/main/n.ipynb?plain=1",
@@ -3451,6 +3457,171 @@ fn reach_reads_a_notebook() {
         message.contains("share it with anyone who has the link"),
         "{message}"
     );
+}
+
+/// What a browser meets on a site says nothing of its files. A list of them is
+/// read as they are, whatever the pages among them and the empty ones taught.
+#[test]
+fn a_list_of_files_is_never_opened_in_a_browser() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let asked = call["url"].as_str().unwrap_or_default().to_string();
+        let plain = call["request"] == "http";
+        let _ = sender.send((asked.clone(), plain));
+        let text = match asked.as_str() {
+            _ if asked.contains("/wiki/") => "",
+            _ if asked.contains("__init__") => "",
+            _ if asked.contains("dead") => "gone",
+            _ => "let a = 1;\n",
+        };
+        let mut reply = served(if plain { text } else { "Not for browsers" });
+        reply["url"] = serde_json::json!(asked);
+        if !plain || asked.contains("dead") {
+            reply["status"] = serde_json::json!(if plain { 404 } else { 403 });
+        }
+        reply
+    });
+    let blob = |name: &str| format!("https://github.com/a/b/blob/main/{name}");
+    let mut links = vec![blob("__init__.py"), blob("c/__init__.py"), blob("dead.rs")];
+    links.extend((0..14).map(|one| blob(&format!("f{one}.rs"))));
+    let mut args = vec!["reach", "read", "--json"];
+    args.extend(links.iter().map(String::as_str));
+    let output = run_against(&base, &args);
+    let answer = document(&output);
+    assert_eq!(answer["report"]["served"], 16, "{}", answer["report"]);
+    let in_browser: Vec<_> = seen.try_iter().filter(|(_, plain)| !plain).collect();
+    assert_eq!(in_browser, [], "{}", answer["report"]);
+}
+
+/// A site that is busy can answer for a file with a page that says so, and with
+/// a status that says all is well.
+#[test]
+fn a_page_in_place_of_a_file_is_refused() {
+    let base = stub_each(|call, _| {
+        let page = "<!DOCTYPE html>\n<html><body><h1>Too many requests</h1></body></html>";
+        let mut reply = served(page);
+        reply["url"] = call["url"].clone();
+        reply
+    });
+    for (link, want) in [
+        ("https://github.com/a/b/blob/main/c.rs", 5),
+        ("https://github.com/a/b/pull/12.diff", 5),
+        ("https://docs.google.com/spreadsheets/d/A1/edit", 5),
+        ("https://docs.google.com/document/d/A1/edit", 5),
+        ("https://github.com/a/b/blob/main/c.html", 0),
+    ] {
+        let output = run_against(&base, &["reach", "read", link]);
+        assert_eq!(code(&output), want, "{link}: {}", stderr(&output));
+        let said = stderr(&output).contains("a page of its own and not with the file");
+        assert_eq!(said, want == 5, "{link}: {}", stderr(&output));
+    }
+}
+
+/// The facts of a package are short, and nothing about them says that the page
+/// did not load.
+#[test]
+fn a_short_record_is_not_a_page_that_did_not_load() {
+    let base = stub_each(|call, _| {
+        let mut reply = served("{\"name\":\"a\",\"version\":\"1.0.0\",\"readme\":\"# A\"}");
+        reply["url"] = call["url"].clone();
+        reply
+    });
+    let output = run_against(&base, &["reach", "npm", "package", "a", "--json"]);
+    let answer = document(&output);
+    assert_eq!(code(&output), 0, "{answer}");
+    assert_eq!(answer["items"][0].get("note"), None, "{answer}");
+    assert!(!stderr(&output).contains("little"), "{}", stderr(&output));
+    let link = "https://www.npmjs.com/package/a?activeTab=other";
+    let answer = document(&run_against(&base, &["reach", "read", link, "--json"]));
+    let note = answer["items"][0]["note"].as_str().unwrap_or_default();
+    assert!(note.contains("the other tab"), "{answer}");
+}
+
+/// A file with one line in it is not a short page.
+#[test]
+fn a_short_file_is_not_a_page_that_did_not_load() {
+    let base = stub_each(|call, _| {
+        let mut reply = served("Holiday.pdf");
+        reply["url"] = call["url"].clone();
+        reply["metadata"] = serde_json::json!({ "title": "Holiday pictures" });
+        reply
+    });
+    // The text of the first begins with its own name, as some do, and the second
+    // states its facts.
+    for (link, thin) in [
+        ("https://github.com/a/b/blob/main/Holiday.pdf", false),
+        ("https://www.bilibili.com/video/BV1/", false),
+        ("https://example.com/a", true),
+    ] {
+        let output = run_against(&base, &["reach", "read", link, "--json"]);
+        let answer = document(&output);
+        assert_eq!(code(&output), 0, "{answer}");
+        let note = answer["items"][0]["note"].as_str().unwrap_or_default();
+        assert_eq!(note.contains("little text"), thin, "{answer}");
+        let output = run_against(&base, &["reach", "read", link]);
+        let said = stderr(&output);
+        assert_eq!(said.contains("little text"), thin, "{link}: {said}");
+    }
+}
+
+/// The headers say what a file in Google Drive is, and only this tool asked for
+/// them.
+#[test]
+fn a_file_in_google_drive_is_asked_for_with_its_headers() {
+    let (sender, seen) = std::sync::mpsc::channel();
+    let base = stub_each(move |call, _| {
+        let asked = call["url"].as_str().unwrap_or_default().to_string();
+        let _ = sender.send(call["return_headers"] == true);
+        let mut reply = if asked.contains("/file/d/") {
+            served("<title>a.pdf</title><script>a = {itemJson: [null,\"a.pdf\",\"application/pdf\",\"https://drive.usercontent.google.com/uc?id=A1&export=download\"]}</script>")
+        } else {
+            served("Words in a file.")
+        };
+        reply["url"] = call["url"].clone();
+        reply["headers"] = serde_json::json!({ "content-type": "application/pdf" });
+        reply
+    });
+    let link = "https://drive.google.com/file/d/A1/view";
+    let answer = document(&run_against(&base, &["reach", "read", link, "--json"]));
+    let item = &answer["items"][0];
+    assert_eq!(item["body"], "Words in a file.", "{answer}");
+    assert_eq!(item.get("headers"), None, "{answer}");
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [false, true]);
+}
+
+/// A document in a gist is drawn on its page, and its file has all of it. A link
+/// to some lines of one file gives those.
+#[test]
+fn a_gist_gives_its_documents_as_their_files() {
+    let base = stub_each(|call, _| {
+        let asked = call["url"].as_str().unwrap_or_default().to_string();
+        let found = if asked.ends_with("12.json") {
+            let file = |name: &str| {
+                format!("<div class=\"gist-file\"><article itemprop=\"text\"><p>x</p></article><a href=\"https://gist.github.com/ann/12/raw/ab/{name}\">raw</a><a href=\"https://gist.github.com/ann/12#file-a\">{name}</a></div>")
+            };
+            let shown = [file("a.md"), file("b.md")].concat();
+            serde_json::json!({ "owner": "ann", "div": shown }).to_string()
+        } else {
+            "1. x\r\n2. y\r\n3. z\r\n".to_string()
+        };
+        let mut reply = served(found);
+        reply["url"] = call["url"].clone();
+        reply
+    });
+    let read = |link: &str| stdout(&run_against(&base, &["reach", "read", link]));
+    let all = read("https://gist.github.com/ann/12");
+    assert_eq!(all.matches("1. x\r\n2. y\r\n3. z").count(), 2, "{all}");
+    let some = read("https://gist.github.com/ann/12#file-b-md-L2-L3");
+    assert!(
+        some.contains("file: b.md") && !some.contains("a.md"),
+        "{some}"
+    );
+    assert!(
+        some.contains("text: 2. y\r\n3. z") && !some.contains("1. x"),
+        "{some}"
+    );
+    let lines = read("https://github.com/a/b/blob/main/c.rs#L1-L2");
+    assert_eq!(lines, "1. x\r\n2. y\n");
 }
 
 /// A person types an address the way a browser takes it.
@@ -3510,6 +3681,7 @@ fn a_file_without_text_is_refused_after_one_call() {
         let picture = "\u{2030}PNG\r\n\u{1a}\n\0\0\0\rIHDR\0\0\0";
         let mut reply = served(if asked.ends_with(".zip") { "" } else { picture });
         reply["url"] = call["url"].clone();
+        reply["headers"] = serde_json::json!({ "content-type": "application/zip" });
         let _ = sender.send(asked);
         reply
     });
@@ -3753,7 +3925,7 @@ fn reach_reads_the_files_a_gist_leaves_out() {
             "https://gist.github.com/ann/12",
             &[][..],
             &[&a, &b, &c, &d, &e, &f][..],
-            format!("{book} 3 of the files have no text here. {own}"),
+            format!("{book} 3 of the files have no text here. One of the files is given the way GitHub shows it, without some of its marks. {own}"),
             &["a.ipynb", "b.csv", "d.tsv", "e.csv"][..],
         ),
         // The places that show a notebook of a gist lead to the gist.
@@ -3769,7 +3941,7 @@ fn reach_reads_the_files_a_gist_leaves_out() {
             "https://nbviewer.org/gist/ann/12",
             &["--attempts", "1"],
             &[&bare_a, &bare_b, &c, &d, &e, &f],
-            format!("5 of the files have no text here. {own}"),
+            format!("5 of the files have no text here. One of the files is given the way GitHub shows it, without some of its marks. {own}"),
             &[],
         ),
     ] {
@@ -3923,7 +4095,7 @@ fn reach_reads_a_package_with_its_readme() {
             vec![
                 "https://crates.io/api/v1/crates/d?include=default_version http raw named"
                     .to_string(),
-                "https://static.crates.io/readmes/d/d-2.0.0.html http markdown named".to_string(),
+                "https://static.crates.io/readmes/d/d-2.0.0.html http raw named".to_string(),
             ],
         ),
     ] {
@@ -4189,6 +4361,30 @@ fn a_page_that_failed_leaves_no_file() {
         "{files:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a site said when it refused a page is worth a file, and nothing is not.
+#[test]
+fn a_refused_page_of_a_crawl_leaves_a_file_only_when_it_says_something() {
+    for (said, want) in [("", 1), (" \n", 1), ("No such page here.", 2)] {
+        let base = stub_each(move |_, _| {
+            let mut gone = served(said);
+            gone["url"] = serde_json::json!("https://example.com/gone");
+            gone["status"] = serde_json::json!(404);
+            serde_json::json!([served("# Read"), gone])
+        });
+        let name = format!("spider-agent-crawl-{}-{}", std::process::id(), said.len());
+        let dir = std::env::temp_dir().join(name);
+        let place = dir.to_string_lossy().to_string();
+        let into = ["--output-dir", &place, "--mkdir", "--format", "text"];
+        let output = run_against(
+            &base,
+            &[&["crawl", "https://example.com/"], &into[..]].concat(),
+        );
+        let files = std::fs::read_dir(&dir).expect("a folder").count();
+        assert_eq!(files, want, "{said:?} {}", stderr(&output));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A picture has no text, and it is still what was asked for.

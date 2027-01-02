@@ -108,8 +108,9 @@ links are read one at a time.
 
 A page that comes back blank, as a sign-in page or a human check, or as a \
 YouTube list with nothing in it, is asked for once more. If that brings no page \
-either it is reported as refused, with code 5, and never as a page. A site \
-known not to load is refused before the call, so it costs nothing.")]
+either it is reported as refused, with code 5. An empty file is served with a \
+note that says it is empty. A site known not to load is refused before the \
+call, so it costs nothing.")]
     Reach(ReachArgs),
     /// Watch a remote browser load a page, drawn live in this terminal.
     #[command(

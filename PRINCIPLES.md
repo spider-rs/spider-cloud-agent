@@ -65,7 +65,7 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
    `spider-cloud-agent/src/status/mod.rs:31` (`let _ = PageStatus::from`). The rule table keeps them
    apart as separate triggers (`spider-cloud-agent/src/policy/rule.rs:17` (`pub enum Trigger`)), and
    the send loop sorts a body status the service mirrored onto the envelope back where it belongs
-   (`spider-cloud-agent/src/ops/mod.rs:505`
+   (`spider-cloud-agent/src/ops/mod.rs:542`
    (`if reply.is_success() || reply.is_mirrored_page_status()`)).
 
    How the call to Spider Cloud went and how the target site answered are different facts that
@@ -93,7 +93,7 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 
 7. **An empty body is a failure only when the caller wanted a body.** `Need::Metadata` and
    `Need::Fields` ask for `return_format=empty` on purpose, so the page arrives with nothing in it
-   and that is the request working as asked (`spider-cloud-agent/src/ops/mod.rs:577`
+   and that is the request working as asked (`spider-cloud-agent/src/ops/mod.rs:620`
    (`let nothing = nothing_came_back(&pages) && !body_was_declined`)). Reading it as a blank page sent the walk
    up the whole ladder against a request that had already succeeded and billed for every step. That
    bill is the reason principle 12 is written down rather than assumed.
@@ -113,7 +113,7 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
    (`spider-route/src/features.rs:441` (`bits: [f32; FEATURE_DIM]`)), so there is no string field a
    host could be stored in. A test recursively walks every Rust file under `spider-route/src` and
    fails if `host_str(`, `.host()`, `.domain()` or `Host::Domain` appears anywhere but `domain.rs`,
-   which hands out a `HostShape` instead (`spider-route/src/domain.rs:438`
+   which hands out a `HostShape` instead (`spider-route/src/domain.rs:484`
    (`fn the_host_is_read_in_this_module_and_nowhere_else`)). It also asserts the exact module
    inventory visited. The claim is about the shape of the artifact rather than about behaviour, so
    it can be checked by reading the type.
@@ -153,9 +153,9 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 
     One move answers what a page holds, because its status does not tell. A page that came back as
     it is before its scripts have run has a 200 like any other, and is asked for in a browser
-    (`spider-cloud-agent/src/ops/mod.rs:571` (`undrawn = current == route::SCRAPE`)). That step
+    (`spider-cloud-agent/src/ops/mod.rs:614` (`undrawn = current == route::SCRAPE`)). That step
     is priced and checked like the rest, and the walk ends with it
-    (`spider-cloud-agent/src/ops/mod.rs:742` (`Next::Retry { .. } | Next::Escalate { .. } if drawing`)).
+    (`spider-cloud-agent/src/ops/mod.rs:802` (`Next::Retry { .. } | Next::Escalate { .. } if drawing`)).
     The first page is kept, and is the answer when the browser has nothing better.
 
 13. **Every ladder step sets documented request parameters and nothing else.** The exact changed
@@ -192,13 +192,13 @@ citations. Run `scripts/check-anchors.sh` after moving code so these references 
 16. **A check that cannot fail is not a check.** A `cargo test` name filter matching nothing exits
     zero and reads as a pass, and a guard that looks for a string by matching its own source text
     passes for the wrong reason. The host guard counts the files it read and fails below five, so a
-    directory walk that returned nothing cannot pass it (`spider-route/src/domain.rs:496`
+    directory walk that returned nothing cannot pass it (`spider-route/src/domain.rs:542`
     (`checked >= 5`)). Break the thing a new guard protects and watch it go red before you trust it.
 
 17. **A new knob on the curated surface needs an argument, not a use case.** The curated set is
     request mode, proxy pool, country, wait condition, profile, timeout, session, budget, need and
     max tokens, plus `page_links` on page operations. `params_mut()` reaches the full parameter set.
-    The exact method membership is checked at `spider-cloud-agent/src/ops/mod.rs:1540`
+    The exact method membership is checked at `spider-cloud-agent/src/ops/mod.rs:1608`
     (`fn curated_surface_membership_is_explicit`), and each method has a reason in
     `docs/action-vocabulary.md`. Every promotion is a label the router has to learn and a column the
     trainer has to carry, and a new routing action lands in `spider-route` first
