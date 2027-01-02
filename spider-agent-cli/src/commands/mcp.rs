@@ -838,7 +838,7 @@ fn tools() -> Value {
         ),
         tool(
             "spider_reach",
-            "Read or search a known site: GitHub, YouTube, Reddit, X, LinkedIn, Instagram, TikTok, Facebook, Hacker News, Bilibili, Xiaohongshu, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work. A list gives the start of a long text, and the entry's own url the rest. A page is cut at 50000 tokens, counted high, unless max_tokens says otherwise.",
+            "Read or search a known site: GitHub, Stack Overflow, Hacker News, YouTube, TikTok, Reddit, X, Bluesky, LinkedIn, Instagram, Facebook, App Store, Bilibili, Xiaohongshu, V2EX and more. Pass a url to read any link, or a channel, action and input. Call it with nothing to list the channels and which work. A list gives the start of a long text, and the entry's own url the rest. A page is cut at 50000 tokens, counted high, unless max_tokens says otherwise.",
             json!({
                 "url": { "type": "string", "description": "A link. The channel is picked from it, and so is what to read unless action says." },
                 "channel": { "type": "string", "description": "A channel name, such as github. Alone, it answers with its actions." },

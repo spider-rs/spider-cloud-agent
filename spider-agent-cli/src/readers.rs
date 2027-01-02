@@ -10,6 +10,8 @@
 //! where it was is left out, and a page with none of them has no records. Every
 //! walk is bounded, because the page can be written by anyone.
 
+use std::cmp::Reverse;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use spider_cloud_agent::thrift::{max_tokens, trim::truncate_to_tokens};
@@ -51,6 +53,12 @@ impl Record {
         if !silent {
             self.facts.push((name.to_string(), value));
         }
+        self
+    }
+
+    /// Add what another page says about the same thing.
+    pub fn and(mut self, more: Record) -> Record {
+        self.facts.extend(more.facts);
         self
     }
 
@@ -156,10 +164,15 @@ pub fn written(records: &[Record]) -> String {
     blocks.join("\n\n")
 }
 
-/// A fact from a site's own JSON, where a time and a length are numbers.
+/// A fact from a site's own JSON, where a time can be a number and so can a
+/// length.
 pub fn fact(name: &str, value: &Value) -> Option<Value> {
     match name {
-        "posted" | "joined" => seconds(Some(value)).map(Value::from),
+        "posted" | "joined" | "updated" => {
+            let dated = |text: &&str| text.starts_with(|one: char| one.is_ascii_digit());
+            let written = || value.as_str().filter(dated).map(stamp);
+            seconds(Some(value)).or_else(written).map(Value::from)
+        }
         "length" => clock(value).map(Value::from),
         _ => Some(value.clone()),
     }
@@ -169,6 +182,7 @@ pub fn fact(name: &str, value: &Value) -> Option<Value> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reader {
+    Bluesky,
     FacebookGroup,
     FacebookPage,
     FacebookPost,
@@ -185,7 +199,9 @@ pub enum Reader {
     RedditPost,
     RedditPosts,
     RedditThread,
+    StackExchange,
     Tiktok,
+    TiktokTranscript,
     TiktokVideo,
     XPost,
     XiaohongshuNote,
@@ -200,6 +216,7 @@ impl Reader {
     /// record that says whose list it is.
     pub fn read(self, page: &str, most: usize) -> Vec<Record> {
         let found = match self {
+            Reader::Bluesky => bluesky(page, most),
             Reader::FacebookGroup => Some(facebook_group(page, most)),
             Reader::FacebookPage => facebook_page(page, most),
             Reader::FacebookPost => facebook_post(page).map(|one| vec![one]),
@@ -216,7 +233,9 @@ impl Reader {
             Reader::RedditPost => reddit_post(page).map(|one| vec![one]),
             Reader::RedditPosts => Some(reddit_posts(page, most)),
             Reader::RedditThread => reddit_thread(page, most),
+            Reader::StackExchange => stack_exchange(page, most),
             Reader::Tiktok => tiktok(page, most),
+            Reader::TiktokTranscript => captions(page).map(|one| vec![one]),
             Reader::TiktokVideo => tiktok_video(page).map(|one| vec![one]),
             Reader::XPost => x_post(page).map(|one| vec![one]),
             Reader::XiaohongshuNote => xiaohongshu_note(page).map(|one| vec![one]),
@@ -233,8 +252,32 @@ impl Reader {
     /// Whether the site answered, for a reader whose page says so. One without
     /// facts is then the answer, or a page to ask for again.
     pub fn answered(self, page: &str) -> Option<bool> {
-        let status = || transcript(page)?.get("status")?.as_u64();
-        (self == Reader::YoutubeTranscript).then(|| status() == Some(200))
+        match self {
+            Reader::YoutubeTranscript => {
+                let status = || transcript(page)?.get("status")?.as_u64();
+                Some(status() == Some(200))
+            }
+            // A video that is there and names no captions has none.
+            Reader::TiktokTranscript => {
+                let there = vtt(page).is_some() || tiktok_item(page).is_some();
+                there.then_some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether what was asked for is in a file that the page names.
+    pub fn names_a_file(self) -> bool {
+        self == Reader::TiktokTranscript
+    }
+
+    /// That file, and what the page itself says about the thing.
+    pub fn file(self, page: &str) -> Option<(Url, Record)> {
+        if self.names_a_file() {
+            tiktok_captions(page)
+        } else {
+            None
+        }
     }
 }
 
@@ -287,6 +330,217 @@ fn stated(page: &str, mark: &str, name: &str) -> Option<String> {
 pub fn answer(page: &str) -> Option<Value> {
     let bare = value(page).filter(|value| value.is_object() || value.is_array());
     bare.or_else(|| value(&decoded(inner(page, "<pre")?)))
+}
+
+/// What Bluesky's own service says: a profile, or the posts in a feed, in a
+/// search or in a thread.
+///
+/// A person can ask there that only people with an account see what they post.
+/// Bluesky's site keeps to that, and so does this.
+fn bluesky(page: &str, most: usize) -> Option<Vec<Record>> {
+    let said = answer(page)?;
+    let list = |name: &str| said.get(name).and_then(Value::as_array);
+    if let Some(thread) = said.get("thread") {
+        let asked = bluesky_post(thread.get("post")?)?;
+        let replies = thread.get("replies").map_or(&[][..], several);
+        let mut replies: Vec<&Value> = replies.iter().filter_map(|one| one.get("post")).collect();
+        replies.sort_by_key(|one| Reverse(one.get("likeCount").and_then(Value::as_u64)));
+        let replies = replies.into_iter().filter_map(bluesky_post).take(most);
+        return Some(std::iter::once(asked).chain(replies).collect());
+    }
+    if let Some(feed) = list("feed") {
+        let posts = feed.iter().filter_map(|one| {
+            let post = bluesky_post(one.get("post")?)?;
+            // What one person posted stands in another's feed when they shared it.
+            let by = one.pointer("/reason/by/handle").cloned();
+            Some(post.with("reposted_by", by).linked())
+        });
+        return Some(posts.take(most).collect());
+    }
+    if let Some(found) = list("posts") {
+        let posts = found.iter().filter_map(bluesky_post).map(Record::linked);
+        return Some(posts.take(most).collect());
+    }
+    if bluesky_members_only(&said) {
+        return None;
+    }
+    let of = |name: &str| said.get(name).cloned();
+    let handle = said.get("handle")?.as_str()?;
+    let verified = said.pointer("/verification/verifiedStatus");
+    let verified = verified.and_then(Value::as_str) == Some("valid");
+    Some(vec![Record::default()
+        .with("name", of("displayName"))
+        .with("handle", Some(handle))
+        .with("verified", Some(verified))
+        .with(
+            "joined",
+            said.get("createdAt").and_then(|at| fact("joined", at)),
+        )
+        .with("followers", of("followersCount"))
+        .with("following", of("followsCount"))
+        .with("posts", of("postsCount"))
+        .with("url", Some(format!("https://bsky.app/profile/{handle}")))
+        .with("text", of("description"))])
+}
+
+/// The mark on a person who asked that only people with an account see what
+/// they post on Bluesky.
+pub const MEMBERS_ONLY: &str = "!no-unauthenticated";
+
+fn bluesky_members_only(person: &Value) -> bool {
+    let labels = person.get("labels").map_or(&[][..], several);
+    let mut labels = labels.iter().filter_map(|one| one.get("val")?.as_str());
+    labels.any(|label| label == MEMBERS_ONLY)
+}
+
+/// One post on Bluesky.
+fn bluesky_post(post: &Value) -> Option<Record> {
+    let text = |path: &str| post.pointer(path).and_then(Value::as_str);
+    let count = |name: &str| number(post.get(name)).filter(|count| *count != 0);
+    let handle = text("/author/handle")?;
+    if post.get("author").is_some_and(bluesky_members_only) {
+        return None;
+    }
+    let id = text("/uri").and_then(last_part)?;
+    let words = bluesky_text(post.get("record")?);
+    // What is shown below a post can have a quoted post beside it.
+    let shown = post.get("embed").unwrap_or(&Value::Null);
+    let media = shown.get("media").unwrap_or(shown);
+    let quoted = shown.pointer("/record/record").or(shown.get("record"));
+    let quoted = quoted.filter(|one| !one.get("author").is_some_and(bluesky_members_only));
+    let card = media.pointer("/external/uri").and_then(Value::as_str);
+    let pictures = media.get("images").and_then(Value::as_array);
+    let described: Vec<&str> = pictures
+        .into_iter()
+        .flatten()
+        .chain([media])
+        .filter_map(|one| one.get("alt")?.as_str())
+        .filter(|alt| !alt.trim().is_empty())
+        .collect();
+    Some(
+        Record::default()
+            .with("author", Some(handle))
+            .with("name", text("/author/displayName"))
+            .with("posted", text("/record/createdAt").map(stamp))
+            .with("likes", count("likeCount"))
+            .with("reposts", count("repostCount"))
+            .with("quotes", count("quoteCount"))
+            .with("replies", count("replyCount"))
+            .with("pictures", pictures.map(Vec::len))
+            .with("video", Some(media.get("playlist").is_some()))
+            .with("shows", Some(described.join("; ")))
+            .with("link", card.filter(|card| !words.contains(*card)))
+            .with(
+                "url",
+                Some(format!("https://bsky.app/profile/{handle}/post/{id}")),
+            )
+            .with("text", Some(words))
+            .with(
+                "shared_from",
+                quoted
+                    .and_then(|one| one.pointer("/author/handle"))
+                    .cloned(),
+            )
+            .with(
+                "shared_text",
+                quoted.and_then(|one| one.get("value")).map(bluesky_text),
+            ),
+    )
+}
+
+/// The words of a post, with each link whole. Bluesky's app writes the start
+/// of an address where the rest would not fit, and keeps all of it apart.
+fn bluesky_text(post: &Value) -> String {
+    let mut text = post
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let parts = post.get("facets").map_or(&[][..], several);
+    let mut links: Vec<(usize, usize, &str)> = parts
+        .iter()
+        .filter_map(|part| {
+            let at = |name: &str| usize::try_from(part.pointer(name)?.as_u64()?).ok();
+            let features = part.get("features").map_or(&[][..], several);
+            let link = features.iter().find_map(|one| one.get("uri")?.as_str())?;
+            Some((at("/index/byteStart")?, at("/index/byteEnd")?, link))
+        })
+        .collect();
+    // From the end, so that the places of the ones before it stay right.
+    links.sort_by_key(|(from, ..)| Reverse(*from));
+    for (from, to, link) in links {
+        if from < to && text.get(from..to).is_some() {
+            text.replace_range(from..to, link);
+        }
+    }
+    text
+}
+
+/// What Stack Exchange's own service says: one question with its answers, or a
+/// list of questions.
+fn stack_exchange(page: &str, most: usize) -> Option<Vec<Record>> {
+    let said = answer(page)?;
+    let items = said.get("items")?.as_array()?;
+    if let [asked] = items.as_slice() {
+        // The answer that helped is first, and then what readers voted for.
+        let mut answers: Vec<&Value> = several(asked.get("answers").unwrap_or(&Value::Null))
+            .iter()
+            .filter(|one| one.is_object())
+            .collect();
+        answers.sort_by_key(|one| {
+            let accepted = one.get("is_accepted").and_then(Value::as_bool);
+            Reverse((accepted, one.get("score").and_then(Value::as_i64)))
+        });
+        let site = asked.get("link").and_then(Value::as_str);
+        let site = site.and_then(|link| Url::parse(link).ok()?.host_str().map(str::to_string));
+        let answers = answers.into_iter().take(most).map(|one| {
+            let link = one.get("answer_id").zip(site.as_ref());
+            stack_exchange_post(one)
+                .with(
+                    "url",
+                    link.map(|(id, site)| format!("https://{site}/a/{id}")),
+                )
+                .with("text", said_in_markdown(one))
+        });
+        let asked = stack_exchange_post(asked)
+            .with("url", asked.get("link").cloned())
+            .with("text", said_in_markdown(asked));
+        return Some(std::iter::once(asked).chain(answers).collect());
+    }
+    let listed = items.iter().take(most).map(|one| {
+        stack_exchange_post(one)
+            .with("url", one.get("link").cloned())
+            .with("text", said_in_markdown(one))
+            .linked()
+    });
+    Some(listed.collect())
+}
+
+/// What a question and an answer on Stack Exchange both state, and what only
+/// one of them does.
+fn stack_exchange_post(post: &Value) -> Record {
+    let words = |path: &str| post.pointer(path).and_then(Value::as_str).map(decoded);
+    let tags = post.get("tags").and_then(Value::as_array).map(|tags| {
+        let tags: Vec<&str> = tags.iter().filter_map(Value::as_str).collect();
+        tags.join(", ")
+    });
+    Record::default()
+        .with("title", words("/title"))
+        .with("author", words("/owner/display_name"))
+        .with("posted", seconds(post.get("creation_date")))
+        // Readers can vote one below zero.
+        .with("votes", post.get("score").and_then(Value::as_i64))
+        .with("accepted", post.get("is_accepted").cloned())
+        .with("answers", number(post.get("answer_count")))
+        .with("solved", Some(post.get("accepted_answer_id").is_some()))
+        .with("views", number(post.get("view_count")))
+        .with("closed", words("/closed_reason"))
+        .with("tags", tags)
+}
+
+/// The words of a post on Stack Exchange, in the markdown they were written in.
+fn said_in_markdown(post: &Value) -> Option<String> {
+    Some(decoded(post.get("body_markdown")?.as_str()?))
 }
 
 /// X's answer for a site that shows one of its posts.
@@ -587,17 +841,90 @@ fn tiktok(page: &str, most: usize) -> Option<Vec<Record>> {
     Some(std::iter::once(head).chain(videos).collect())
 }
 
-/// TikTok's page for one video, or for one post of pictures.
-fn tiktok_video(page: &str) -> Option<Record> {
+/// What TikTok's page for a video, or for a post of pictures, says about it.
+fn tiktok_item(page: &str) -> Option<Value> {
     let state = data(
         page,
         "\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">",
     )?;
     let scope = state.get("__DEFAULT_SCOPE__")?;
     // A phone gets another page, with the same facts under another name.
-    let video = ["webapp.video-detail", "webapp.reflow.video.detail"]
+    ["webapp.video-detail", "webapp.reflow.video.detail"]
         .iter()
-        .find_map(|name| scope.get(*name)?.pointer("/itemInfo/itemStruct"))?;
+        .find_map(|name| scope.get(*name)?.pointer("/itemInfo/itemStruct"))
+        .cloned()
+}
+
+/// The address of a video or of a post of pictures on TikTok.
+fn tiktok_link(post: &Value) -> Option<String> {
+    let text = |path: &str| post.pointer(path).and_then(Value::as_str);
+    let pictures = post.pointer("/imagePost/images").is_some();
+    let form = if pictures { "photo" } else { "video" };
+    text("/id")
+        .zip(text("/author/uniqueId"))
+        .map(|(id, by)| format!("https://www.tiktok.com/@{by}/{form}/{id}"))
+}
+
+/// The file with the captions of a video, as TikTok's page for it names it,
+/// and what the page says about the video.
+///
+/// What was said comes before what a program made of it in another language.
+fn tiktok_captions(page: &str) -> Option<(Url, Record)> {
+    let video = tiktok_item(page)?;
+    let files = video.pointer("/video/subtitleInfos")?.as_array()?;
+    let text = |one: &Value, name: &str| one.get(name)?.as_str().map(str::to_string);
+    let ours = |one: &&Value| text(one, "Format").as_deref() == Some("webvtt");
+    let said = |one: &&Value| text(one, "Source").as_deref() != Some("MT");
+    let files: Vec<&Value> = files.iter().filter(ours).collect();
+    let file = files
+        .iter()
+        .copied()
+        .find(said)
+        .or(files.first().copied())?;
+    // It is on a host for files, such as v16-webapp.tiktokcdn-eu.com.
+    let url = Url::parse(&text(file, "Url")?).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let about = Record::default()
+        .with("author", video.pointer("/author/uniqueId").cloned())
+        .with("length", video.pointer("/video/duration").and_then(clock))
+        .with("language", text(file, "LanguageCodeName"))
+        .with("url", tiktok_link(&video));
+    Some((url, about))
+}
+
+/// What comes after the mark that a file of captions begins with.
+fn vtt(file: &str) -> Option<&str> {
+    file.trim_start_matches('\u{feff}').strip_prefix("WEBVTT")
+}
+
+/// What is said in a video, from its file of captions.
+///
+/// A caption is a line with its times and then its words, and an empty line
+/// ends it. What has no times, such as a note, is not said in the video.
+fn captions(file: &str) -> Option<Record> {
+    let mut said: Vec<(u64, String)> = Vec::new();
+    let mut open = false;
+    for line in vtt(file)?.lines() {
+        if let Some((from, _)) = line.split_once("-->") {
+            let from = from.trim().split(['.', ',']).next().unwrap_or_default();
+            said.push((since(from), String::new()));
+            open = true;
+        } else if line.trim().is_empty() {
+            open = false;
+        } else if let Some((_, words)) = said.last_mut().filter(|_| open) {
+            words.push(' ');
+            words.push_str(&plain(line, false));
+        }
+    }
+    let text = spoken(said.iter().map(|(at, words)| (*at, words.as_str())))?;
+    Some(Record::default().with("text", Some(text)))
+}
+
+/// TikTok's page for one video, or for one post of pictures.
+fn tiktok_video(page: &str) -> Option<Record> {
+    let video = tiktok_item(page)?;
     let of = |path: &str| video.pointer(path).cloned();
     let text = |path: &str| video.pointer(path).and_then(Value::as_str);
     let count = |name: &str| {
@@ -610,10 +937,6 @@ fn tiktok_video(page: &str) -> Option<Record> {
         _ => title.to_string(),
     });
     let pictures = video.pointer("/imagePost/images").and_then(Value::as_array);
-    let form = if pictures.is_some() { "photo" } else { "video" };
-    let link = text("/id")
-        .zip(text("/author/uniqueId"))
-        .map(|(id, by)| format!("https://www.tiktok.com/@{by}/{form}/{id}"));
     Some(
         Record::default()
             .with("title", of("/imagePost/title"))
@@ -629,7 +952,7 @@ fn tiktok_video(page: &str) -> Option<Record> {
             .with("comments", count("commentCount"))
             .with("shares", count("shareCount"))
             .with("saves", count("collectCount"))
-            .with("url", link)
+            .with("url", tiktok_link(&video))
             .with("text", of("/desc")),
     )
 }
@@ -1414,30 +1737,29 @@ fn transcript(page: &str) -> Option<Value> {
     value(&decoded(inner(page, "id=\"transcript\"")?))
 }
 
+/// The seconds that a time such as 1:02:03 stands for.
+fn since(written: &str) -> u64 {
+    written.split(':').fold(0, |sum: u64, part| {
+        sum.saturating_mul(60)
+            .saturating_add(part.parse().unwrap_or_default())
+    })
+}
+
 /// What is said in a video, as text that gives the time now and then.
 ///
-/// YouTube keeps a line for each few words. A time on every one of them would
+/// A site keeps a line for each few words. A time on every one of them would
 /// cost an agent more than the words do.
-fn youtube_transcript(page: &str) -> Option<Record> {
-    let said = transcript(page)?;
+fn spoken<'a>(lines: impl Iterator<Item = (u64, &'a str)>) -> Option<String> {
     let mut text = String::new();
     let mut from = 0;
-    for line in said.get("lines")?.as_array()? {
-        let part = |at: usize| line.get(at).and_then(Value::as_str);
-        let (Some(at), Some(words)) = (part(0), part(1)) else {
-            continue;
-        };
-        let now = at.split(':').fold(0, |sum: u64, part| {
-            sum.saturating_mul(60)
-                .saturating_add(part.parse().unwrap_or_default())
-        });
+    for (now, words) in lines.filter(|(_, words)| !words.trim().is_empty()) {
         let gone = now.saturating_sub(from);
         let whole = text.ends_with(['.', '?', '!', '"']);
         if text.is_empty() || gone >= STRETCH * 2 || (gone >= STRETCH && whole) {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(at);
+            text.push_str(&time(now));
             from = now;
         }
         for word in words.split_whitespace() {
@@ -1445,9 +1767,17 @@ fn youtube_transcript(page: &str) -> Option<Record> {
             text.push_str(word);
         }
     }
-    if text.is_empty() {
-        return None;
-    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// What is said in a video on YouTube.
+fn youtube_transcript(page: &str) -> Option<Record> {
+    let said = transcript(page)?;
+    let lines = said.get("lines")?.as_array()?.iter().filter_map(|line| {
+        let part = |at: usize| line.get(at).and_then(Value::as_str);
+        Some((since(part(0)?), part(1)?))
+    });
+    let text = spoken(lines)?;
     Some(
         Record::default()
             .with("url", said.get("id").and_then(watch))
@@ -2331,15 +2661,17 @@ fn clock(value: &Value) -> Option<String> {
         Value::String(text) => text.parse().ok()?,
         other => other.as_u64()?,
     };
-    if total == 0 {
-        return None;
-    }
+    (total > 0).then(|| time(total))
+}
+
+/// A number of seconds as a player shows it.
+fn time(total: u64) -> String {
     let (hours, minutes, seconds) = (total / 3_600, total / 60 % 60, total % 60);
-    Some(if hours > 0 {
+    if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes}:{seconds:02}")
-    })
+    }
 }
 
 #[cfg(test)]
@@ -2685,6 +3017,302 @@ mod tests {
         assert_eq!(fact("length", &json!(249)), Some(json!("4:09")));
         assert_eq!(fact("views", &json!(249)), Some(json!(249)));
         assert_eq!(fact("posted", &json!("soon")), None);
+        assert_eq!(
+            fact("updated", &json!("2026-12-31T06:24:54-07:00")),
+            Some(json!("2026-12-31T13:24:54Z"))
+        );
+    }
+
+    /// TikTok's page for a video with these files of captions.
+    fn tiktok_page(files: Value) -> String {
+        let video = json!({ "id": "7", "author": { "uniqueId": "ann" }, "video": { "duration": 84, "subtitleInfos": files } });
+        let shown = json!({ "itemInfo": { "itemStruct": video } });
+        let state = json!({ "__DEFAULT_SCOPE__": { "webapp.video-detail": shown } });
+        format!("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">{state}</script>")
+    }
+
+    #[test]
+    fn tiktok_names_the_file_with_what_is_said() {
+        let file = |form: &str, by: &str, language: &str, url: &str| json!({ "Format": form, "Source": by, "LanguageCodeName": language, "Url": url });
+        let at = "https://v16-webapp.tiktokcdn-eu.com/a/?sign=b";
+        let translated = file(
+            "webvtt",
+            "MT",
+            "spa-ES",
+            "https://v16-webapp.tiktokcdn-eu.com/es",
+        );
+        let reader = Reader::TiktokTranscript;
+        // What was said comes before what a program made of it.
+        let page = tiktok_page(json!([
+            file(
+                "creator_caption",
+                "ASR",
+                "eng-US",
+                "https://example.org/json"
+            ),
+            translated.clone(),
+            file("webvtt", "ASR", "eng-US", at),
+        ]));
+        let (url, about) = reader.file(&page).unwrap();
+        assert_eq!(url.as_str(), at);
+        assert_eq!(
+            about.json(),
+            json!({ "author": "ann", "length": "1:24", "language": "eng-US", "url": "https://www.tiktok.com/@ann/video/7" })
+        );
+        let (url, about) = reader.file(&tiktok_page(json!([translated]))).unwrap();
+        assert_eq!(url.path(), "/es");
+        assert_eq!(about.json()["language"], "spa-ES");
+        // Neither a video without captions nor one in the clear has a file, and
+        // its page has told all it can.
+        for files in [
+            json!([]),
+            json!(null),
+            json!([file("webvtt", "ASR", "eng-US", "http://a.tiktokcdn.com/a")]),
+            json!([file("webvtt", "ASR", "eng-US", "not an address")]),
+        ] {
+            let page = tiktok_page(files);
+            assert!(reader.file(&page).is_none(), "{page}");
+            assert!(reader.read(&page, usize::MAX).is_empty(), "{page}");
+            assert_eq!(reader.answered(&page), Some(true), "{page}");
+        }
+        assert_eq!(reader.answered("<html></html>"), None);
+        // No other reader goes on to a file.
+        assert!(Reader::TiktokVideo.file(&page).is_none());
+    }
+
+    #[test]
+    fn a_file_of_captions_is_read_as_what_was_said() {
+        let file = "\u{feff}WEBVTT\n\nNOTE made by a program\nand not said\n\n1\n00:00:00.160 --> 00:00:03.040 align:start\nSo this is <b>it</b>\n\n00:03.040 --> 00:31.500\n&amp; goes on\r\nover two lines.\r\n\r\n3\n00:00:31.500 --> 00:01:05.000\nThen more.\n\n01:02:05.000 --> 01:02:06.000\nThe end\n";
+        assert_eq!(
+            read(Reader::TiktokTranscript, file),
+            [
+                json!({ "text": "0:00 So this is it & goes on over two lines.\n0:31 Then more.\n1:02:05 The end" })
+            ]
+        );
+        for empty in ["WEBVTT\n", "WEBVTT\n\n00:01.000 --> 00:02.000\n\n", ""] {
+            assert!(read(Reader::TiktokTranscript, empty).is_empty(), "{empty}");
+        }
+    }
+
+    fn bluesky_person(handle: &str, marks: &[&str]) -> Value {
+        let marks: Vec<Value> = marks.iter().map(|mark| json!({ "val": mark })).collect();
+        json!({ "handle": handle, "displayName": "Ann B", "labels": marks })
+    }
+
+    fn bluesky_post(by: &str, id: &str, likes: u32, marks: &[&str]) -> Value {
+        json!({
+            "uri": format!("at://did:plc:a/app.bsky.feed.post/{id}"), "author": bluesky_person(by, marks),
+            "likeCount": likes, "replyCount": 0, "record": { "createdAt": "2026-12-30T23:00:00.123Z", "text": id },
+        })
+    }
+
+    #[test]
+    fn bluesky_reads_a_profile() {
+        let mut person = bluesky_person("ann.example", &["other"]);
+        for (name, value) in [
+            ("createdAt", json!("2023-04-12T04:53:57.057Z")),
+            ("verification", json!({ "verifiedStatus": "valid" })),
+            ("description", json!("Builds things.\nLikes cats.")),
+            ("followersCount", json!(5)),
+            ("followsCount", json!(0)),
+            ("postsCount", json!(7)),
+        ] {
+            person[name] = value;
+        }
+        assert_eq!(
+            read(Reader::Bluesky, &person.to_string()),
+            [json!({
+                "name": "Ann B", "handle": "ann.example", "verified": true, "joined": "2023-04-12T04:53:57Z",
+                "followers": 5, "following": 0, "posts": 7, "url": "https://bsky.app/profile/ann.example",
+                "text": "Builds things.\nLikes cats.",
+            })]
+        );
+        // Bluesky says of everybody else that they are not.
+        person["verification"] = json!({ "verifiedStatus": "none" });
+        let found = read(Reader::Bluesky, &person.to_string());
+        assert!(found[0].get("verified").is_none(), "{found:?}");
+        let person = bluesky_person("ann.example", &[MEMBERS_ONLY]);
+        assert!(read(Reader::Bluesky, &person.to_string()).is_empty());
+        let wrong = r#"{"error":"InvalidRequest","message":"Profile not found"}"#;
+        assert!(read(Reader::Bluesky, wrong).is_empty());
+    }
+
+    /// A person can ask Bluesky to show what they post only to people with an
+    /// account, and it is left out wherever it turns up.
+    #[test]
+    fn bluesky_reads_a_thread_and_leaves_out_what_is_for_members() {
+        let reply =
+            |post: Value| json!({ "$type": "app.bsky.feed.defs#threadViewPost", "post": post });
+        let thread = |asked: Value| {
+            json!({ "thread": { "post": asked, "replies": [
+                reply(bluesky_post("bob.example", "few", 1, &[])),
+                reply(bluesky_post("shy.example", "hidden", 90, &[MEMBERS_ONLY])),
+                json!({ "$type": "app.bsky.feed.defs#blockedPost", "blocked": true }),
+                reply(bluesky_post("cat.example", "many", 8, &[])),
+            ] } })
+            .to_string()
+        };
+        let page = thread(bluesky_post("ann.example", "asked", 3, &[]));
+        let found = read(Reader::Bluesky, &page);
+        assert_eq!(
+            found[0],
+            json!({
+                "author": "ann.example", "name": "Ann B", "posted": "2026-12-30T23:00:00Z", "likes": 3,
+                "url": "https://bsky.app/profile/ann.example/post/asked", "text": "asked",
+            })
+        );
+        let texts: Vec<&Value> = found.iter().map(|one| &one["text"]).collect();
+        assert_eq!(texts, ["asked", "many", "few"]);
+        assert_eq!(Reader::Bluesky.read(&page, 1).len(), 2);
+        let hidden = thread(bluesky_post("shy.example", "a", 1, &[MEMBERS_ONLY]));
+        assert!(read(Reader::Bluesky, &hidden).is_empty());
+        let gone = r#"{"thread":{"$type":"app.bsky.feed.defs#notFoundPost","notFound":true}}"#;
+        assert!(read(Reader::Bluesky, gone).is_empty());
+    }
+
+    #[test]
+    fn bluesky_keeps_what_is_shown_below_a_post() {
+        let post = |shown: Value| {
+            let mut post = bluesky_post("ann.example", "a", 0, &[]);
+            // The app cuts a long address in the text and keeps it here, by
+            // the bytes that it takes up.
+            post["record"] = json!({ "createdAt": "2026-12-30T23:00:00Z", "text": "H\u{e9}! example.org/a\u{2026} and @bob or example.org/c\u{2026}", "facets": [
+                { "index": { "byteStart": 5, "byteEnd": 21 }, "features": [{ "$type": "app.bsky.richtext.facet#link", "uri": "https://example.org/a/long" }] },
+                { "index": { "byteStart": 26, "byteEnd": 30 }, "features": [{ "$type": "app.bsky.richtext.facet#mention", "did": "did:plc:b" }] },
+                { "index": { "byteStart": 34, "byteEnd": 50 }, "features": [{ "uri": "https://example.org/c/long" }] },
+                { "index": { "byteStart": 2, "byteEnd": 900 }, "features": [{ "uri": "https://example.org/out-of-range" }] },
+                { "index": { "byteStart": 2, "byteEnd": 3 }, "features": [{ "uri": "https://example.org/inside-a-letter" }] },
+            ] });
+            post["embed"] = shown;
+            let found = read(Reader::Bluesky, &json!({ "posts": [post] }).to_string());
+            found[0].clone()
+        };
+        let plain = post(json!(null));
+        assert_eq!(
+            plain["text"],
+            "H\u{e9}! https://example.org/a/long and @bob or https://example.org/c/long"
+        );
+        assert!(plain.get("link").is_none() && plain.get("pictures").is_none());
+        // A card for a link that the text has already says nothing new.
+        for (card, link) in [
+            ("https://example.org/a/long", None),
+            ("https://example.org/b", Some("https://example.org/b")),
+        ] {
+            let found = post(json!({ "external": { "uri": card, "title": "T" } }));
+            assert_eq!(found.get("link").and_then(Value::as_str), link);
+        }
+        let pictures =
+            json!({ "images": [{ "alt": "A cat" }, { "alt": " " }, { "alt": "Two cats" }] });
+        let found = post(pictures.clone());
+        assert_eq!(
+            (&found["pictures"], &found["shows"]),
+            (&json!(3), &json!("A cat; Two cats"))
+        );
+        let film = post(json!({ "playlist": "https://video.example/a.m3u8", "alt": "A dog runs" }));
+        assert_eq!(
+            (&film["video"], &film["shows"]),
+            (&json!(true), &json!("A dog runs"))
+        );
+        // A quoted post comes alone or beside pictures.
+        let quoted = |marks: &[&str]| json!({ "author": bluesky_person("bob.example", marks), "value": { "text": "theirs" } });
+        for (shown, count) in [
+            (json!({ "record": quoted(&[]) }), None),
+            (
+                json!({ "media": pictures, "record": { "record": quoted(&[]) } }),
+                Some(3),
+            ),
+        ] {
+            let found = post(shown);
+            assert_eq!(found.get("pictures").and_then(Value::as_u64), count);
+            assert_eq!(
+                (&found["shared_from"], &found["shared_text"]),
+                (&json!("bob.example"), &json!("theirs"))
+            );
+        }
+        let hidden = post(json!({ "record": quoted(&[MEMBERS_ONLY]) }));
+        assert!(hidden.get("shared_text").is_none(), "{hidden}");
+    }
+
+    #[test]
+    fn bluesky_says_who_shared_a_post_in_a_feed() {
+        let feed = json!({ "feed": [
+            { "post": bluesky_post("bob.example", "theirs", 2, &[]), "reason": { "by": { "handle": "ann.example" } } },
+            { "post": bluesky_post("shy.example", "hidden", 2, &[MEMBERS_ONLY]), "reason": { "by": { "handle": "ann.example" } } },
+            { "post": bluesky_post("ann.example", "own", 2, &[]) },
+        ] })
+        .to_string();
+        let found = read(Reader::Bluesky, &feed);
+        let who: Vec<_> = found
+            .iter()
+            .map(|one| (one["text"].as_str(), one.get("reposted_by")))
+            .collect();
+        assert_eq!(
+            who,
+            [
+                (Some("theirs"), Some(&json!("ann.example"))),
+                (Some("own"), None)
+            ]
+        );
+        assert_eq!(Reader::Bluesky.read(&feed, 1).len(), 1);
+    }
+
+    #[test]
+    fn stack_exchange_puts_the_accepted_answer_first() {
+        let answer = |id: u32, votes: i32, accepted: bool| {
+            json!({
+                "answer_id": id, "score": votes, "is_accepted": accepted, "creation_date": 1_798_671_600,
+                "owner": { "display_name": "B&#246;b" }, "body_markdown": "Use `a &amp;&amp; b`.\r\n\r\n    let x = &lt;y&gt;;\r\n",
+            })
+        };
+        let question = json!({
+            "title": "Why &quot;a&quot;?", "link": "https://unix.stackexchange.com/questions/1/why", "tags": ["rust", "c++"],
+            "score": -2, "answer_count": 3, "accepted_answer_id": 12, "view_count": 9, "creation_date": 1_798_671_600,
+            "owner": { "display_name": "Ann" }, "body_markdown": "It says:\r\n\r\n&gt; no",
+            "answers": [answer(11, 40, false), answer(13, -1, false), answer(12, 3, true)],
+        });
+        let page = json!({ "items": [question], "has_more": false }).to_string();
+        let found = read(Reader::StackExchange, &page);
+        assert_eq!(
+            found[0],
+            json!({
+                "title": "Why \"a\"?", "author": "Ann", "posted": "2026-12-30T23:00:00Z", "votes": -2, "answers": 3,
+                "solved": true, "views": 9, "tags": "rust, c++", "url": "https://unix.stackexchange.com/questions/1/why",
+                "text": "It says:\n\n> no",
+            })
+        );
+        assert_eq!(
+            found[1],
+            json!({
+                "author": "B\u{f6}b", "posted": "2026-12-30T23:00:00Z", "votes": 3, "accepted": true,
+                "url": "https://unix.stackexchange.com/a/12", "text": "Use `a && b`.\n\n    let x = <y>;",
+            })
+        );
+        let votes: Vec<&Value> = found.iter().skip(1).map(|one| &one["votes"]).collect();
+        assert_eq!(votes, [3, 40, -1]);
+        assert_eq!(Reader::StackExchange.read(&page, 1).len(), 2);
+
+        // A list has no words in it, and its links lead to them.
+        let other = json!({ "title": "T", "link": "https://stackoverflow.com/questions/2/t", "score": 1, "answer_count": 0 });
+        let list = json!({ "items": [other.clone(), other] }).to_string();
+        let found = read(Reader::StackExchange, &list);
+        let want = json!({ "title": "T", "votes": 1, "answers": 0, "url": "https://stackoverflow.com/questions/2/t" });
+        assert_eq!(found, [want.clone(), want]);
+        assert_eq!(Reader::StackExchange.read(&list, 1).len(), 1);
+        // One answer on its own leads to its question.
+        let mut one = answer(12, 3, true);
+        one["link"] = json!("https://unix.stackexchange.com/questions/1/why/12#12");
+        one["title"] = json!("Why &quot;a&quot;?");
+        let page = json!({ "items": [one] }).to_string();
+        let found = read(Reader::StackExchange, &page);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["title"], "Why \"a\"?");
+        assert_eq!(
+            found[0]["url"],
+            "https://unix.stackexchange.com/questions/1/why/12#12"
+        );
+        for broken in ["", "{}", r#"{"items":[]}"#, r#"{"items":null}"#] {
+            assert!(read(Reader::StackExchange, broken).is_empty(), "{broken}");
+        }
     }
 
     #[test]

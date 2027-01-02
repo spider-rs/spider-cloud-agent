@@ -25,6 +25,7 @@ use spider_cloud_agent::{Budget, BudgetKind, RunBudget};
 use crate::cli::{Format, Global};
 use crate::emit::{Emitter, Item};
 use crate::exit::{sign_in, Code, Failure, Run, MORE_WAYS};
+use crate::progress;
 use crate::records::{self, Report};
 use crate::setup;
 
@@ -135,12 +136,19 @@ impl Caps {
         url: Option<&Url>,
         failure: Failure,
     ) -> Run<bool> {
-        let failure = if failure.blocked && self.invite.replace(false) {
+        let mut failure = if failure.blocked && self.invite.replace(false) {
             failure.and(MORE_WAYS).and(sign_in())
         } else {
             failure
         };
         let ended = self.ended_by(&failure);
+        // Among several links a failure has to say which one it is about. The
+        // other formats have a record for each.
+        let among = report.targets > 1 && emitter.format() == Format::Text;
+        if let Some(url) = url.filter(|_| among && !ended) {
+            progress::failed(format!("{url}: {}", failure.message));
+            failure.said = true;
+        }
         if let Some(reason) = self.stopped_by(&failure) {
             report.stopped = Some(reason);
         }
@@ -252,7 +260,7 @@ pub fn finish(
     written?;
     match worst {
         Some(failure) => {
-            if !failure.is_silent() {
+            if !failure.is_silent() && !failure.said {
                 log.failed(&failure.message);
             }
             Ok(failure.code)
@@ -265,7 +273,8 @@ pub fn finish(
 ///
 /// Severity is the order the codes are written in, which puts a refused key
 /// above a refused page. A run that hit both is reported as the one a caller
-/// has to act on first.
+/// has to act on first. Of two that weigh the same, the one that was not
+/// printed yet is kept, so that it is.
 pub fn worsen(worst: &mut Option<Failure>, failure: Failure) {
     let rank = |code: Code| match code {
         Code::Ok => 0,
@@ -277,8 +286,9 @@ pub fn worsen(worst: &mut Option<Failure>, failure: Failure) {
         Code::Budget => 6,
         Code::Auth => 7,
     };
+    let weight = |one: &Failure| (rank(one.code), !one.said);
     match worst {
-        Some(held) if rank(held.code) >= rank(failure.code) => {}
+        Some(held) if weight(held) >= weight(&failure) => {}
         _ => *worst = Some(failure),
     }
 }
@@ -303,6 +313,35 @@ mod tests {
             worst.as_ref().map(|f| f.message.as_str()),
             Some("the operation said so")
         );
+    }
+
+    #[test]
+    fn of_two_failures_alike_the_one_not_printed_yet_is_kept() {
+        let failure = |code, message: &str, said| Failure {
+            said,
+            ..Failure::new(code, message)
+        };
+        for (first, then, kept) in [
+            (
+                failure(Code::Budget, "first", true),
+                failure(Code::Budget, "then", false),
+                "then",
+            ),
+            (
+                failure(Code::Refused, "first", false),
+                failure(Code::Refused, "then", false),
+                "first",
+            ),
+            (
+                failure(Code::Transport, "first", true),
+                failure(Code::Refused, "then", false),
+                "first",
+            ),
+        ] {
+            let mut worst = Some(first);
+            worsen(&mut worst, then);
+            assert_eq!(worst.map(|one| one.message).as_deref(), Some(kept));
+        }
     }
 
     #[test]

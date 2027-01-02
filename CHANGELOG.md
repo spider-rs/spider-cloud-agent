@@ -5,6 +5,33 @@ response gives back, or what an escalation costs gets one whether or not it brea
 signature, because those are the changes that show up on a bill rather than in a compiler
 error.
 
+## 0.11.0 (2027-01-02)
+
+- `reach tiktok transcript` reads what is said in a TikTok video, with times. It takes the
+  captions that TikTok makes from the speech. They are in a file that the video's page
+  names, so a read is two calls. A video without captions is refused after the first one.
+- `reach bluesky` reads a profile, what an account posted, a post with its replies, a search
+  and a hashtag. People can ask Bluesky to show their posts only to people who are signed
+  in, and those posts are left out.
+- `reach stackoverflow` reads a question with its answers, one answer, a search and the
+  questions with a tag. It takes links to the other Stack Exchange sites as well, such as
+  Super User and Ask Ubuntu.
+- `reach appstore` reads an app's price, rating, version and description, its newest reviews,
+  and a search. A link picks the store of its country. An id or a search uses the US one.
+- `reach xueqiu hot` lists the posts, topics and stocks that people follow on Xueqiu now. A
+  browser draws that page each time, so it costs more than a plain one.
+- A Bilibili search or a podcast page on Xiaoyuzhou that comes back without its entries is
+  asked for once more, without a stored copy. Before, the run ended there.
+- `reach read` gives links to these pages as records. Before, they were read as plain web
+  pages. Xueqiu's front page stays Markdown, but a browser draws it now.
+- A link that a site sends its visitors out through is read as the page it goes to, and
+  `leads_to` names that page. Facebook, Instagram, Threads, YouTube, Google, LinkedIn,
+  Reddit, TikTok and DuckDuckGo make such links. Before, the site in between was asked, and
+  its own page could be the answer.
+- A list of links in the text format names each one that failed on stderr, with the reason,
+  as soon as it fails. `scrape`, `links`, `extract` and `crawl` do the same. Before, the run
+  named one of them at the end.
+
 ## 0.10.2 (2027-01-01)
 
 - `reach tiktok video` reads a video or a post of pictures: its text, sound, length and

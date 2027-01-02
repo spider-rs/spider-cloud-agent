@@ -115,6 +115,22 @@ const AFTER: [&str; 11] = [
     "redirect_after_login",
 ];
 
+/// Where sites send their visitors out through, and the part of such an address
+/// that says where it goes. A page on no path is any page of its host.
+const WAYS_OUT: [(&str, &str, &[&str]); 11] = [
+    ("duckduckgo.com", "l", &["uddg"]),
+    ("facebook.com", "l.php", &["u"]),
+    ("google.com", "url", &["q", "url"]),
+    ("l.instagram.com", "", &["u"]),
+    ("l.threads.com", "", &["u"]),
+    ("l.threads.net", "", &["u"]),
+    ("linkedin.com", "redir/redirect", &["url"]),
+    ("linkedin.com", "safety/go", &["url"]),
+    ("out.reddit.com", "", &["url"]),
+    ("tiktok.com", "link/v2", &["target"]),
+    ("youtube.com", "redirect", &["q"]),
+];
+
 /// The longest body a wall is looked for in, in bytes.
 const WALL_BYTES: usize = 3_000;
 
@@ -143,8 +159,9 @@ pub struct Action {
     pub url: Option<String>,
     /// Where Spider reads the page's content, when that is another address of
     /// the same site. `{id}` is what the last star of the link stands for,
-    /// `{path}` is the path up to there, and `{rest}` is all of the link after
-    /// its host, escaped.
+    /// `{1}` and `{2}` what its first and its second do, `{path}` is the path up
+    /// to the last one, `{host}` is the link's host, and `{rest}` is all of the
+    /// link after that, escaped.
     #[serde(default)]
     pub from: Option<String>,
     /// How a web query is built, for an action a search answers.
@@ -156,9 +173,14 @@ pub struct Action {
     /// The metadata field without which there is no answer.
     #[serde(default)]
     pub needs: Option<String>,
-    /// `http` when a browser adds nothing but its cost.
+    /// `http` when a browser adds nothing but its cost, and `browser` when the
+    /// page is empty without one.
     #[serde(default)]
     pub mode: Option<Mode>,
+    /// What a browser waits for before it reads the page, as a CSS selector, on
+    /// a page that shows the rest of itself first.
+    #[serde(default)]
+    pub waits_for: Option<String>,
     /// What runs in the page before it is read, which takes a browser.
     #[serde(default)]
     pub script: Option<Script>,
@@ -227,6 +249,7 @@ fn yes() -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Http,
+    Browser,
 }
 
 /// The scripts a page can be read with. Each leaves what it found on the page.
@@ -246,6 +269,8 @@ impl Script {
 
 /// The parts of a link that a source is built from.
 struct Fit {
+    /// What each star in the path stands for, in order.
+    stars: Vec<String>,
     id: String,
     path: String,
 }
@@ -419,6 +444,24 @@ pub fn same(one: &Url, other: &Url) -> bool {
     bare(one) == bare(other)
 }
 
+/// Where a link goes that a site sends its visitors out through.
+///
+/// Its address says so, and what opens there is a page that asks whether to go
+/// on. One can lead through another: a post on Facebook to a video's links.
+pub fn way_out(link: &Url) -> Option<Url> {
+    let next = |link: &Url| {
+        let host = link.host_str()?;
+        let (.., names) = WAYS_OUT.iter().find(|(site, path, _)| {
+            on_host(host, site) && (path.is_empty() || begins_with(link, &[path]))
+        })?;
+        let mut query = link.query_pairs();
+        let (_, to) = query.find(|(name, _)| names.contains(&name.as_ref()))?;
+        let to = Url::parse(&to).ok()?;
+        matches!(to.scheme(), "http" | "https").then_some(to)
+    };
+    std::iter::successors(next(link), next).take(3).last()
+}
+
 /// Whether the path of an address is one of these, or a page below it.
 fn begins_with(url: &Url, paths: &[&str]) -> bool {
     let path = url.path().trim_start_matches('/');
@@ -516,21 +559,24 @@ fn fit(shape: &str, url: &Url) -> Option<Fit> {
         None => (shape, None),
     };
     let path = url.path().trim_end_matches('/');
-    let star = matches(shape, path)?;
+    let stars = matches(shape, path)?;
+    let end = stars.last().map_or(path.len(), |star| star.end);
+    // A path may hold two marks that mean something else in a query.
+    let part = |star: std::ops::Range<usize>| {
+        Some(path.get(star)?.replace('&', "%26").replace('+', "%2B"))
+    };
+    let stars: Vec<String> = stars.into_iter().map(part).collect::<Option<_>>()?;
     let id = match field {
         Some(field) => {
             let (_, value) = url.query_pairs().find(|(name, _)| name == field)?;
             escaped(&value)
         }
-        // A path may hold two marks that mean something else in a query.
-        None => path
-            .get(star.clone())?
-            .replace('&', "%26")
-            .replace('+', "%2B"),
+        None => stars.last().cloned().unwrap_or_default(),
     };
     Some(Fit {
+        stars,
         id,
-        path: path.get(..star.end)?.to_string(),
+        path: path.get(..end)?.to_string(),
     })
 }
 
@@ -541,10 +587,10 @@ fn escaped(text: &str) -> String {
         .replace('+', "%20")
 }
 
-/// What the last star of a shape stands for in a path, when the path has that
+/// What each star of a shape stands for in a path, when the path has that
 /// shape. Segments past the end of the shape are allowed only when the shape
 /// ends in a star.
-fn matches(shape: &str, path: &str) -> Option<std::ops::Range<usize>> {
+fn matches(shape: &str, path: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let mut at = 0;
     let mut have = path
         .split('/')
@@ -556,20 +602,20 @@ fn matches(shape: &str, path: &str) -> Option<std::ops::Range<usize>> {
         .skip(1)
         .filter(|(_, part)| !part.is_empty());
     let mut want = shape.split('/').skip(1).peekable();
-    let mut star = path.len()..path.len();
+    let mut stars = Vec::new();
     let mut open = false;
     while let Some(part) = want.next() {
         let (from, got) = have.next()?;
         match part.strip_suffix('*') {
             Some(start) if got.len() > start.len() && got.starts_with(start) => {
-                star = from + start.len()..from + got.len();
+                stars.push(from + start.len()..from + got.len());
             }
             None if got == part => {}
             _ => return None,
         }
         open = want.peek().is_none() && part == "*" && shape.matches('/').count() > 2;
     }
-    (open || have.next().is_none()).then_some(star)
+    (open || have.next().is_none()).then_some(stars)
 }
 
 impl Action {
@@ -708,9 +754,14 @@ impl Action {
                 Some(query) => format!("{}?{query}", page.path()),
                 None => page.path().to_string(),
             };
+            let star = |at: usize| fit.stars.get(at).map_or("", String::as_str);
+            let host = page.host_str().unwrap_or_default();
             address = from
                 .replace("{id}", &fit.id)
+                .replace("{1}", star(0))
+                .replace("{2}", star(1))
                 .replace("{path}", &fit.path)
+                .replace("{host}", host.strip_prefix("www.").unwrap_or(host))
                 .replace("{rest}", &escaped(&rest));
         }
         Url::parse(&address).map_err(|error| format!("{address} is not an address: {error}"))
@@ -800,6 +851,12 @@ impl Action {
         text
     }
 
+    /// Whether it takes more than the page itself, such as a script run in it
+    /// or a file that it names. A browser session reads the page alone.
+    pub fn in_parts(&self) -> bool {
+        self.script.is_some() || self.reader.is_some_and(Reader::names_a_file)
+    }
+
     /// Whether the page is read for its facts, and not handed over as it came.
     pub fn has_records(&self) -> bool {
         self.reader.is_some() || !self.rows.is_empty()
@@ -833,8 +890,12 @@ impl Action {
     ///
     /// YouTube answers for a list that a channel does not have with the
     /// channel's home page, which shows videos too. Facebook can answer for a
-    /// post with the group it is in.
+    /// post with the group it is in, and Bluesky says what went wrong.
     pub fn elsewhere(&self, page: &str, asked: &Url) -> Option<String> {
+        if self.reader == Some(Reader::Bluesky) {
+            let said = readers::answer(page)?;
+            return Some(format!("Bluesky says: {}", said.get("message")?.as_str()?));
+        }
         if self.reader == Some(Reader::FacebookGroup) {
             // A link to one post names it after the group.
             let post = asked.path().trim_end_matches('/').split('/').count() > 4;
@@ -885,8 +946,12 @@ impl Action {
     pub fn nothing(&self, page: &str) -> Option<&str> {
         let said = self.empty.as_deref()?;
         let body = readers::answer(page)?;
-        let list = self.list_in(&body)?.as_array()?;
-        list.is_empty().then_some(said)
+        let Some(list) = self.list_in(&body) else {
+            // A list inside something else is left out when nothing is in it.
+            let (around, _) = self.list.as_deref()?.rsplit_once('.')?;
+            return dig(&body, around).map(|_| said);
+        };
+        list.as_array()?.is_empty().then_some(said)
     }
 
     fn row(&self, one: &Value) -> Record {
@@ -939,7 +1004,7 @@ impl Action {
             let suspect = youtube || walled(page) || readers::blank(page);
             return suspect && self.records(page, 1).is_empty();
         }
-        !self.wants_metadata() && self.wall(page).is_some()
+        !self.wants_metadata() && self.wall(page).or_else(|| self.unproven(page)).is_some()
     }
 
     /// Why a page that stated nothing is not an answer. All of it is looked
@@ -948,14 +1013,21 @@ impl Action {
         // TikTok's page for a video that it does not show has no words in it
         // and a number that says so.
         let refused = page.contains("\"statusCode\":102");
-        if self.reader == Some(Reader::TiktokVideo) && refused {
+        let tiktok = matches!(
+            self.reader,
+            Some(Reader::TiktokVideo | Reader::TiktokTranscript)
+        );
+        if tiktok && refused {
             "TikTok shows no video at this link. It may be private, removed or not open to the country it was read from"
+        } else if self.reader == Some(Reader::Bluesky) && page.contains(readers::MEMBERS_ONLY) {
+            "the person asked Bluesky to show their posts only to people who are signed in"
         } else if walled(page) {
             WALLED
         } else if page.trim().is_empty() || readers::blank(page) {
             "the page came back empty"
         } else {
             match self.reader.and_then(|reader| reader.answered(page)) {
+                Some(true) if tiktok => "TikTok has no captions for this video, so there is nothing to read of what is said in it",
                 Some(true) => "YouTube shows no transcript for this video. It may have no captions, or be private or removed",
                 Some(false) => "the page came back without its transcript. Ask again in a moment",
                 None => "the page came back without its content. It may be private, removed or mistyped",
@@ -1087,6 +1159,16 @@ mod tests {
             ("tiktok tag", "www.tiktok.com/tag/space"),
             ("tiktok video", "www.tiktok.com/@nasa/video/1 m.tiktok.com/@nasa/video/1?lang=en www.tiktok.com/@nasa/photo/1 www.tiktok.com/@/video/1 vm.tiktok.com/a1/ vt.tiktok.com/a1 www.tiktok.com/t/a1/"),
             ("tiktok read", "www.tiktok.com/music/a-1 www.tiktok.com/discover/a"),
+            ("bluesky profile", "bsky.app/profile/ann.example bsky.app/profile/did:plc:a/"),
+            ("bluesky post", "bsky.app/profile/ann.example/post/a1 bsky.app/profile/did:plc:a/post/a1/liked-by"),
+            ("bluesky search", "bsky.app/search?q=a"),
+            ("bluesky tag", "bsky.app/hashtag/a"),
+            ("stackoverflow question", "stackoverflow.com/questions/1 stackoverflow.com/questions/1/a-b?x=1 stackoverflow.com/q/1/2 unix.stackexchange.com/questions/1/a askubuntu.com/questions/1/a/2#2 mathoverflow.net/q/1"),
+            ("stackoverflow answer", "stackoverflow.com/a/1/2 serverfault.com/a/1 superuser.com/a/1"),
+            ("stackoverflow tag", "stackoverflow.com/questions/tagged/rust math.stackexchange.com/questions/tagged/a"),
+            ("stackoverflow search", "stackoverflow.com/search?q=a"),
+            ("appstore app", "apps.apple.com/us/app/a-b/id1 apps.apple.com/de/app/id1?mt=8"),
+            ("appstore search", "apps.apple.com/us/iphone/search?term=a"),
             ("facebook page", "www.facebook.com/NASA www.facebook.com/profile.php?id=1"),
             ("facebook post", "www.facebook.com/NASA/posts/1 www.facebook.com/NASA/videos/a/1/ www.facebook.com/watch/?v=1 www.facebook.com/reel/1 m.facebook.com/story.php?story_fbid=1&id=2 www.facebook.com/share/a1/ www.facebook.com/share/p/a1/?mibextid=b fb.watch/a1/ fb.me/NASA"),
             ("facebook group", "www.facebook.com/groups/a www.facebook.com/groups/a/posts/1/ www.facebook.com/groups/a/permalink/1/?x=2"),
@@ -1101,12 +1183,13 @@ mod tests {
             ("v2ex node", "www.v2ex.com/go/python"),
             ("v2ex profile", "www.v2ex.com/member/Livid"),
             ("xueqiu quote", "xueqiu.com/S/SH600519"),
+            ("xueqiu hot", "xueqiu.com/ xueqiu.com/?a=b"),
             ("xiaoyuzhou podcast", "www.xiaoyuzhoufm.com/podcast/a1"),
             ("xiaoyuzhou episode", "www.xiaoyuzhoufm.com/episode/a1"),
             ("xiaohongshu note", "www.xiaohongshu.com/explore/a1?xsec_token=b www.xiaohongshu.com/discovery/item/a1 www.rednote.com/explore/a1 xhslink.com/a/a1"),
             ("xiaohongshu profile", "www.xiaohongshu.com/user/profile/a1"),
             ("boss jobs", "www.zhipin.com/job_detail/a1.html"),
-            ("web read", "news.ycombinator.com/user?id=a example.com/a/b notx.com/NASA github.com.example.com/a/b www.linkedin.com/pulse/a www.youtube.com/ www.youtube.com/@name/posts"),
+            ("web read", "news.ycombinator.com/user?id=a example.com/a/b notx.com/NASA github.com.example.com/a/b www.linkedin.com/pulse/a www.youtube.com/ www.youtube.com/@name/posts stackoverflow.com/users/1 bsky.app/ bsky.app/profile/ann.example/feed/a apps.apple.com/us/charts/iphone xueqiu.com/hq"),
         ] {
             for link in links.split(' ') {
                 assert_eq!(pick(&format!("https://{link}")), want, "{link}");
@@ -1463,6 +1546,45 @@ mod tests {
         }
     }
 
+    /// Sites send their visitors out through an address of their own, and
+    /// people copy that one.
+    #[test]
+    fn a_way_out_of_a_site_says_where_it_goes() {
+        let out = |link: &str| way_out(&Url::parse(link).unwrap()).map(String::from);
+        let to = "https%3A%2F%2Fexample.org%2Fa%3Fb%3Dc";
+        for way in [
+            "l.facebook.com/l.php?h=AT0&u=",
+            "lm.facebook.com/l.php?u=",
+            "www.facebook.com/l.php?u=",
+            "l.instagram.com/?e=AT0&u=",
+            "l.threads.com/?u=",
+            "www.youtube.com/redirect?event=video_description&q=",
+            "www.google.com/url?sa=t&url=",
+            "www.google.com/url?q=",
+            "duckduckgo.com/l/?uddg=",
+            "www.linkedin.com/redir/redirect?url=",
+            "www.linkedin.com/safety/go?url=",
+            "out.reddit.com/t3_a1?url=",
+            "www.tiktok.com/link/v2?aid=1&target=",
+            // One leads through another.
+            "l.facebook.com/l.php?u=https%3A%2F%2Fwww.google.com%2Furl%3Fq%3Dhttps%253A%252F%252Fexample.org%252Fa%253Fb%253Dc&h=",
+        ] {
+            let found = out(&format!("https://{way}{to}"));
+            assert_eq!(found.as_deref(), Some("https://example.org/a?b=c"), "{way}");
+        }
+        for link in [
+            "https://www.google.com/search?q=https://example.org/",
+            "https://www.youtube.com/results?q=https://example.org/",
+            "https://www.youtube.com/redirect?q=javascript:alert(1)",
+            "https://www.google.com/url?q=rust",
+            "https://www.google.com/url",
+            "https://example.org/url?q=https://example.com/",
+            "https://www.facebook.com/NASA?u=https://example.org/",
+        ] {
+            assert_eq!(out(link), None, "{link}");
+        }
+    }
+
     /// What is typed, the page it stands for, and where that page is read.
     #[test]
     fn a_page_is_read_where_its_site_publishes_it() {
@@ -1477,6 +1599,22 @@ mod tests {
             ("youtube tag", "rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
             ("tiktok video", "www.tiktok.com/@ann/photo/12?lang=en", "https://www.tiktok.com/@ann/photo/12?lang=en", "https://www.tiktok.com/@_/video/12"),
             ("tiktok video", "12", "https://www.tiktok.com/@_/video/12", "https://www.tiktok.com/@_/video/12"),
+            ("tiktok transcript", "m.tiktok.com/@ann/video/12?a=b", "https://m.tiktok.com/@ann/video/12?a=b", "https://www.tiktok.com/@_/video/12"),
+            ("bluesky profile", "@ann.example", "https://bsky.app/profile/ann.example", "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=ann.example"),
+            ("bluesky posts", "bsky.app/profile/did:plc:a1", "https://bsky.app/profile/did:plc:a1", "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=did:plc:a1&filter=posts_and_author_threads&limit=25"),
+            ("bluesky post", "bsky.app/profile/ann.example/post/3a?x=1", "https://bsky.app/profile/ann.example/post/3a?x=1", "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://ann.example/app.bsky.feed.post/3a&depth=1&parentHeight=0"),
+            ("bluesky post", "bsky.app/profile/a&b/post/3a", "https://bsky.app/profile/a&b/post/3a", "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://a%26b/app.bsky.feed.post/3a&depth=1&parentHeight=0"),
+            ("bluesky search", "rust & go", "https://bsky.app/search?q=rust+%26+go", "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?sort=top&limit=25&q=rust%20%26%20go"),
+            ("bluesky tag", "#rust", "https://bsky.app/hashtag/rust", "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts?sort=top&limit=25&q=%23rust"),
+            ("stackoverflow question", "11", "https://stackoverflow.com/questions/11", "https://api.stackexchange.com/2.3/questions/11?site=stackoverflow.com&filter=!aZcavd4sKOq0j)e)(gN-8nqiONJyPE8fp2HIuRKT1M"),
+            ("stackoverflow question", "unix.stackexchange.com/questions/1/why-a/2?b=3#2", "https://unix.stackexchange.com/questions/1/why-a/2?b=3#2", "https://api.stackexchange.com/2.3/questions/1?site=unix.stackexchange.com&filter=!aZcavd4sKOq0j)e)(gN-8nqiONJyPE8fp2HIuRKT1M"),
+            ("stackoverflow answer", "www.superuser.com/a/12/34", "https://www.superuser.com/a/12/34", "https://api.stackexchange.com/2.3/answers/12?site=superuser.com&filter=!X*gGTMJH.fh6yeZ8efQtf"),
+            ("stackoverflow tag", "c++", "https://stackoverflow.com/questions/tagged/c%2B%2B", "https://api.stackexchange.com/2.3/questions?site=stackoverflow.com&tagged=c%2B%2B&sort=activity&order=desc&pagesize=20"),
+            ("stackoverflow search", "borrow & move", "https://stackoverflow.com/search?q=borrow+%26+move", "https://api.stackexchange.com/2.3/similar?site=stackoverflow.com&title=borrow%20%26%20move&sort=relevance&order=desc&pagesize=20"),
+            ("appstore app", "64", "https://apps.apple.com/us/app/id64", "https://itunes.apple.com/lookup?country=us&id=64"),
+            ("appstore reviews", "apps.apple.com/de/app/a-b/id7?see-all=reviews", "https://apps.apple.com/de/app/a-b/id7?see-all=reviews", "https://itunes.apple.com/de/rss/customerreviews/page=1/id=7/sortby=mostrecent/json"),
+            ("appstore search", "news & radio", "https://apps.apple.com/us/iphone/search?term=news+%26+radio", "https://itunes.apple.com/search?media=software&limit=20&country=us&term=news%20%26%20radio"),
+            ("xueqiu hot", "", "https://xueqiu.com/", "https://xueqiu.com/"),
             ("instagram tag", "#rust", "https://www.instagram.com/explore/tags/rust/", "https://www.instagram.com/explore/tags/rust/"),
             ("facebook group", "ann.b", "https://www.facebook.com/groups/ann.b", "https://www.facebook.com/groups/ann.b"),
             ("youtube tag", "#rust", "https://www.youtube.com/hashtag/rust", "https://www.youtube.com/hashtag/rust"),
@@ -1662,6 +1800,12 @@ mod tests {
             assert_eq!(profile.missing(page), "the page came back empty");
         }
         for (name, page, turned_away) in [
+            ("bilibili search", "T\nNothing drawn yet", true),
+            (
+                "bilibili search",
+                "T\n[One](https://www.bilibili.com/video/BV1/)",
+                false,
+            ),
             ("instagram profile", blank, true),
             ("instagram profile", login.as_str(), true),
             (
@@ -1698,11 +1842,33 @@ mod tests {
         assert!(profile
             .missing("<p>Sorry, this page is not here.</p>")
             .contains("private"));
-        let video = named("tiktok", "video").unwrap();
         let gone =
             format!(r#"<script>{{"webapp.video-detail":{{"statusCode":10204}}}}</script>{blank}"#);
-        assert!(video.turned_away(&gone) && video.missing(&gone).contains("no video"));
-        assert_eq!(video.missing(blank), "the page came back empty");
+        for action in ["video", "transcript"] {
+            let action = named("tiktok", action).unwrap();
+            assert!(action.turned_away(&gone) && action.missing(&gone).contains("no video"));
+            assert_eq!(action.missing(blank), "the page came back empty");
+        }
+        // A video without captions says so each time, and so does a file with
+        // nothing in it.
+        let silent = r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":{"id":"1"}}}}}</script>"#;
+        let transcript = named("tiktok", "transcript").unwrap();
+        for page in [silent, "WEBVTT\n"] {
+            assert!(!transcript.turned_away(page), "{page}");
+            let said = transcript.missing(page);
+            assert!(said.starts_with("TikTok has no captions"), "{page}");
+        }
+        // Bluesky says what was wrong with the link, and so is not asked again.
+        let person = named("bluesky", "profile").unwrap();
+        let asked = person.address("ann.example").unwrap();
+        let wrong = r#"{"error":"InvalidRequest","message":"Profile not found"}"#;
+        assert_eq!(
+            person.elsewhere(wrong, &asked).as_deref(),
+            Some("Bluesky says: Profile not found")
+        );
+        assert!(person.elsewhere(r#"{"handle":"a"}"#, &asked).is_none());
+        let shy = r#"{"handle":"a","labels":[{"val":"!no-unauthenticated"}]}"#;
+        assert!(person.missing(shy).contains("signed in"));
         let consent = "Before you continue to YouTube\nWe use cookies and data";
         for action in ["channel", "search", "video", "playlist"] {
             let action = named("youtube", action).unwrap();
@@ -1940,6 +2106,17 @@ mod tests {
             assert_eq!(search.nothing(broken), None, "{broken}");
             assert_eq!(replies.nothing(broken), None, "{broken}");
         }
+        // A store leaves the list out of the page when there is nothing for it.
+        let reviews = named("appstore", "reviews").unwrap();
+        for (page, answered) in [
+            (r#"{"feed":{"title":{"label":"T"}}}"#, true),
+            (r#"{"feed":{"entry":[]}}"#, true),
+            (r#"{"feed":{"entry":[{}]}}"#, false),
+            ("{}", false),
+            ("<html>", false),
+        ] {
+            assert_eq!(reviews.nothing(page).is_some(), answered, "{page}");
+        }
         // V2EX answers a topic that is not there the same way.
         assert_eq!(named("v2ex", "topic").unwrap().nothing("[]"), None);
     }
@@ -1970,6 +2147,20 @@ mod tests {
             readers::written(&read("bilibili hot", hot, 5)),
             "title: T\nauthor: ann\nlength: 4:09\nviews: 5\nurl: https://www.bilibili.com/video/BV1/"
         );
+        let app = r#"{"results":[{"trackName":"T","sellerName":"Ann","formattedPrice":"Free","averageUserRating":4.5,"userRatingCount":9,"currentVersionReleaseDate":"2026-12-29T12:11:27Z","trackViewUrl":"u","description":"D"}]}"#;
+        assert_eq!(
+            readers::written(&read("appstore app", app, 5)),
+            "name: T\nseller: Ann\nprice: Free\nrating: 4.5\nratings: 9\nupdated: 2026-12-29T12:11:27Z\nurl: u\ntext: D"
+        );
+        // One review comes back on its own, and more of them in a list.
+        let review = r#"{"author":{"name":{"label":"ann"}},"im:rating":{"label":"1"},"title":{"label":"T"},"updated":{"label":"2026-12-31T06:24:54-07:00"},"content":{"label":"C"}}"#;
+        for list in [review.to_string(), format!("[{review}]")] {
+            let feed = format!(r#"{{"feed":{{"entry":{list}}}}}"#);
+            assert_eq!(
+                readers::written(&read("appstore reviews", &feed, 5)),
+                "title: T\nauthor: ann\nrating: 1\nposted: 2026-12-31T13:24:54Z\ntext: C"
+            );
+        }
         // A person comes back on their own, and not in a list.
         let member = r#"{"username":"ann","created":1798671600,"bio":""}"#;
         assert_eq!(

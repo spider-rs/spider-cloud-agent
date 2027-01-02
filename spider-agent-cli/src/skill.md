@@ -1,6 +1,6 @@
 ---
 name: spider-reach
-description: Read the live web through a remote browser. Use when the person asks to search the web, read a link, look at a GitHub repo or issue, find a YouTube video or read what is said in it, read a post, profile or community on Reddit, X, LinkedIn, Instagram, TikTok or Facebook, read Hacker News, or read a long list of links. Also use when they want to watch a browser work or let you read a site they sign in to.
+description: Read the live web through a remote browser. Use when the person asks to search the web, read a link, look at a GitHub repo or issue, find a YouTube video, read what is said in a YouTube or TikTok video, read a post, profile or community on Reddit, X, Bluesky, LinkedIn, Instagram, TikTok or Facebook, read a Stack Overflow question or Hacker News, look up an app in the App Store, or read a long list of links. Also use when they want to watch a browser work or let you read a site they sign in to.
 ---
 
 # Spider Reach
@@ -22,7 +22,7 @@ tools, say that this skill does not work in it.
 | The person wants | Run |
 | --- | --- |
 | A page, post or profile from a link | `spider-agent reach read URL` |
-| What is said in a video | `spider-agent reach youtube transcript URL` |
+| What is said in a video | `spider-agent reach youtube transcript URL`, or `reach tiktok transcript URL` |
 | A web search | `spider-agent search "QUERY" --json` |
 | A site by name | `spider-agent reach CHANNEL ACTION "WORDS"` |
 | The list of sites and actions | `spider-agent reach channels` |

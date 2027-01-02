@@ -13,10 +13,12 @@ const END: &str = "<!-- channels:end -->";
 
 /// Channels whose name is not their word with a capital.
 const NAMES: &[(&str, &str)] = &[
+    ("appstore", "App Store"),
     ("boss", "BOSS Zhipin"),
     ("github", "GitHub"),
     ("hackernews", "Hacker News"),
     ("linkedin", "LinkedIn"),
+    ("stackoverflow", "Stack Overflow"),
     ("tiktok", "TikTok"),
     ("v2ex", "V2EX"),
     ("youtube", "YouTube"),
